@@ -6,6 +6,30 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const SOCKET: &str = "/var/run/docker.sock";
 
+/// How long Docker gets to answer a request. Listing a few hundred
+/// containers on a busy machine can take more than a few seconds.
+pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long to wait before asking for the container list a second time.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Why Docker didn't give an answer.
+#[derive(Debug, thiserror::Error)]
+pub enum DockerError {
+    #[error("couldn't connect: {0}")]
+    Connect(std::io::Error),
+    #[error("no answer within {0:?}")]
+    Timeout(Duration),
+    #[error("the connection failed: {0}")]
+    Io(std::io::Error),
+    #[error("it answered HTTP {0}")]
+    Status(u16),
+    #[error("its answer wasn't readable HTTP")]
+    Malformed,
+    #[error("its container list wasn't valid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Container {
     pub id: String,
@@ -164,30 +188,47 @@ pub fn parse_version(body: &str) -> Option<String> {
 }
 
 pub async fn get(socket: &Path, path: &str, timeout: Duration) -> Option<String> {
+    request(socket, path, timeout).await.ok()
+}
+
+/// `get`, saying why there was no answer.
+pub async fn request(socket: &Path, path: &str, timeout: Duration) -> Result<String, DockerError> {
     let work = async {
-        let mut stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(DockerError::Connect)?;
         let request = format!("GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.ok()?;
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(DockerError::Io)?;
 
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.ok()?;
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(DockerError::Io)?;
 
         parse_http_body(&raw)
     };
 
-    tokio::time::timeout(timeout, work).await.ok().flatten()
+    tokio::time::timeout(timeout, work)
+        .await
+        .map_err(|_| DockerError::Timeout(timeout))?
 }
 
-fn parse_http_body(raw: &[u8]) -> Option<String> {
+fn parse_http_body(raw: &[u8]) -> Result<String, DockerError> {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut headers);
-    let header_len = match response.parse(raw).ok()? {
+    let header_len = match response.parse(raw).map_err(|_| DockerError::Malformed)? {
         httparse::Status::Complete(n) => n,
-        httparse::Status::Partial => return None,
+        httparse::Status::Partial => return Err(DockerError::Malformed),
     };
 
-    if response.code? != 200 {
-        return None;
+    match response.code {
+        Some(200) => {}
+        Some(code) => return Err(DockerError::Status(code)),
+        None => return Err(DockerError::Malformed),
     }
 
     let chunked = response.headers.iter().any(|h| {
@@ -196,12 +237,12 @@ fn parse_http_body(raw: &[u8]) -> Option<String> {
     });
     let body = &raw[header_len..];
     let body = if chunked {
-        dechunk(body)?
+        dechunk(body).ok_or(DockerError::Malformed)?
     } else {
         body.to_vec()
     };
 
-    String::from_utf8(body).ok()
+    String::from_utf8(body).map_err(|_| DockerError::Malformed)
 }
 
 fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
@@ -300,12 +341,22 @@ pub fn demux(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Every container, with its restart policy and image digests, and
+/// Docker's version. An error means Docker didn't list its containers,
+/// which is not the same as having none.
 pub async fn discover(
     socket: &Path,
     timeout: Duration,
-) -> Option<(Vec<Container>, Option<String>)> {
-    let listing = get(socket, "/containers/json?all=1", timeout).await?;
-    let mut containers = parse_containers(&listing).ok()?;
+) -> Result<(Vec<Container>, Option<String>), DockerError> {
+    let mut containers = match list(socket, timeout).await {
+        // Once more after a moment, unless it already had all its time.
+        Err(e) if !matches!(e, DockerError::Timeout(_)) => {
+            tracing::debug!(error = %e, "docker didn't list its containers; asking again");
+            tokio::time::sleep(RETRY_AFTER).await;
+            list(socket, timeout).await?
+        }
+        listed => listed?,
+    };
 
     for container in containers.iter_mut() {
         if let Some(body) = get(
@@ -334,7 +385,12 @@ pub async fn discover(
         .await
         .and_then(|b| parse_version(&b));
 
-    Some((containers, version))
+    Ok((containers, version))
+}
+
+async fn list(socket: &Path, timeout: Duration) -> Result<Vec<Container>, DockerError> {
+    let listing = request(socket, "/containers/json?all=1", timeout).await?;
+    Ok(parse_containers(&listing)?)
 }
 
 #[cfg(test)]
@@ -414,6 +470,14 @@ mod tests {
     fn reads_a_chunked_docker_response() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n";
 
-        assert_eq!(parse_http_body(raw).as_deref(), Some("[]"));
+        assert_eq!(parse_http_body(raw).unwrap(), "[]");
+        assert!(matches!(
+            parse_http_body(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"),
+            Err(DockerError::Status(500))
+        ));
+        assert!(matches!(
+            parse_http_body(b"HTTP/1.1 200 OK\r\nContent-"),
+            Err(DockerError::Malformed)
+        ));
     }
 }

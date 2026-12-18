@@ -3,6 +3,9 @@ use std::time::Duration;
 
 use crate::exec;
 
+/// There when systemd runs the machine (what `sd_booted` looks at).
+pub const BOOTED: &str = "/run/systemd/system";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Unit {
     pub name: String,
@@ -149,9 +152,11 @@ pub fn is_system_plumbing(name: &str) -> bool {
     PREFIXES.iter().any(|p| name.starts_with(p)) || name.starts_with("session-")
 }
 
-pub async fn discover(timeout: Duration) -> Option<Vec<Unit>> {
+/// Every service unit. `None` means systemctl didn't list them, which
+/// is not the same as there being none.
+pub async fn discover(systemctl: &str, timeout: Duration) -> Option<Vec<Unit>> {
     let listing = exec::output(
-        "systemctl",
+        systemctl,
         &[
             "list-units",
             "--type=service",
@@ -169,7 +174,7 @@ pub async fn discover(timeout: Duration) -> Option<Vec<Unit>> {
     let mut args = vec!["show", "-p", SHOW_PROPERTIES, "--no-pager"];
     args.extend(names.iter().copied());
 
-    if let Some(shown) = exec::output("systemctl", &args, timeout).await {
+    if let Some(shown) = exec::output(systemctl, &args, timeout).await {
         for (unit, block) in units.iter_mut().zip(shown.split("\n\n")) {
             apply_show(unit, &parse_show(block));
         }

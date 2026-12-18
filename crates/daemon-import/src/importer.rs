@@ -36,9 +36,9 @@ impl Importer {
     }
 
     pub async fn scan(&self) -> Result<(InventoryReport, Vec<Event>)> {
-        let mut report = self.scanner.scan().await;
         let history = History::new(&self.state);
         let previous = history.last_report()?;
+        let mut report = self.scanner.scan_after(previous.as_ref()).await;
         let owners = history.port_owners()?;
         let followed = Registry::new(&self.state).follow_recreated(&report.services)?;
         if followed > 0 {
@@ -80,12 +80,13 @@ impl Importer {
         }
 
         let events = daemon_inventory::diff(previous.as_ref(), &report);
-        history.remember_report(&report)?;
+        history.remember_scan(&report, previous.as_ref())?;
 
         info!(
             services = report.services.len(),
             unknown = report.unknown.len(),
             events = events.len(),
+            complete = report.complete,
             "import scan complete"
         );
 
