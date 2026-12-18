@@ -99,16 +99,12 @@ impl App {
             .map(|d| PathBuf::from(&d.mount))
             .collect();
 
-        let mut importer = Importer::new(
-            Arc::clone(&state),
-            Scanner {
-                budget: config
-                    .discovery_interval()
-                    .min(std::time::Duration::from_secs(config.discovery.budget_secs)),
-                firewall: config.integrations.firewall,
-                ..Default::default()
-            },
-        );
+        let mut scanner = Scanner::default();
+        scanner.budget = config
+            .discovery_interval()
+            .min(std::time::Duration::from_secs(config.discovery.budget_secs));
+        scanner.firewall = config.integrations.firewall;
+        let mut importer = Importer::new(Arc::clone(&state), scanner);
         importer.mounts = mounts;
 
         let files = Files::new(PermittedRoots::new(

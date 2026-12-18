@@ -40,6 +40,38 @@ impl<'a> History<'a> {
         Ok(())
     }
 
+    /// Keeps a scan's report as the one the next scan is compared with.
+    /// An incomplete scan can't say a service is gone, so what the last
+    /// report had and this one is missing is kept too, and the next full
+    /// scan doesn't announce it as new. With no last report to fill the
+    /// gaps from, an incomplete one isn't kept at all.
+    pub fn remember_scan(
+        &self,
+        report: &InventoryReport,
+        previous: Option<&InventoryReport>,
+    ) -> Result<()> {
+        if report.complete {
+            return self.remember_report(report);
+        }
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+
+        let mut kept = report.clone();
+        let seen: std::collections::BTreeSet<&str> =
+            report.services.iter().map(|s| s.key.as_str()).collect();
+        kept.services.extend(
+            previous
+                .services
+                .iter()
+                .filter(|s| !seen.contains(s.key.as_str()))
+                .cloned(),
+        );
+        kept.services.sort_by(|a, b| a.key.cmp(&b.key));
+
+        self.remember_report(&kept)
+    }
+
     pub fn port_owners(&self) -> Result<BTreeMap<u16, String>> {
         Ok(match self.state.kv_get(PORT_OWNERS)? {
             Some(json) => serde_json::from_str(&json).unwrap_or_default(),
@@ -106,6 +138,46 @@ mod tests {
         assert_eq!(
             history.last_report().unwrap().unwrap().services[0].name,
             "thing"
+        );
+    }
+
+    fn keys(report: &InventoryReport) -> Vec<&str> {
+        report.services.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    #[test]
+    fn an_incomplete_scan_keeps_what_it_missed_from_the_last_report() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+
+        // Nothing to fill its gaps from: not kept, so the next full scan
+        // counts as the first.
+        let mut partial = report("thing", 9000);
+        partial.complete = false;
+        history.remember_scan(&partial, None).unwrap();
+        assert!(history.last_report().unwrap().is_none());
+
+        let full = report("postgresql", 5432);
+        history.remember_scan(&full, None).unwrap();
+        assert_eq!(
+            keys(&history.last_report().unwrap().unwrap()),
+            vec!["systemd:postgresql"]
+        );
+
+        // Missing postgresql, maybe only because it didn't get to it.
+        history.remember_scan(&partial, Some(&full)).unwrap();
+        assert_eq!(
+            keys(&history.last_report().unwrap().unwrap()),
+            vec!["systemd:postgresql", "systemd:thing"]
+        );
+
+        // A full scan is kept as it is.
+        history
+            .remember_scan(&report("thing", 9000), Some(&full))
+            .unwrap();
+        assert_eq!(
+            keys(&history.last_report().unwrap().unwrap()),
+            vec!["systemd:thing"]
         );
     }
 }
