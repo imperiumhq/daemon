@@ -145,7 +145,7 @@ pub async fn run_child(
     run_as: Option<(u32, u32)>,
 ) -> ChildOutcome {
     run_child_with(
-        program, args, cwd, env, timeout, cancel, progress, run_as, None,
+        program, args, cwd, env, timeout, cancel, progress, run_as, None, None,
     )
     .await
 }
@@ -178,6 +178,41 @@ pub async fn run_child_fed(
         progress,
         run_as,
         Some(input),
+        None,
+    )
+    .await
+}
+
+/// [`run_child`], with the child's standard output going straight into
+/// `out`, a file the caller opened, instead of to the job's log. Standard
+/// error is read as always, for the log and the outcome's tail.
+///
+/// The child writes through the file it's handed, so it needs no way into
+/// the file's folder: a child run as another user can write where only the
+/// daemon can.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_child_into(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    out: std::fs::File,
+) -> ChildOutcome {
+    run_child_with(
+        program,
+        args,
+        cwd,
+        env,
+        timeout,
+        cancel,
+        progress,
+        run_as,
+        None,
+        Some(out),
     )
     .await
 }
@@ -193,6 +228,7 @@ async fn run_child_with(
     progress: &Progress,
     run_as: Option<(u32, u32)>,
     input: Option<ChildInput>,
+    output: Option<std::fs::File>,
 ) -> ChildOutcome {
     let mut command = Command::new(program);
     command
@@ -210,7 +246,7 @@ async fn run_child_with(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
+        .stdout(output.map_or_else(Stdio::piped, Stdio::from))
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -685,6 +721,40 @@ mod tests {
             logged.extend(update.log);
         }
         assert!(logged.iter().any(|l| l == "password=[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn into_a_file_stdout_lands_in_it_and_stderr_in_the_log() {
+        let (progress, mut rx) = progress();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let file = std::fs::File::create(&path).unwrap();
+
+        let outcome = run_child_into(
+            "sh",
+            &[
+                "-c",
+                "printf 'one\\ntwo'; echo password=hunter2 >&2; exit 3",
+            ],
+            None,
+            &[],
+            Duration::from_secs(5),
+            &mut cancel,
+            &progress,
+            None,
+            file,
+        )
+        .await;
+
+        assert!(matches!(outcome, ChildOutcome::Exited { code: 3, .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo");
+        assert_eq!(outcome.tail(), ["password=[redacted]"]);
+        let mut logged = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            logged.extend(update.log);
+        }
+        assert_eq!(logged, ["password=[redacted]"]);
     }
 
     #[tokio::test]

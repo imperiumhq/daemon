@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use daemon_jobs::{run_child, ChildOutcome, Failure, Progress};
+use daemon_jobs::{run_child, run_child_into, ChildOutcome, Failure, Progress};
 use daemon_protocol::ServiceAction;
 use daemon_services::{Lifecycle, ManagedService, RunBy};
 use serde::{Deserialize, Serialize};
@@ -479,7 +479,7 @@ impl Snapshotter {
             Strategy::Postgres { user } => {
                 let out = dir.join("postgres.sql");
                 let uid_gid = daemon_files::lookup_user(user);
-                shell_to_file(
+                dump_to_file(
                     "pg_dumpall",
                     &["--clean", "--if-exists"],
                     &out,
@@ -492,7 +492,7 @@ impl Snapshotter {
             }
             Strategy::Mysql => {
                 let out = dir.join("mysql.sql");
-                shell_to_file(
+                dump_to_file(
                     "mysqldump",
                     &[
                         "--all-databases",
@@ -555,15 +555,14 @@ impl Snapshotter {
             }
             Strategy::PostgresContainer { container, user } => {
                 let out = dir.join("postgres.sql");
-                let user = format!("'{}'", user.replace('\'', ""));
-                shell_to_file(
+                dump_to_file(
                     "docker",
                     &[
                         "exec",
                         container,
                         "pg_dumpall",
                         "-U",
-                        &user,
+                        user,
                         "--clean",
                         "--if-exists",
                     ],
@@ -577,10 +576,9 @@ impl Snapshotter {
             }
             Strategy::MysqlContainer { container } => {
                 let out = dir.join("mysql.sql");
-                let script = format!("'{MYSQL_DUMP}'");
-                shell_to_file(
+                dump_to_file(
                     "docker",
-                    &["exec", container, "sh", "-c", &script],
+                    &["exec", container, "sh", "-c", MYSQL_DUMP],
                     &out,
                     None,
                     cancel,
@@ -968,7 +966,13 @@ fn target_for(service: &ManagedService) -> String {
     }
 }
 
-async fn shell_to_file(
+/// Runs a dump tool as `run_as` (a database's own user) or as root, with
+/// its standard output going into `out`. The daemon makes `out` and hands
+/// it to the tool already open, so a tool run as another user writes it
+/// without getting into the snapshot's folder, which only root can. What
+/// the tool prints on standard error goes to the job's log, as from any
+/// child. No shell is involved, so no argument is ever quoted.
+async fn dump_to_file(
     program: &str,
     args: &[&str],
     out: &Path,
@@ -976,21 +980,18 @@ async fn shell_to_file(
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
 ) -> Result<(), Failure> {
-    let cmd = format!(
-        "{} {} > '{}'",
+    let file = create_private(out)
+        .map_err(|e| Failure::new("dump", format!("could not create {}: {e}", out.display())))?;
+    let outcome = run_child_into(
         program,
-        args.join(" "),
-        out.to_string_lossy().replace('\'', "")
-    );
-    let outcome = run_child(
-        "sh",
-        &["-c", &cmd],
+        args,
         None,
         &[],
         Duration::from_secs(3600),
         cancel,
         progress,
         run_as,
+        file,
     )
     .await;
 
@@ -999,6 +1000,19 @@ async fn shell_to_file(
     } else {
         Err(failure("dump", outcome, program))
     }
+}
+
+/// A new file only its owner can read or write: never one already there,
+/// and never through a link at `path`.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 pub(crate) fn failure(phase: &str, outcome: ChildOutcome, what: &str) -> Failure {
@@ -2473,5 +2487,162 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["manifest.json"]);
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[tokio::test]
+    async fn a_dump_goes_into_a_new_file_only_its_owner_can_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("postgres.sql");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        dump_to_file(
+            "sh",
+            &["-c", "echo 'CREATE ROLE app;'; echo 'a warning' >&2"],
+            &out,
+            None,
+            &mut cancel,
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        // Standard error goes to the job's log, never into the dump.
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "CREATE ROLE app;\n");
+        assert_eq!(mode(&out), 0o600);
+        let (bytes, sha256) = crate::sha256_file(&out).await.unwrap();
+        assert_eq!(bytes, "CREATE ROLE app;\n".len() as u64);
+        assert_eq!(sha256.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dump_says_which_tool_and_keeps_what_it_printed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("postgres.sql");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let failed = dump_to_file(
+            "sh",
+            &["-c", "echo partial; echo 'could not connect' >&2; exit 2"],
+            &out,
+            None,
+            &mut cancel,
+            &progress,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(failed.phase, "dump");
+        assert_eq!(failed.message, "sh exited 2");
+        assert_eq!(failed.output_tail, ["could not connect"]);
+    }
+
+    #[tokio::test]
+    async fn a_dump_never_writes_through_a_link_or_over_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let ran = tmp.path().join("ran");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "kept").unwrap();
+        let link = tmp.path().join("postgres.sql");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let dangling = tmp.path().join("dump.sql");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling).unwrap();
+        let there = tmp.path().join("mysql.sql");
+        std::fs::write(&there, "old").unwrap();
+
+        for out in [&link, &dangling, &there] {
+            let failed = dump_to_file(
+                "touch",
+                &[ran.to_str().unwrap()],
+                out,
+                None,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failed.phase, "dump", "{out:?}");
+            assert!(failed.message.starts_with("could not create"), "{failed:?}");
+        }
+        assert!(!ran.exists(), "the dump tool must not have run");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+        assert!(!tmp.path().join("missing").exists());
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "old");
+    }
+
+    /// A database installed on the machine is dumped as its own user, who
+    /// can't get into the snapshot's folder (issue #76). Running a child as
+    /// another user needs root: CI runs ignored tests as root.
+    #[tokio::test]
+    #[ignore = "needs root; CI runs it as root"]
+    async fn a_dump_run_as_another_user_lands_in_a_folder_only_root_can_enter() {
+        use std::os::unix::fs::MetadataExt;
+
+        // SAFETY: geteuid only reads this process's own id.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = daemon_files::lookup_user("nobody").expect("a nobody user");
+        assert_ne!(nobody.0, 0);
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshotter = Snapshotter::new(tmp.path().join("backups"), 100, 2);
+        let (_id, dir) = snapshotter
+            .new_snapshot_dir("postgresql", "manual")
+            .unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(std::fs::metadata(&dir).unwrap().uid(), 0);
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        // What broke: the user's own shell can't make a file in there.
+        let by_shell = dir.join("by-shell.sql");
+        let shell = run_child(
+            "sh",
+            &["-c", &format!("echo x > '{}'", by_shell.display())],
+            None,
+            &[],
+            Duration::from_secs(10),
+            &mut cancel,
+            &progress,
+            Some(nobody),
+        )
+        .await;
+        assert!(!shell.success(), "{shell:?}");
+        assert!(!by_shell.exists());
+
+        let out = dir.join("postgres.sql");
+        dump_to_file(
+            "sh",
+            &["-c", "id -u; echo 'a warning' >&2"],
+            &out,
+            Some(nobody),
+            &mut cancel,
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!("{}\n", nobody.0),
+            "written by the dump tool, as nobody"
+        );
+        let meta = std::fs::symlink_metadata(&out).unwrap();
+        assert_eq!((meta.uid(), mode(&out)), (0, 0o600));
+        assert_eq!(mode(&dir), 0o700);
+        let (bytes, _) = crate::sha256_file(&out).await.unwrap();
+        assert_eq!(bytes, format!("{}\n", nobody.0).len() as u64);
     }
 }
