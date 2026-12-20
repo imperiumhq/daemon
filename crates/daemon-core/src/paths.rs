@@ -12,11 +12,11 @@ pub struct Paths {
 impl Default for Paths {
     fn default() -> Self {
         Self {
-            binary: PathBuf::from("/usr/local/bin/serverosd"),
-            config_dir: PathBuf::from("/etc/serveros"),
-            state_dir: PathBuf::from("/var/lib/serveros"),
-            log_dir: PathBuf::from("/var/log/serveros"),
-            run_dir: PathBuf::from("/run/serveros"),
+            binary: PathBuf::from("/usr/local/bin/imperiumd"),
+            config_dir: PathBuf::from("/etc/imperium"),
+            state_dir: PathBuf::from("/var/lib/imperium"),
+            log_dir: PathBuf::from("/var/log/imperium"),
+            run_dir: PathBuf::from("/run/imperium"),
         }
     }
 }
@@ -36,7 +36,7 @@ impl Paths {
     }
 
     pub fn config_file(&self) -> PathBuf {
-        self.config_dir.join("daemon.toml")
+        self.config_dir.join("imperium.toml")
     }
 
     pub fn private_key(&self) -> PathBuf {
@@ -95,7 +95,7 @@ impl Paths {
     }
 
     pub fn systemd_unit(&self) -> PathBuf {
-        PathBuf::from("/etc/systemd/system/serverosd.service")
+        PathBuf::from("/etc/systemd/system/imperiumd.service")
     }
 
     pub fn owned_directories(&self) -> Vec<(PathBuf, u32)> {
@@ -120,19 +120,19 @@ mod tests {
 
         assert_eq!(
             paths.config_file(),
-            PathBuf::from("/tmp/sandbox/etc/serveros/daemon.toml")
+            PathBuf::from("/tmp/sandbox/etc/imperium/imperium.toml")
         );
         assert_eq!(
             paths.state_db(),
-            PathBuf::from("/tmp/sandbox/var/lib/serveros/state.db")
+            PathBuf::from("/tmp/sandbox/var/lib/imperium/state.db")
         );
         assert_eq!(
             paths.actions_log(),
-            PathBuf::from("/tmp/sandbox/var/log/serveros/actions.log")
+            PathBuf::from("/tmp/sandbox/var/log/imperium/actions.log")
         );
         assert_eq!(
             paths.binary,
-            PathBuf::from("/tmp/sandbox/usr/local/bin/serverosd")
+            PathBuf::from("/tmp/sandbox/usr/local/bin/imperiumd")
         );
     }
 
@@ -141,11 +141,11 @@ mod tests {
         let modes: Vec<(PathBuf, u32)> = Paths::default().owned_directories();
         let config = modes
             .iter()
-            .find(|(p, _)| p == Path::new("/etc/serveros"))
+            .find(|(p, _)| p == Path::new("/etc/imperium"))
             .unwrap();
         let logs = modes
             .iter()
-            .find(|(p, _)| p == Path::new("/var/log/serveros"))
+            .find(|(p, _)| p == Path::new("/var/log/imperium"))
             .unwrap();
 
         assert_eq!(config.1, 0o700);

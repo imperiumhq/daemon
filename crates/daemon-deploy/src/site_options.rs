@@ -9,7 +9,7 @@ use daemon_jobs::Failure;
 pub use daemon_protocol::{BasicAuth, PathRedirect, SiteOptions};
 
 /// Where each app's switches are kept, by the stem of its site file.
-pub const SITES_DIR: &str = "/var/lib/serveros/sites";
+pub const SITES_DIR: &str = "/var/lib/imperium/sites";
 
 /// Where the daemon serves maintenance pages, on loopback only. A site in
 /// maintenance sends its visitors here instead of to the app, so every

@@ -56,7 +56,7 @@ pub fn plan(ruleset: &Ruleset, port: u16, proto: &str, open: bool) -> Result<Vec
     }
     if !open {
         if ruleset.backend == FirewallBackend::None {
-            return Err("No firewall backend is set for this machine, so there's nothing to close the port with. Set `[integrations] firewall` in /etc/serveros/daemon.toml.".into());
+            return Err("No firewall backend is set for this machine, so there's nothing to close the port with. Set `[integrations] firewall` in /etc/imperium/imperium.toml.".into());
         }
         if !ruleset.installed {
             return Err(format!("{name} isn't installed on this machine, so nothing can close the port. Install it (apt install {name}) and turn it on first."));
