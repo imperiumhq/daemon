@@ -11,7 +11,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum FileError {
-    #[error("{0} is outside the directories ServerOS may reach")]
+    #[error("{0} is outside the directories Imperium may reach")]
     OutsideRoots(PathBuf),
     #[error("{0} resolves through a symlink to outside the permitted directories")]
     SymlinkEscape(PathBuf),
@@ -257,7 +257,7 @@ impl Files {
 
         let mut temp = OsString::from(".");
         temp.push(&name);
-        temp.push(".serveros-tmp");
+        temp.push(".imperium-tmp");
         let temp_path = parent.join(&temp);
         let io = |source| FileError::Io {
             path: temp_path.clone(),
@@ -294,7 +294,7 @@ impl Files {
         Ok(backup)
     }
 
-    /// Copies the file `name` to `<name>.serveros-backup-<unix seconds>`
+    /// Copies the file `name` to `<name>.imperium-backup-<unix seconds>`
     /// beside it. If something has that name already (an earlier copy
     /// from the same second, or a link put there), the next few seconds
     /// are tried, then the write is refused: nothing that's there is ever
@@ -308,7 +308,7 @@ impl Files {
 
         for stamp in stamp..stamp + BACKUP_NAMES_TRIED {
             let mut backup_name = name.to_os_string();
-            backup_name.push(format!(".serveros-backup-{stamp}"));
+            backup_name.push(format!(".imperium-backup-{stamp}"));
             let backup_path = real.with_file_name(&backup_name);
             let io = |source| FileError::Io {
                 path: backup_path.clone(),
@@ -507,9 +507,9 @@ mod tests {
 
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
-        assert!(backup.to_string_lossy().contains(".serveros-backup-"));
+        assert!(backup.to_string_lossy().contains(".imperium-backup-"));
         assert_eq!(mode_of(&path), 0o640);
-        assert!(!root.join(".config.yml.serveros-tmp").exists());
+        assert!(!root.join(".config.yml.imperium-tmp").exists());
 
         assert!(files
             .write(&root.join("fresh.txt"), b"x", Some(0o600))
@@ -579,13 +579,13 @@ mod tests {
         for t in stamp..stamp + 2 {
             symlink(
                 host.join("from-backup"),
-                volume.join(format!("note.txt.serveros-backup-{t}")),
+                volume.join(format!("note.txt.imperium-backup-{t}")),
             )
             .unwrap();
         }
         symlink(
             host.join("from-temp"),
-            volume.join(".note.txt.serveros-tmp"),
+            volume.join(".note.txt.imperium-tmp"),
         )
         .unwrap();
 
@@ -604,7 +604,7 @@ mod tests {
             fs::read(&backup).unwrap(),
             b"content chosen in the container\n"
         );
-        assert!(!volume.join(".note.txt.serveros-tmp").exists());
+        assert!(!volume.join(".note.txt.imperium-tmp").exists());
     }
 
     #[test]
@@ -617,7 +617,7 @@ mod tests {
         for t in stamp..stamp + 60 {
             symlink(
                 host.join("from-backup"),
-                volume.join(format!("note.txt.serveros-backup-{t}")),
+                volume.join(format!("note.txt.imperium-backup-{t}")),
             )
             .unwrap();
         }

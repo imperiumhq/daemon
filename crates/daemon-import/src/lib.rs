@@ -10,9 +10,9 @@ use thiserror::Error;
 pub enum ImportError {
     #[error("{0} was not found in the last scan; rescan and try again")]
     UnknownService(String),
-    #[error("{0} is already managed by ServerOS")]
+    #[error("{0} is already managed by Imperium")]
     AlreadyManaged(String),
-    #[error("{0} is not managed by ServerOS")]
+    #[error("{0} is not managed by Imperium")]
     NotManaged(String),
     #[error("{0}")]
     Services(#[from] daemon_services::ServiceError),

@@ -274,7 +274,7 @@ fn literal(value: &str) -> String {
 
 /// A dollar-quote tag that isn't in `body`.
 fn dollar_tag(body: &str) -> String {
-    let mut tag = String::from("serveros");
+    let mut tag = String::from("imperium");
     while body.contains(&format!("${tag}$")) {
         tag.push('_');
     }
@@ -1022,12 +1022,12 @@ CREATE DATABASE postgres WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROV
         let out = rewrite(&mut script, PG_DUMP);
         assert!(!out.contains("FORCE"));
         assert!(out.contains(
-            "DO $serveros$BEGIN PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = 'Shop \"EU\"' AND pid <> pg_catalog.pg_backend_pid(); END$serveros$;\nDROP DATABASE IF EXISTS \"Shop \"\"EU\"\"\";\n"
+            "DO $imperium$BEGIN PERFORM pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = 'Shop \"EU\"' AND pid <> pg_catalog.pg_backend_pid(); END$imperium$;\nDROP DATABASE IF EXISTS \"Shop \"\"EU\"\"\";\n"
         ));
         // Connected as app this time: postgres is dropped and made again.
         assert!(!out.contains("\nDROP ROLE IF EXISTS app;\n"));
         assert!(out.contains("\nDROP ROLE IF EXISTS postgres;\n"));
-        assert_eq!(dollar_tag("x $serveros$ y"), "$serveros_$");
+        assert_eq!(dollar_tag("x $imperium$ y"), "$imperium_$");
     }
 
     #[test]

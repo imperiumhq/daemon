@@ -167,7 +167,7 @@ impl Uploading {
                     ),
                 )
                 .with_next_step(format!(
-                    "Check that serverosd can write to {}.",
+                    "Check that imperiumd can write to {}.",
                     dir.display()
                 ))
             })

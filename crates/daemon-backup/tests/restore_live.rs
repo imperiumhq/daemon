@@ -1,5 +1,5 @@
 //! Restores into real database containers, with the app still connected:
-//! `SERVEROS_LIVE_DOCKER=1 cargo test -p daemon-backup --test restore_live
+//! `IMPERIUM_LIVE_DOCKER=1 cargo test -p daemon-backup --test restore_live
 //! -- --ignored --nocapture`. Needs Docker; pulls postgres:16, postgres:12
 //! and mysql:8.4 if missing. Leaves nothing behind.
 
@@ -199,7 +199,7 @@ async fn postgres_restores_with_the_app_connected(image: &str) {
 #[tokio::test]
 #[ignore]
 async fn postgres_16_restores_with_the_app_connected_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     postgres_restores_with_the_app_connected("postgres:16").await;
@@ -208,7 +208,7 @@ async fn postgres_16_restores_with_the_app_connected_on_a_real_docker() {
 #[tokio::test]
 #[ignore]
 async fn postgres_12_restores_with_the_app_connected_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     postgres_restores_with_the_app_connected("postgres:12").await;
@@ -217,7 +217,7 @@ async fn postgres_12_restores_with_the_app_connected_on_a_real_docker() {
 #[tokio::test]
 #[ignore]
 async fn mysql_restores_with_the_app_holding_a_table_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     let name = format!("sos-restore-my-{}", std::process::id());

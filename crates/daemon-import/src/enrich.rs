@@ -186,7 +186,7 @@ pub fn warnings(
     }
 
     if service.details.contains_key("pre_existing_failure") {
-        notes.push("this service was already failed before ServerOS looked; it is reported as found, not caused".into());
+        notes.push("this service was already failed before Imperium looked; it is reported as found, not caused".into());
     }
 
     if let Some(exec) = &service.exec {
@@ -202,11 +202,11 @@ pub fn warnings(
     }
 
     if service.manager == ServiceManager::Manual && service.user.as_deref() == Some("root") {
-        notes.push("runs as root with no unit file or supervisor; ServerOS can watch it but cannot restart it safely".into());
+        notes.push("runs as root with no unit file or supervisor; Imperium can watch it but cannot restart it safely".into());
     }
 
     if matches!(service.manager, ServiceManager::Screen) {
-        notes.push("runs inside screen or tmux; it will not survive a reboot and ServerOS cannot restart it".into());
+        notes.push("runs inside screen or tmux; it will not survive a reboot and Imperium cannot restart it".into());
     }
 
     if let Some(previous) = previous_owner_of_port {
