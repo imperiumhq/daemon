@@ -361,7 +361,7 @@ async fn refuse(
     answer(
         client,
         "403 Forbidden",
-        &format!("ServerOS blocked {name}: {why}\n"),
+        &format!("imperiumd blocked {name}: {why}\n"),
     )
     .await
 }
@@ -595,7 +595,7 @@ mod tests {
         for _ in 0..2 {
             let no = exchange(addr, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n", b"").await;
             assert!(no.starts_with("HTTP/1.1 403"), "{no}");
-            assert!(no.contains("ServerOS blocked example.com"), "{no}");
+            assert!(no.contains("imperiumd blocked example.com"), "{no}");
         }
         let other_port = exchange(addr, b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n", b"").await;
         assert!(other_port.starts_with("HTTP/1.1 403"), "{other_port}");

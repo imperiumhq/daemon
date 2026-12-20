@@ -5,7 +5,7 @@ use daemon_core::Paths;
 pub fn run(paths: Paths, json: bool) -> anyhow::Result<()> {
     let socket = paths.control_socket();
     let mut stream = std::os::unix::net::UnixStream::connect(&socket).map_err(|e| {
-        anyhow::anyhow!("the daemon is not running or {} is not reachable ({e}). Try `systemctl status serverosd`.", socket.display())
+        anyhow::anyhow!("the daemon is not running or {} is not reachable ({e}). Try `systemctl status imperiumd`.", socket.display())
     })?;
 
     stream.write_all(b"status\n")?;
@@ -20,7 +20,7 @@ pub fn run(paths: Paths, json: bool) -> anyhow::Result<()> {
     let status: serde_json::Value = serde_json::from_str(&body)?;
     let get = |k: &str| status.get(k).cloned().unwrap_or(serde_json::Value::Null);
 
-    println!("serverosd {}", get("version").as_str().unwrap_or("?"));
+    println!("imperiumd {}", get("version").as_str().unwrap_or("?"));
     println!(
         "  machine:     {}",
         get("machine_id").as_str().unwrap_or("?")

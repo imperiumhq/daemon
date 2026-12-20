@@ -11,7 +11,7 @@ use daemon_core::error_reports;
 use daemon_core::{BuildInfo, Paths};
 
 #[derive(Parser)]
-#[command(name = "imperiumd", version = BuildInfo::current().version, about = "The ImperiumHQ daemon")]
+#[command(name = "imperiumd", version = BuildInfo::current().version, about = "The Imperium daemon")]
 struct Cli {
     #[arg(long, global = true, hide = true)]
     root: Option<PathBuf>,

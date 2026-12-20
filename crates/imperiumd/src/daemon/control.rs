@@ -122,7 +122,7 @@ async fn on_connected(app: &App, link: &Link) {
         app.raise(Event {
             kind: EventKind::UpdateApplied,
             severity: Severity::Info,
-            summary: format!("serverosd updated from {} to {}", marker.from, marker.to),
+            summary: format!("imperiumd updated from {} to {}", marker.from, marker.to),
             detail: None,
             service: None,
             data: Default::default(),
@@ -397,7 +397,7 @@ pub async fn consider_update(app: &Arc<App>, candidate: Candidate, approved: boo
             app.raise(Event {
                 kind: EventKind::UpdateAvailable,
                 severity: Severity::Info,
-                summary: format!("serverosd {} is available", candidate.version),
+                summary: format!("imperiumd {} is available", candidate.version),
                 detail: Some(reason),
                 service: None,
                 data: [("version".to_string(), candidate.version.clone())].into(),
