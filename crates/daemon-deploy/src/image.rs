@@ -1,5 +1,5 @@
 //! Deploying a prebuilt image: pull it with the job's registry logins and
-//! tag it as the release's own image, `serveros/<app>:<commit>`, so starting,
+//! tag it as the release's own image, `imperium/<app>:<commit>`, so starting,
 //! health checks, releases and rollback work as they do for a build.
 
 use std::time::Duration;
@@ -42,7 +42,7 @@ fn pull_failure(image: &str, outcome: ChildOutcome) -> Failure {
                 Failure::new("pull", format!("the registry wouldn't let this machine pull {image}"))
                     .with_output(tail)
                     .with_next_step(
-                        "Check the image name, and add a login for its registry in the app's registry settings in ServerOS.",
+                        "Check the image name, and add a login for its registry in the app's registry settings in Imperium.",
                     )
             } else if said(&["manifest unknown", "not found", "no such image"]) {
                 Failure::new("pull", format!("{image} isn't in its registry"))

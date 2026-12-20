@@ -247,7 +247,7 @@ async fn ask(target: Target<'_>, path: &str) -> Result<u16, Probe> {
         .await
         .map_err(|_| Probe::Refused)?;
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: serverosd-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: imperiumd-health\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         target.host()
     );
     stream

@@ -44,7 +44,7 @@ fn unsupported(name: &str) -> Failure {
     Failure::new(
         "install",
         format!(
-            "ServerOS installs Docker on Debian, Ubuntu, Fedora and the RHEL family, and this machine runs {name}"
+            "Imperium installs Docker on Debian, Ubuntu, Fedora and the RHEL family, and this machine runs {name}"
         ),
     )
     .with_next_step("Install Docker yourself (docs.docker.com/engine/install), then try again.")
@@ -379,7 +379,7 @@ mod tests {
             assert_eq!(failure.phase, "install");
             assert!(failure
                 .message
-                .starts_with("ServerOS installs Docker on Debian"));
+                .starts_with("Imperium installs Docker on Debian"));
             assert!(failure.next_step.unwrap().contains("docs.docker.com"));
         }
         assert!(distro("PRETTY_NAME=\"Alpine Linux v3.20\"\nID=alpine\n")

@@ -39,7 +39,7 @@ pub async fn ensure_deploy_key(
 
     if !private.exists() {
         let (_tx, mut cancel) = watch::channel(false);
-        let comment = format!("serveros-{}", sanitise(service));
+        let comment = format!("imperium-{}", sanitise(service));
         let outcome = run_child(
             "ssh-keygen",
             &[
@@ -197,9 +197,9 @@ pub(crate) fn reach_hint(repo: &str, has_token: bool, output: &[String]) -> &'st
     if refused && is_ssh(repo) {
         "Add the machine's deploy key to the repository (Settings → Deploy keys)."
     } else if refused && has_token {
-        "The git host refused ServerOS's access to this repository. Reconnect the git host in ServerOS, then try again."
+        "The git host refused Imperium's access to this repository. Reconnect the git host in Imperium, then try again."
     } else if refused {
-        "If the repository is private, connect its git host in ServerOS, or use its SSH address and add the machine's deploy key."
+        "If the repository is private, connect its git host in Imperium, or use its SSH address and add the machine's deploy key."
     } else if output
         .iter()
         .any(|l| l.contains("couldn't find remote ref") || l.contains("not our ref"))
@@ -299,7 +299,7 @@ pub async fn resolve_ref(
     if !valid_repo(repo) {
         return Err(Failure::new(
             "resolve",
-            format!("{repo:?} is not a repository URL ServerOS will fetch from"),
+            format!("{repo:?} is not a repository URL Imperium will fetch from"),
         ));
     }
     let wanted = git_ref.map(str::trim).filter(|r| !r.is_empty());
@@ -399,7 +399,7 @@ pub async fn fetch(
     if !valid_repo(repo) {
         return Err(Failure::new(
             "fetch",
-            format!("{repo:?} is not a repository URL ServerOS will fetch from"),
+            format!("{repo:?} is not a repository URL Imperium will fetch from"),
         ));
     }
 
@@ -685,8 +685,8 @@ mod tests {
         assert!(!valid_commit("main"));
         assert!(!valid_commit("HEAD~1"));
 
-        assert!(valid_repo("git@github.com:serveroshq/app.git"));
-        assert!(valid_repo("https://github.com/serveroshq/app.git"));
+        assert!(valid_repo("git@github.com:imperiumhq/app.git"));
+        assert!(valid_repo("https://github.com/imperiumhq/app.git"));
         assert!(!valid_repo("--upload-pack=evil"));
         assert!(!valid_repo("ftp://x"));
     }
@@ -1032,21 +1032,21 @@ mod tests {
         let ssh = git_env(
             "git@github.com:acme/app.git",
             Auth {
-                deploy_key: Some(Path::new("/var/lib/serveros/keys/web")),
+                deploy_key: Some(Path::new("/var/lib/imperium/keys/web")),
                 token: Some("ghs_x"),
             },
         );
         assert!(ssh.iter().all(|(k, _)| k != "GIT_CONFIG_COUNT"));
         assert!(ssh
             .iter()
-            .any(|(k, v)| k == "GIT_SSH_COMMAND" && v.contains("/var/lib/serveros/keys/web")));
+            .any(|(k, v)| k == "GIT_SSH_COMMAND" && v.contains("/var/lib/imperium/keys/web")));
     }
 
     #[test]
     fn key_paths_are_sanitised() {
-        let (private, public) = key_paths(Path::new("/var/lib/serveros/keys"), "shop/web");
+        let (private, public) = key_paths(Path::new("/var/lib/imperium/keys"), "shop/web");
 
-        assert_eq!(private, PathBuf::from("/var/lib/serveros/keys/shop-web"));
-        assert_eq!(public, PathBuf::from("/var/lib/serveros/keys/shop-web.pub"));
+        assert_eq!(private, PathBuf::from("/var/lib/imperium/keys/shop-web"));
+        assert_eq!(public, PathBuf::from("/var/lib/imperium/keys/shop-web.pub"));
     }
 }

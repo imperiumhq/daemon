@@ -313,7 +313,7 @@ async fn run(dir: &Path, request: Request<'_>) -> Result<RepoFiles, Failure> {
     if !git::valid_repo(repo) {
         return Err(Failure::new(
             "inspect",
-            format!("{repo:?} is not a repository URL ServerOS will fetch from"),
+            format!("{repo:?} is not a repository URL Imperium will fetch from"),
         ));
     }
     let wanted = request.git_ref.map(str::trim).filter(|r| !r.is_empty());

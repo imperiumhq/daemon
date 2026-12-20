@@ -1,16 +1,16 @@
-//! Test harness for deploys; not shipped. It does what serverosd does with
+//! Test harness for deploys; not shipped. It does what imperiumd does with
 //! `deploy`, `repo_inspect`, `docker_install` and `resolve_ref` jobs, minus
 //! the panel connection: it takes jobs as the panel sends them, one JSON
 //! line per connection on a unix socket, runs each through the real job
 //! runner and the daemon's own Deployer, and answers with the job's final
 //! update and its log as one JSON line. Secrets are scrubbed from the log
-//! as serverosd scrubs them.
+//! as imperiumd scrubs them.
 //!
 //!   deploy-harness serve --socket /run/sosdeploy.sock \
-//!       [--network-state /var/lib/serveros-net]
+//!       [--network-state /var/lib/imperium-net]
 //!   echo '{"type":"deploy",...}' | socat - UNIX-CONNECT:/run/sosdeploy.sock
 //!
-//! Every job update is also appended to `/var/lib/serveros/harness.log`.
+//! Every job update is also appended to `/var/lib/imperium/harness.log`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -36,7 +36,7 @@ struct DeployHandler {
 }
 
 /// This machine's address on each network the network-harness has up, as
-/// serverosd reads them from its own state. None when it has none.
+/// imperiumd reads them from its own state. None when it has none.
 fn network_addresses(dir: &std::path::Path) -> Vec<String> {
     let db = dir.join("state.db");
     if !db.exists() {
@@ -63,7 +63,7 @@ impl Handler for DeployHandler {
             match ctx.command.job.clone() {
                 Job::Deploy(spec) => {
                     let result = deployer.deploy(&ctx, &spec).await;
-                    // As serverosd does: rollbacks and scaling read the
+                    // As imperiumd does: rollbacks and scaling read the
                     // domains the app was last deployed with.
                     if result.is_ok() {
                         let _ = deployer.state.kv_set(
@@ -82,7 +82,7 @@ impl Handler for DeployHandler {
                     tls_mode,
                     env,
                 } => {
-                    // As serverosd does, from the networks the
+                    // As imperiumd does, from the networks the
                     // network-harness beside it was told to have.
                     let networks = network_addresses(&network_state);
                     if edge {
@@ -186,7 +186,7 @@ impl Handler for DeployHandler {
         })
     }
 
-    // As serverosd's handler: settings, build settings, tokens and
+    // As imperiumd's handler: settings, build settings, tokens and
     // registry passwords are scrubbed from the log.
     fn known_secrets(&self, job: &Job) -> Vec<String> {
         match job {
@@ -232,7 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let socket = PathBuf::from(arg(&args, "--socket").unwrap_or("/run/sosdeploy.sock".into()));
     let network_state =
-        PathBuf::from(arg(&args, "--network-state").unwrap_or("/var/lib/serveros-net".into()));
+        PathBuf::from(arg(&args, "--network-state").unwrap_or("/var/lib/imperium-net".into()));
     let paths = Paths::default();
     for (dir, _) in paths.owned_directories() {
         std::fs::create_dir_all(dir)?;
@@ -249,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     });
 
-    // As serverosd does when it starts: copies nothing knows of go.
+    // As imperiumd does when it starts: copies nothing knows of go.
     {
         let deployer = Arc::clone(&deployer);
         tokio::spawn(async move {

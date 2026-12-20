@@ -97,7 +97,7 @@ fn open_dir(parent: &Dir, path: &Path, user: &AppUser) -> Result<Dir, Failure> {
         Failure::new(
             "prepare",
             format!(
-                "{} is a link or not a folder, so ServerOS left it alone ({e})",
+                "{} is a link or not a folder, so Imperium left it alone ({e})",
                 path.display()
             ),
         )
@@ -614,7 +614,7 @@ async fn build(
     // first release) just fetches everything, as before.
     let _ = checkout
         .git(
-            &["update-ref", "refs/serveros/live", "HEAD"],
+            &["update-ref", "refs/imperium/live", "HEAD"],
             cancel,
             progress,
         )
@@ -881,7 +881,7 @@ mod tests {
         assert_eq!(
             sh(
                 &std::fs::read_link(&app).unwrap(),
-                "git rev-parse refs/serveros/live"
+                "git rev-parse refs/imperium/live"
             ),
             sh(&live_two, "git rev-parse HEAD")
         );
@@ -1064,7 +1064,7 @@ mod tests {
 
         // The ledger swapped for a link: the next release replaces the
         // link with the ledger, and nothing is written where it pointed.
-        let target = outside.join("written-by-serverosd");
+        let target = outside.join("written-by-imperiumd");
         std::fs::remove_file(&ledger).unwrap();
         symlink(&target, &ledger).unwrap();
         go(spec(&app, &upstream, &commits[1], "true"))

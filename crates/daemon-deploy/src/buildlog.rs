@@ -224,7 +224,7 @@ pub fn rate_limit_failure(phase: &str, tail: Vec<String>) -> Failure {
     Failure::new(phase, "Docker Hub's pull limit was reached")
         .with_output(tail)
         .with_next_step(
-            "Docker Hub limits how many images a machine can pull without signing in. Add a Docker Hub login to the app's registry settings in ServerOS, or wait a few hours and deploy again.",
+            "Docker Hub limits how many images a machine can pull without signing in. Add a Docker Hub login to the app's registry settings in Imperium, or wait a few hours and deploy again.",
         )
 }
 
@@ -232,7 +232,7 @@ pub fn out_of_space_failure(phase: &str, tail: Vec<String>) -> Failure {
     Failure::new(phase, "the machine ran out of disk space")
         .with_output(tail)
         .with_next_step(
-            "Free some space: remove images nothing uses from the machine's Docker page in ServerOS, or resize the disk. Then deploy again.",
+            "Free some space: remove images nothing uses from the machine's Docker page in Imperium, or resize the disk. Then deploy again.",
         )
 }
 
@@ -276,7 +276,7 @@ pub fn build_failure(phase: &str, outcome: ChildOutcome, what: &str) -> Failure 
             Failure::new("cancelled", format!("{what} cancelled")).with_output(tail)
         }
         ChildOutcome::Unstartable(e) => Failure::new(phase, e)
-            .with_next_step("Install Docker from the machine's page in ServerOS."),
+            .with_next_step("Install Docker from the machine's page in Imperium."),
     }
 }
 
@@ -473,7 +473,7 @@ ERROR: failed to build: failed to solve: process "/bin/bash --login -c npm run b
         );
         assert_eq!(
             failure.next_step.as_deref(),
-            Some("Install Docker from the machine's page in ServerOS.")
+            Some("Install Docker from the machine's page in Imperium.")
         );
     }
 }
