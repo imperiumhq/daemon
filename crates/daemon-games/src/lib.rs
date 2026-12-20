@@ -1,5 +1,6 @@
 pub mod api;
 pub mod backup;
+pub mod configfiles;
 pub mod console;
 pub mod egg;
 pub mod files;

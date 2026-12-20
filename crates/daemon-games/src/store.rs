@@ -89,7 +89,7 @@ impl Store {
         match std::fs::remove_file(self.spec_path(uuid)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NotFound(uuid))
+                return Err(Error::NotFound(uuid));
             }
             Err(e) => return Err(e.into()),
         }

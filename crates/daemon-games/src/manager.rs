@@ -14,7 +14,7 @@ use crate::model::{PowerAction, ServerSpec, ServerState, StopMethod};
 use crate::runtime::Runtime;
 use crate::server::Server;
 use crate::store::Store;
-use crate::{stats, Error, Result};
+use crate::{Error, Result, stats};
 
 const KILL_WAIT: Duration = Duration::from_secs(15);
 
