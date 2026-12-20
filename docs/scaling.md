@@ -20,8 +20,8 @@ written), and 300 at the most.
 ```json
 {
   "service": "shop", "commit": "4f2a9c…", "replicas": 4, "wanted": 4,
-  "copies": [{ "container": "serveros-shop-4f2a9c1e0b7d-c2", "port": 23104 }, …],
-  "started": ["serveros-shop-4f2a9c1e0b7d-c2", …], "stopped": [],
+  "copies": [{ "container": "imperium-shop-4f2a9c1e0b7d-c2", "port": 23104 }, …],
+  "started": ["imperium-shop-4f2a9c1e0b7d-c2", …], "stopped": [],
   "memory": { "available_mb": 2900, "reserve_mb": 400, "per_copy_mb": 160 },
   "note": null
 }
@@ -41,7 +41,7 @@ An app is refused, with the reason, when it:
   `compose_service` (see below; else set replicas in the file);
 - has no health check, so a copy can't be told to be up before it's sent
   requests;
-- isn't served by ServerOS's reverse proxy (no domain, or the external
+- isn't served by Imperium's reverse proxy (no domain, or the external
   proxy), which is what shares requests between copies;
 - writes data on the machine, to a volume or a bind mount, which copies
   would share, unless the job says `shared_storage` (below);
@@ -79,7 +79,7 @@ For an app run from a Compose file, `compose_service` names the one
 stateless service in it to scale, run as `docker compose up -d
 --no-recreate --scale web=3 web` in the app's Compose folder, within the
 job's time. What already runs is left as it is, and Compose names the
-copies (`serveros-www-web-1`, `-2`, …). The name has to be one Compose
+copies (`imperium-www-web-1`, `-2`, …). The name has to be one Compose
 takes (`[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}`), and one that looks like a
 database (`db`, `postgres`, `app-redis` and the like) is refused, since
 each copy of one would keep data of its own. The result has `replicas` as
@@ -216,7 +216,7 @@ stopped partway, are removed the next time the app is scaled.
 
 When the daemon starts, it also removes every container that carries an
 app's label and is named as a copy of one of its releases
-(`serveros-<app>-<commit>-c2` and on), when it's neither a copy the ledger
+(`imperium-<app>-<commit>-c2` and on), when it's neither a copy the ledger
 keeps for the live release nor on a port the proxy sends the app to: left
 by a daemon stopped, or a job cut off, partway through a scale, or by a
 deploy killed before its release was recorded. An app with a job running
@@ -326,7 +326,7 @@ first line, which only an edge site may have.
   out, it keeps the ones it has.
 - `tls_mode`: `auto` gets a certificate the usual way. `origin_ca` serves
   HTTPS with the certificate and key the job carries in `env`
-  (`SERVEROS_ORIGIN_CERT`, `SERVEROS_ORIGIN_KEY`), kept in the proxy's
+  (`IMPERIUM_ORIGIN_CERT`, `IMPERIUM_ORIGIN_KEY`), kept in the proxy's
   folder as `<app>.origin/`, readable only by root and the proxy's group,
   and covering the site's wildcards too. `tunnel` serves plain HTTP for a
   tunnel in front. `dns01` isn't done yet: no proxy here gets a

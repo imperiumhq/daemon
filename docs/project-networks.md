@@ -70,7 +70,7 @@ behind.
 
 - `wireguard-tools`, if `wg` is missing, with apt, dnf or yum.
 - A private key for the network, made on the machine the first time and
-  kept in `/var/lib/serveros/networks/{network}.key` (0600, in a 0700
+  kept in `/var/lib/imperium/networks/{network}.key` (0600, in a 0700
   folder). It is never sent anywhere; the job answers with the public key.
   The config `wg syncconf` reads holds the key, so it is written beside it
   and deleted straight after.
@@ -118,10 +118,10 @@ network can sit in it too).
 - **ufw**: one `ufw allow` per rule. Rules a changed `up` no longer needs
   are deleted.
 - **nftables**: the rules go in a chain of the network's own, `net_{id}`,
-  in the `inet serveros` table, jumped to from its `input` chain (made only
+  in the `inet imperium` table, jumped to from its `input` chain (made only
   if it's missing, so an existing policy isn't reset). Since a drop in any
   input chain is final, the same rules also go at the top of every other
-  inet table's input chain, tagged `serveros:net_{id}`, and come out by
+  inet table's input chain, tagged `imperium:net_{id}`, and come out by
   that tag. `ip` and `ip6` tables are left to iptables-nft.
 - **iptables**: a chain `SOS-{id}`, jumped to from the top of `INPUT`.
 - **none**: no rules.

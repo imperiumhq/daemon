@@ -5,7 +5,7 @@ how it starts the new release, checks it, moves traffic to it, and puts
 things back when something fails. Rollbacks and Compose apps are here too.
 Everything here is checked by `make test`; the container and Compose
 paths also run against a real Docker with
-`SERVEROS_LIVE_DOCKER=1 cargo test -p daemon-deploy --test deploy_live -- --ignored`.
+`IMPERIUM_LIVE_DOCKER=1 cargo test -p daemon-deploy --test deploy_live -- --ignored`.
 
 These are the fields of a deploy that decide how the app runs. All of them
 are optional.
@@ -20,7 +20,7 @@ are optional.
   "health": { "path": "/up", "expected_status": 0, "timeout_secs": 10,
               "retries": 5, "start_period_secs": 60, "interval_secs": 3 },
   "volumes": [ { "name": "uploads", "path": "/var/www/storage" } ],
-  "network": "serveros",
+  "network": "imperium",
   "release_command": "php artisan migrate --force",
   "post_deploy_command": "php artisan queue:restart",
   "domains": ["shop.example.com"]
@@ -61,7 +61,7 @@ checked.
 
 Each release is published on `127.0.0.1` on a port from 20000 to 29999,
 picked from the app's name and commit. When that port is taken (something
-listens on it, or another ServerOS container, running or stopped, has it),
+listens on it, or another Imperium container, running or stopped, has it),
 the next free one is used and the log says so.
 
 ## Settings
@@ -125,7 +125,7 @@ Folders the image declares with `VOLUME` each get a named volume, the
 same for every release, so a deploy never starts the app over empty.
 
 `volumes` adds the app's own. Each is the Docker volume
-`serveros-<service>-<name>`, labelled with the app. Names are lowercase
+`imperium-<service>-<name>`, labelled with the app. Names are lowercase
 letters, digits, dots, dashes and underscores, up to 63. Paths are
 absolute, can't be `/`, and can't be listed twice. Where an app's volume
 and a `VOLUME` folder are the same path, the app's volume is mounted.
@@ -138,7 +138,7 @@ with `delete_data`.
 ## Network
 
 With `network` set, the network is made if it's missing (a bridge,
-labelled as ServerOS's) and the container joins it with the service's
+labelled as Imperium's) and the container joins it with the service's
 name as its address there, so apps on one machine reach each other by
 name: `http://shop-api:3000`.
 
@@ -259,7 +259,7 @@ password with spaces in it goes whole. What a scrub can't catch:
   know the deploy's values.
 - Names Docker Compose makes from the settings. If a Compose file uses a
   setting in a container name, that name is kept as it is in the list of
-  services ServerOS manages, and in snapshot folders and manifests. Only
+  services Imperium manages, and in snapshot folders and manifests. Only
   the deploy that knows the value hides it.
 
 The live log reaches the panel in order and whole: when the link to the

@@ -21,7 +21,7 @@ daemons always have.
 A deploy with `compose_file` runs Compose whatever `build` says; asking for
 `railpack` or `image` with a Compose file fails before anything is touched.
 
-Every method ends with the image tagged `serveros/<app>:<commit>`, so
+Every method ends with the image tagged `imperium/<app>:<commit>`, so
 starting, health checks, releases and rollback work the same for all of
 them. An `image` deploy still needs a `commit` (7 to 64 hex characters) to
 name its release: an id the panel makes, like a hash of the image and the
@@ -62,7 +62,7 @@ log says so: the tools run as root with the settings in their own
 environment, so a setting can't be called something they, the loader or
 libc act on. That is `PATH`, `HOME`, `TMPDIR`, anything starting `LD_`,
 `GLIBC_`, `MALLOC_`, `DOCKER_`, `BUILDKIT_`, `BUILDX_`, `COMPOSE_`,
-`SERVEROS_`, `SYSTEMD_`, `DBUS_`, `XDG_`, `LC_`, `GIT_` or `SSH_`, and the
+`IMPERIUM_`, `SYSTEMD_`, `DBUS_`, `XDG_`, `LC_`, `GIT_` or `SSH_`, and the
 like (`root_reads` in `daemon-jobs` has the list). The `*_PROXY` names
 stay, as build arguments Docker defines. A Dockerfile `ARG`'s value is
 kept in the image's history, as Docker does with every build argument; for a token a
@@ -211,7 +211,7 @@ the deploy's `build` is the default one.
 ## Railpack
 
 The daemon runs Railpack **0.44.0**, downloaded the first time an app needs
-it to `/var/lib/serveros/bin/railpack-0.44.0` from its GitHub release, and
+it to `/var/lib/imperium/bin/railpack-0.44.0` from its GitHub release, and
 checked against the sha256 pinned in the daemon before it's used:
 
 | Machine | Archive | sha256 |
@@ -232,14 +232,14 @@ A build goes:
 2. The log says what Railpack found: the kind of app, the versions it
    picked, the start command, a static site's folder, and its warnings.
 3. `docker buildx build --load` with `BUILDKIT_SYNTAX` set to the frontend,
-   `cache-key=serveros-<app>` (so each app keeps its own package caches),
+   `cache-key=imperium-<app>` (so each app keeps its own package caches),
    the settings as secrets, and `--no-cache` for `no_cache`.
 
 Docker 29 and later keeps images in containerd, and its own BuildKit runs
 the build. Docker keeping images the older way can't run Railpack's merge
 steps, so the build runs in a BuildKit container instead, the
-`serveros-railpack` buildx builder, made the first time it's needed (its
-state is in `/var/lib/serveros/buildx`, apart from anyone's own builders).
+`imperium-railpack` buildx builder, made the first time it's needed (its
+state is in `/var/lib/imperium/buildx`, apart from anyone's own builders).
 
 Static sites (an `index.html`, or a `public` folder) and single-page apps
 built with Vite, Create React App, Angular and the like are served by Caddy
@@ -257,7 +257,7 @@ deploy needs, and fails with what to do when it hasn't:
 
 | Missing | Failure | Next step |
 | --- | --- | --- |
-| `docker` | Docker isn't installed on this machine | Install Docker from the machine's page in ServerOS. |
+| `docker` | Docker isn't installed on this machine | Install Docker from the machine's page in Imperium. |
 | dockerd | Docker is installed but isn't running | Start it with `systemctl start docker`, or install it again. |
 | Compose, for a Compose app | Docker Compose isn't installed on this machine | Install Docker from the machine's page (it comes with Compose). |
 | buildx, for Railpack | … needs Docker's buildx plugin … | Install Docker from the machine's page, or add a Dockerfile. |
