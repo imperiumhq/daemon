@@ -6,6 +6,8 @@ license.workspace = true
 description = "Game servers in containers: power, console, stats, installs, files and backups"
 
 [dependencies]
+bollard = "0.22"
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
