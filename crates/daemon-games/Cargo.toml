@@ -6,6 +6,7 @@ license.workspace = true
 description = "Game servers in containers: power, console, stats, installs, files and backups"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bollard = "0.22"
 daemon-backup.workspace = true
 daemon-capability.workspace = true
