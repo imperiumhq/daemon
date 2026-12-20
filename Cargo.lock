@@ -1432,6 +1432,7 @@ dependencies = [
  "daemon-core",
  "daemon-deploy",
  "daemon-files",
+ "daemon-games",
  "daemon-http",
  "daemon-identity",
  "daemon-import",

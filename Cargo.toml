@@ -58,6 +58,7 @@ daemon-supervisor = { path = "crates/daemon-supervisor" }
 daemon-selfupdate = { path = "crates/daemon-selfupdate" }
 daemon-uninstall = { path = "crates/daemon-uninstall" }
 daemon-network = { path = "crates/daemon-network" }
+daemon-games = { path = "crates/daemon-games" }
 
 anyhow = "1"
 thiserror = "2"
