@@ -21,7 +21,7 @@ time.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 hex.workspace = true
-hmac = "0.12"
+hmac = "0.13"
 libc.workspace = true
 
 [dev-dependencies]
