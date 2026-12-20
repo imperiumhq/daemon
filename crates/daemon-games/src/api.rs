@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::backup::Backups;
 use crate::console::Event;
+use crate::egg::{Egg, FromEgg};
 use crate::files::VolumeFiles;
 use crate::model::{PowerAction, ServerSpec, ServerState};
 use crate::{Error, Manager};
@@ -45,6 +46,7 @@ type Reply<T> = std::result::Result<T, Error>;
 pub fn router(api: Arc<Api>) -> Router {
     let servers = Router::new()
         .route("/", get(list_servers).post(create_server))
+        .route("/from-egg", post(create_from_egg))
         .route(
             "/{uuid}",
             get(get_server).put(update_server).delete(delete_server),
@@ -69,6 +71,7 @@ pub fn router(api: Arc<Api>) -> Router {
 
     Router::new()
         .route("/api/system", get(system))
+        .route("/api/eggs/parse", post(parse_egg))
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
         .with_state(api)
@@ -124,6 +127,26 @@ async fn create_server(
     State(api): Shared,
     Json(spec): Json<ServerSpec>,
 ) -> Reply<impl IntoResponse> {
+    let server = api.manager.create(spec).await?;
+    Ok((StatusCode::CREATED, Json(server.summary())))
+}
+
+#[derive(Deserialize)]
+struct EggRequest {
+    egg: Value,
+    #[serde(flatten)]
+    server: FromEgg,
+}
+
+async fn parse_egg(Json(egg): Json<Value>) -> Reply<impl IntoResponse> {
+    Ok(Json(Egg::parse(&egg.to_string())?))
+}
+
+async fn create_from_egg(
+    State(api): Shared,
+    Json(request): Json<EggRequest>,
+) -> Reply<impl IntoResponse> {
+    let spec = Egg::parse(&request.egg.to_string())?.server(request.server)?;
     let server = api.manager.create(spec).await?;
     Ok((StatusCode::CREATED, Json(server.summary())))
 }
@@ -390,11 +413,10 @@ async fn console_socket(api: Arc<Api>, uuid: Uuid, mut socket: WebSocket) {
                 let Ok(inbound) = serde_json::from_str::<Inbound>(text.as_str()) else {
                     continue;
                 };
-                if let Some(reply) = handle(&api, uuid, inbound).await {
-                    if !send(&mut socket, reply).await {
+                if let Some(reply) = handle(&api, uuid, inbound).await
+                    && !send(&mut socket, reply).await {
                         return;
                     }
-                }
             }
         }
     }
