@@ -1,24 +1,23 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use daemon_core::{BuildInfo, Paths};
 use daemon_games::serve::{self, Options};
+use daemon_games::settings::{write_private, Settings};
 
-pub struct ServeArgs {
-    pub listen: SocketAddr,
-    pub data_dir: Option<PathBuf>,
-    pub socket: String,
-    pub token_file: Option<PathBuf>,
-    pub backups_kept: usize,
+pub fn config_path(paths: &Paths, config: Option<PathBuf>) -> PathBuf {
+    config.unwrap_or_else(|| paths.config_dir.join("games.toml"))
 }
 
-pub fn serve(paths: Paths, args: ServeArgs) -> anyhow::Result<()> {
-    let token = match &args.token_file {
+pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::Result<()> {
+    let file = Settings::from_file(&config_path(&paths, config))?;
+    let env = Settings::from_env(|k| std::env::var(k).ok())?;
+    let settings = flags.over(env.over(file));
+    let token = match &settings.token_file {
         Some(file) => std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("could not read {}: {e}", file.display()))?,
         None => std::env::var("IMPERIUM_GAMES_TOKEN").map_err(|_| {
             anyhow::anyhow!(
-                "set IMPERIUM_GAMES_TOKEN or pass --token-file so the API isn't open to anyone"
+                "set IMPERIUM_GAMES_TOKEN, pass --token-file or run `imperiumd games init` so the API isn't open to anyone"
             )
         })?,
     };
@@ -30,23 +29,61 @@ pub fn serve(paths: Paths, args: ServeArgs) -> anyhow::Result<()> {
         .with_target(false)
         .try_init();
 
-    if !args.listen.ip().is_loopback() {
-        tracing::warn!(listen = %args.listen, "the game server API is listening beyond this machine; put TLS in front of it");
+    let listen = settings.listen();
+    if !listen.ip().is_loopback() {
+        tracing::warn!(listen = %listen, "the game server API is listening beyond this machine; put TLS in front of it");
     }
     let options = Options {
-        listen: args.listen,
-        data_dir: args
+        listen,
+        data_dir: settings
             .data_dir
+            .clone()
             .unwrap_or_else(|| paths.state_dir.join("games")),
-        socket: args.socket,
+        socket: settings.socket(),
         token: token.trim().to_string(),
-        backups_kept: args.backups_kept,
+        backups_kept: settings.backups_kept(),
         version: BuildInfo::current().version.to_string(),
-        sftp: None,
+        sftp: settings.sftp_listen,
     };
 
     super::runtime()?.block_on(async move { serve::serve(options, shutdown()).await })?;
     Ok(())
+}
+
+pub fn init(
+    paths: Paths,
+    config: Option<PathBuf>,
+    given: Settings,
+    force: bool,
+) -> anyhow::Result<()> {
+    let path = config_path(&paths, config);
+    if path.exists() && !force {
+        anyhow::bail!(
+            "{} already exists; pass --force to write it again",
+            path.display()
+        );
+    }
+    let token_file = paths.config_dir.join("games.token");
+    let token = hex_token();
+    write_private(&token_file, &token)?;
+    let settings = Settings {
+        token_file: Some(token_file.clone()),
+        ..given
+    };
+    write_private(&path, &settings.to_toml()?)?;
+    println!("wrote {} and {}", path.display(), token_file.display());
+    println!("api token: {token}");
+    println!("start it with: imperiumd games serve");
+    Ok(())
+}
+
+fn hex_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    if let Ok(mut random) = std::fs::File::open("/dev/urandom") {
+        let _ = random.read_exact(&mut bytes);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn shutdown() {

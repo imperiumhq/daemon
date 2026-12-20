@@ -86,16 +86,32 @@ enum Command {
 #[derive(Subcommand)]
 enum GamesCommand {
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8090")]
-        listen: std::net::SocketAddr,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long, default_value = daemon_games::serve::DEFAULT_SOCKET)]
-        socket: String,
+        #[arg(long)]
+        socket: Option<String>,
         #[arg(long)]
         token_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 5)]
-        backups_kept: usize,
+        #[arg(long)]
+        backups_kept: Option<usize>,
+        #[arg(long)]
+        sftp_listen: Option<std::net::SocketAddr>,
+    },
+    Init {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        sftp_listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        socket: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
     Egg {
         file: PathBuf,
@@ -156,21 +172,45 @@ fn main() {
         Command::Games {
             command:
                 GamesCommand::Serve {
+                    config,
                     listen,
                     data_dir,
                     socket,
                     token_file,
                     backups_kept,
+                    sftp_listen,
                 },
         } => cli::games::serve(
             paths,
-            cli::games::ServeArgs {
+            config,
+            daemon_games::settings::Settings {
                 listen,
                 data_dir,
                 socket,
                 token_file,
                 backups_kept,
+                sftp_listen,
             },
+        ),
+        Command::Games {
+            command:
+                GamesCommand::Init {
+                    config,
+                    listen,
+                    sftp_listen,
+                    socket,
+                    force,
+                },
+        } => cli::games::init(
+            paths,
+            config,
+            daemon_games::settings::Settings {
+                listen,
+                sftp_listen,
+                socket,
+                ..Default::default()
+            },
+            force,
         ),
         Command::Games {
             command: GamesCommand::Egg { file, vars, image },
