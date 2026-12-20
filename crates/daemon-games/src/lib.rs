@@ -1,5 +1,6 @@
 pub mod model;
 pub mod runtime;
+pub mod stats;
 pub mod store;
 
 pub use model::{PowerAction, ServerSpec, ServerState};
