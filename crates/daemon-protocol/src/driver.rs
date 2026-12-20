@@ -171,7 +171,7 @@ mod tests {
             3,
             Kind::Command,
             serde_json::json!({
-                "actor": {"kind": "user", "name": "dylan@serveros.com"},
+                "actor": {"kind": "user", "name": "admin@example.com"},
                 "job": job
             }),
         )

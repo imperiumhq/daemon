@@ -38,7 +38,7 @@ pub struct Hello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates_automatic: Option<bool>,
     /// Whether crash and error reports are on in `daemon.toml`. Missing
-    /// from daemons that can't be told. A local `SERVEROS_ERROR_REPORTS=0`
+    /// from daemons that can't be told. A local `IMPERIUM_ERROR_REPORTS=0`
     /// still keeps them off whatever this says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reports: Option<bool>,
@@ -86,7 +86,7 @@ pub struct MachineSettings {
     pub security_watch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates_automatic: Option<bool>,
-    /// Crash and error reports to ServerOS, switched without a restart.
+    /// Crash and error reports to Imperium, switched without a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reports: Option<bool>,
     /// "stable" or "canary".
@@ -299,7 +299,7 @@ pub struct TelemetryBatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traffic: Vec<TrafficRollup>,
     /// The sites counted from the machine's own web server configs (not
-    /// ones ServerOS wrote), all of them, when the list changed or every
+    /// ones Imperium wrote), all of them, when the list changed or every
     /// few minutes while traffic is on. Left out otherwise, so older
     /// panels read the batch as they always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,7 +337,7 @@ pub struct ProcessGroup {
     pub processes: u32,
 }
 
-/// A site the daemon counts traffic for that ServerOS didn't write: one
+/// A site the daemon counts traffic for that Imperium didn't write: one
 /// the machine's own nginx, Apache, Caddy or Traefik serves from its own
 /// config (on the machine or in a container), counted from the access log
 /// that config already writes. Sites whose config writes no access log are
@@ -350,7 +350,7 @@ pub struct TrafficSite {
     /// (`nginx-web.shop.example.com`), or for a log several sites share
     /// without saying which, the server and the file
     /// (`nginx.log.access.log-1a2b3c`). Always has a dot, which the keys of
-    /// sites ServerOS writes never have.
+    /// sites Imperium writes never have.
     pub site: String,
     /// "nginx", "apache", "caddy" or "traefik".
     pub server: String,
@@ -368,7 +368,7 @@ pub struct TrafficSite {
     /// they're counted together as this one.
     #[serde(default)]
     pub shared: bool,
-    /// ServerOS added a copy of its log with response times, and counts
+    /// Imperium added a copy of its log with response times, and counts
     /// from that.
     #[serde(default)]
     pub copy: bool,
@@ -399,7 +399,7 @@ pub struct TrafficSite {
     /// can't be read). None for a site that's counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlogged: Option<String>,
-    /// ServerOS can change its config on request (`TrafficLogging`): a
+    /// Imperium can change its config on request (`TrafficLogging`): a
     /// config file on this machine, not one inside a container image or a
     /// config only an API holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -459,7 +459,7 @@ pub struct InventoryReport {
     pub unknown: Vec<UnknownListener>,
     #[serde(default)]
     pub warnings: Vec<String>,
-    /// What the firewall lets in, from the backend ServerOS changes rules
+    /// What the firewall lets in, from the backend Imperium changes rules
     /// with. Absent from daemons that don't read it.
     #[serde(default)]
     pub firewall: Option<FirewallReport>,
@@ -481,7 +481,7 @@ pub struct FirewallReport {
     /// internet reach it.
     #[serde(default)]
     pub ports: Vec<PortExposure>,
-    /// Rules ServerOS couldn't read (interfaces, jumps to other chains): a
+    /// Rules Imperium couldn't read (interfaces, jumps to other chains): a
     /// port they might open or close is reported as unknown, never blocked.
     #[serde(default)]
     pub unreadable: u32,
@@ -520,10 +520,10 @@ pub struct FirewallRuleInfo {
     /// Applies to IPv6 only.
     #[serde(default)]
     pub ipv6: bool,
-    /// Added by ServerOS.
+    /// Added by Imperium.
     #[serde(default)]
     pub managed: bool,
-    /// Matches ServerOS can't read (an interface, a jump to another chain):
+    /// Matches Imperium can't read (an interface, a jump to another chain):
     /// its verdict and ports are as far as could be told, and a port it may
     /// let in is reported as unknown.
     #[serde(default)]
@@ -571,7 +571,7 @@ pub enum Exposure {
     Blocked,
     /// Published by Docker, whose rules come before the host firewall's.
     Docker,
-    /// Rules ServerOS can't read may decide it.
+    /// Rules Imperium can't read may decide it.
     Unknown,
 }
 
@@ -906,7 +906,7 @@ pub enum Job {
         shared_storage: bool,
         /// For an app run from a Compose file: the one stateless service in
         /// it to run as `replicas` copies, which Compose names
-        /// (`serveros-www-web-1`, `-2`, …). A service that looks like a
+        /// (`imperium-www-web-1`, `-2`, …). A service that looks like a
         /// database is refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compose_service: Option<String>,
@@ -937,7 +937,7 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_mode: Option<EdgeTls>,
         /// Secrets for `tls_mode`, set only as the job is sent:
-        /// `SERVEROS_ORIGIN_CERT` and `SERVEROS_ORIGIN_KEY` for `origin_ca`.
+        /// `IMPERIUM_ORIGIN_CERT` and `IMPERIUM_ORIGIN_KEY` for `origin_ca`.
         #[serde(default, skip_serializing_if = "JobSecrets::is_empty")]
         env: JobSecrets,
     },
@@ -1239,7 +1239,7 @@ pub enum Job {
         #[serde(default)]
         options: SiteOptions,
     },
-    /// Traffic for every site ServerOS runs here, on or off: the proxy
+    /// Traffic for every site Imperium runs here, on or off: the proxy
     /// writes access logs that the daemon rolls up per site and minute and
     /// reports with telemetry. Raw lines, IPs and user agents never leave
     /// the machine. A job of its own, so an older daemon refuses it.
@@ -1247,8 +1247,8 @@ pub enum Job {
         enabled: bool,
     },
     /// Response times for one site the machine's own nginx or Apache
-    /// serves (see `TrafficSite`): adds a second access log in ServerOS's
-    /// format to its server blocks, and a log format in a file ServerOS
+    /// serves (see `TrafficSite`): adds a second access log in Imperium's
+    /// format to its server blocks, and a log format in a file Imperium
     /// owns. Without `apply` it changes nothing and says exactly which
     /// lines it would add, where. With it, the files are backed up, the
     /// config is checked and reloaded, and put back if the check fails.
@@ -1257,12 +1257,12 @@ pub enum Job {
         #[serde(default)]
         apply: bool,
     },
-    /// Starts (`add`) or stops (`remove`) ServerOS's own access log for one
+    /// Starts (`add`) or stops (`remove`) Imperium's own access log for one
     /// site of the machine's own web server (see `TrafficSite`): for a site
-    /// whose config writes no log, a log of ServerOS's own in its block
+    /// whose config writes no log, a log of Imperium's own in its block
     /// (Caddy: a named `log`; nginx and Apache: the same copy as
     /// `TrafficTiming`; Traefik on the machine: an `accessLog` section).
-    /// `remove` takes out exactly the lines ServerOS added, for either job.
+    /// `remove` takes out exactly the lines Imperium added, for either job.
     /// Without `apply` nothing changes and the result lists every line and
     /// where. With it, files are backed up, the config is checked, put back
     /// if the check fails, and the server reloaded. A job of its own, so an
@@ -1319,8 +1319,8 @@ pub enum Job {
     },
     /// Copying a whole machine to another one, step 1, on the destination:
     /// lets exactly this key write a copy of another machine into
-    /// /var/lib/serveros/clone/root with rsync, and nothing else. The
-    /// result names the account to connect as (`serveros-clone`), the host
+    /// /var/lib/imperium/clone/root with rsync, and nothing else. The
+    /// result names the account to connect as (`imperium-clone`), the host
     /// key to pin, the room there is and the OS. Idempotent. The steps and
     /// what each copies are in docs/moving-machines.md.
     CloneReceiver {
@@ -1587,7 +1587,7 @@ pub struct DeploySpec {
     pub build: Option<BuildSpec>,
     /// Named volumes for the app's data, mounted in every release, on top
     /// of the folders the Dockerfile declares with VOLUME. Each is the
-    /// Docker volume `serveros-<service>-<name>`.
+    /// Docker volume `imperium-<service>-<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeMount>,
     /// Run once in a throwaway container of the new release (same image,
@@ -1754,7 +1754,7 @@ impl std::fmt::Debug for RegistryLogin {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseSpec {
     /// The adopted service the app belongs to, by key; the app's folder
-    /// must be one ServerOS may open because of it.
+    /// must be one Imperium may open because of it.
     pub service: String,
     /// The app's folder: a git checkout.
     pub path: String,
@@ -1927,7 +1927,7 @@ pub struct ServerlessBuildSpec {
     pub cpus: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    /// Names a Docker volume, `serveros-build-cache-<cache>`, mounted at
+    /// Names a Docker volume, `imperium-build-cache-<cache>`, mounted at
     /// `/cache` and kept between builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
@@ -2353,7 +2353,7 @@ mod tests {
             "health": {"path": "/up", "expected_status": 200},
             "options": {"maintenance": true},
             "tls_mode": "origin_ca", "dns_provider": "cloudflare",
-            "env": {"SERVEROS_ORIGIN_CERT": "cert-pem", "SERVEROS_ORIGIN_KEY": "key-pem"},
+            "env": {"IMPERIUM_ORIGIN_CERT": "cert-pem", "IMPERIUM_ORIGIN_KEY": "key-pem"},
         });
         let job: Job = serde_json::from_value(raw).unwrap();
         let Job::Upstreams {
@@ -2374,13 +2374,13 @@ mod tests {
         assert_eq!(remote.len(), 2);
         assert!(options.is_some_and(|o| o.maintenance));
         assert_eq!(tls_mode, Some(EdgeTls::OriginCa));
-        assert_eq!(env.get("SERVEROS_ORIGIN_KEY"), Some("key-pem"));
+        assert_eq!(env.get("IMPERIUM_ORIGIN_KEY"), Some("key-pem"));
         let printed = format!("{job:?}");
         assert!(
             !printed.contains("key-pem") && !printed.contains("cert-pem"),
             "{printed}"
         );
-        assert!(printed.contains("SERVEROS_ORIGIN_KEY"), "{printed}");
+        assert!(printed.contains("IMPERIUM_ORIGIN_KEY"), "{printed}");
 
         // A plain upstreams job is written as before.
         let plain = serde_json::json!({"type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"]});
@@ -2826,7 +2826,7 @@ mod tests {
         );
         let raw = serde_json::json!({
             "type": "clone_send", "host": "104.204.64.198", "port": 22,
-            "user": "serveros-backups", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "user": "imperium-backups", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
             "host_key": "ssh-ed25519 AAAA", "final": true,
         });
         let job = serde_json::from_value::<Job>(raw).unwrap();
@@ -2835,7 +2835,7 @@ mod tests {
             Job::CloneSend {
                 host: "104.204.64.198".into(),
                 port: 22,
-                user: Some("serveros-backups".into()),
+                user: Some("imperium-backups".into()),
                 private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
                 host_key: "ssh-ed25519 AAAA".into(),
                 final_round: true,
@@ -3056,8 +3056,8 @@ mod tests {
             "run": "wf-12",
             "service": "docker:abc123",
             "tools": ["/opt/agent"],
-            "command": "exec sh -c \"$SERVEROS_AGENT_SCRIPT\"",
-            "env": {"SERVEROS_AGENT_KIND": "claude"},
+            "command": "exec sh -c \"$IMPERIUM_AGENT_SCRIPT\"",
+            "env": {"IMPERIUM_AGENT_KIND": "claude"},
             "service_env": ["PATH", "ANTHROPIC_API_KEY"],
             "checkout": {"repo": "https://github.com/acme/shop.git", "branch": "main", "token": "ghs_x"},
             "timeout_secs": 1200,

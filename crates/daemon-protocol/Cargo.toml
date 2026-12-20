@@ -3,7 +3,7 @@ name = "daemon-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The versioned wire protocol between the ServerOS daemon and the panel, with one driver per major version"
+description = "The versioned wire protocol between the Imperium daemon and the panel, with one driver per major version"
 
 [dependencies]
 serde.workspace = true
