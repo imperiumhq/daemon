@@ -130,7 +130,7 @@ pub async fn upload(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    let client = Client::new(Trust::WebPki, "serverosd-backup")
+    let client = Client::new(Trust::WebPki, "imperiumd-backup")
         .with_timeout(std::time::Duration::from_secs(600));
     let response = client
         .put_file(&target.url(key), &header_refs, file)

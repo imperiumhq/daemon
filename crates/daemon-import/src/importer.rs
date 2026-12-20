@@ -205,7 +205,7 @@ impl Importer {
         info!(
             service = key,
             removed = removed.len(),
-            "un-adopted; only ServerOS-added artifacts removed"
+            "un-adopted; only Imperium-added artifacts removed"
         );
 
         Ok(removed)
