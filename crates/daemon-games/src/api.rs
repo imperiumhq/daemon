@@ -1,23 +1,27 @@
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::backup::Backups;
 use crate::console::Event;
-use crate::model::{PowerAction, ServerSpec};
+use crate::files::VolumeFiles;
+use crate::model::{PowerAction, ServerSpec, ServerState};
 use crate::{Error, Manager};
 
 pub struct Api {
     pub manager: Arc<Manager>,
+    pub backups: Backups,
     pub token: String,
     pub version: String,
 }
@@ -49,7 +53,19 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/commands", post(commands))
         .route("/{uuid}/logs", get(logs))
         .route("/{uuid}/reinstall", post(reinstall))
-        .route("/{uuid}/ws", get(websocket));
+        .route("/{uuid}/ws", get(websocket))
+        .route("/{uuid}/files/list-directory", get(list_directory))
+        .route("/{uuid}/files/contents", get(file_contents))
+        .route(
+            "/{uuid}/files/write",
+            post(write_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/{uuid}/files/delete", post(delete_files))
+        .route("/{uuid}/files/create-directory", post(create_directory))
+        .route("/{uuid}/backups", get(list_backups))
+        .route("/{uuid}/backup", post(take_backup))
+        .route("/{uuid}/backups/{id}/restore", post(restore_backup))
+        .route("/{uuid}/backups/{id}", delete(delete_backup));
 
     Router::new()
         .route("/api/system", get(system))
@@ -188,6 +204,127 @@ async fn reinstall(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<StatusCo
     Ok(StatusCode::ACCEPTED)
 }
 
+fn volume(api: &Api, uuid: Uuid) -> Reply<VolumeFiles> {
+    api.manager.get(uuid)?;
+    let root = api.manager.store.volume(uuid);
+    std::fs::create_dir_all(&root)?;
+    let root = std::fs::canonicalize(root)?;
+    Ok(VolumeFiles::new(root))
+}
+
+#[derive(Deserialize)]
+struct DirectoryQuery {
+    directory: Option<String>,
+}
+
+async fn list_directory(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<DirectoryQuery>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    Ok(Json(json!(
+        files.list(q.directory.as_deref().unwrap_or("/"))?
+    )))
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    file: String,
+}
+
+async fn file_contents(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<FileQuery>,
+) -> Reply<Response> {
+    let files = volume(&api, uuid)?;
+    let bytes = files.read(&q.file)?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
+async fn write_file(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<FileQuery>,
+    body: Bytes,
+) -> Reply<StatusCode> {
+    volume(&api, uuid)?.write(&q.file, &body)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DeleteBody {
+    #[serde(default)]
+    root: String,
+    files: Vec<String>,
+}
+
+async fn delete_files(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<DeleteBody>,
+) -> Reply<StatusCode> {
+    volume(&api, uuid)?.delete(&body.root, &body.files)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DirectoryBody {
+    name: String,
+    #[serde(default)]
+    path: String,
+}
+
+async fn create_directory(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<DirectoryBody>,
+) -> Reply<StatusCode> {
+    volume(&api, uuid)?.create_directory(&body.path, &body.name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_backups(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    Ok(Json(json!(api.backups.list(uuid))))
+}
+
+async fn take_backup(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<impl IntoResponse> {
+    api.manager.get(uuid)?;
+    let manifest = api
+        .backups
+        .take(uuid, api.manager.store.volume(uuid), "manual")
+        .await?;
+    Ok((StatusCode::CREATED, Json(manifest)))
+}
+
+async fn restore_backup(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, String)>,
+) -> Reply<Json<Value>> {
+    let server = api.manager.get(uuid)?;
+    if server.state().is_up() || server.state() == ServerState::Installing {
+        return Err(Error::Conflict(
+            "stop the server before restoring a backup".into(),
+        ));
+    }
+    let manifest = api
+        .backups
+        .restore(uuid, api.manager.store.volume(uuid), &id)
+        .await?;
+    Ok(Json(json!(manifest)))
+}
+
+async fn delete_backup(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, String)>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.backups.delete(uuid, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn websocket(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
@@ -306,7 +443,6 @@ async fn handle(api: &Arc<Api>, uuid: Uuid, inbound: Inbound) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ServerState;
 
     #[test]
     fn tokens_compare_whole() {
