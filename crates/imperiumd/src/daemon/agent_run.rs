@@ -6,7 +6,7 @@
 //!   starts, with the token in git's environment only, so the token never
 //!   enters the container or the checkout's `.git/config`;
 //! - an internal Docker network, with no way out of its own;
-//! - an egress proxy (`serverosd egress-proxy`, this binary mounted
+//! - an egress proxy (`imperiumd egress-proxy`, this binary mounted
 //!   read-only into a container of the same image) on that network and the
 //!   default bridge: the only way out, for the hosts on the run's allow
 //!   list;
@@ -46,7 +46,7 @@ pub const MAX_RUN: Duration = Duration::from_secs(3600 + 600);
 pub const DEFAULT_RUN: Duration = Duration::from_secs(20 * 60);
 
 /// Labels every container and network of a run, for the sweep on start.
-pub const LABEL: &str = "serveros.agent-run";
+pub const LABEL: &str = "imperium.agent-run";
 
 const PROXY_PORT: u16 = 3128;
 
@@ -71,7 +71,7 @@ const CAPS: [&str; 6] = [
 /// What a run is asked to do, checked.
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// `serveros-run-<run>-<job>`: the run's container and network.
+    /// `imperium-run-<run>-<job>`: the run's container and network.
     pub name: String,
     pub tools: Vec<String>,
     pub command: String,
@@ -136,7 +136,7 @@ pub fn plan(
         .min(u16::MAX as usize) as u16;
 
     Ok(Plan {
-        name: format!("serveros-run-{run}-{}", &job.simple().to_string()[..8]),
+        name: format!("imperium-run-{run}-{}", &job.simple().to_string()[..8]),
         tools,
         command,
         env,
@@ -230,7 +230,7 @@ pub fn proxy_body(plan: &Plan, image: &str, binary: &Path) -> Value {
     }
     json!({
         "Image": image,
-        "Entrypoint": ["/serveros-egress"],
+        "Entrypoint": ["/imperium-egress"],
         "Cmd": cmd,
         "User": "65534:65534",
         "Env": [],
@@ -240,7 +240,7 @@ pub fn proxy_body(plan: &Plan, image: &str, binary: &Path) -> Value {
             "Mounts": [{
                 "Type": "bind",
                 "Source": binary.display().to_string(),
-                "Target": "/serveros-egress",
+                "Target": "/imperium-egress",
                 "ReadOnly": true,
             }],
             "ExtraHosts": ["host.docker.internal:host-gateway"],
@@ -277,9 +277,9 @@ pub fn run_body(
     env.push("no_proxy=localhost,127.0.0.1,::1".into());
     // Node's own fetch only uses the proxy when told to.
     env.push("NODE_USE_ENV_PROXY=1".into());
-    env.push("SERVEROS_AGENT_WORK=/work".into());
+    env.push("IMPERIUM_AGENT_WORK=/work".into());
     if plan.checkout.is_some() {
-        env.push("SERVEROS_AGENT_CHECKOUT=/work/repo".into());
+        env.push("IMPERIUM_AGENT_CHECKOUT=/work/repo".into());
     }
     let mut mounts = vec![json!({
         "Type": "bind",
@@ -367,10 +367,10 @@ pub fn blocked_hosts(log: &[String]) -> Vec<String> {
 
 /// The folder of the machine's a run works in.
 pub fn folder(jobs_dir: &Path, plan: &Plan) -> PathBuf {
-    jobs_dir.join(format!("agent-run-{}", &plan.name["serveros-run-".len()..]))
+    jobs_dir.join(format!("agent-run-{}", &plan.name["imperium-run-".len()..]))
 }
 
-/// Runs it. `binary` is serverosd itself, for the proxy.
+/// Runs it. `binary` is imperiumd itself, for the proxy.
 pub async fn run(
     ctx: &JobContext,
     plan: &Plan,
@@ -508,7 +508,7 @@ async fn run_in(
     };
     if !blocked.is_empty() {
         ctx.progress
-            .line(format!("::serveros-blocked:: {}", blocked.join(" ")))
+            .line(format!("::imperium-blocked:: {}", blocked.join(" ")))
             .await;
     }
 
@@ -563,10 +563,10 @@ mod tests {
             "wf-12-agent",
             &job(),
             vec!["/opt/agent".into()],
-            "exec sh -c \"$SERVEROS_AGENT_SCRIPT\" serveros-agent".into(),
+            "exec sh -c \"$IMPERIUM_AGENT_SCRIPT\" imperium-agent".into(),
             BTreeMap::from([
                 ("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string()),
-                ("SERVEROS_AGENT_KIND".to_string(), "claude".to_string()),
+                ("IMPERIUM_AGENT_KIND".to_string(), "claude".to_string()),
                 (
                     "PATH".to_string(),
                     "/opt/agent/bin:/usr/bin:/bin".to_string(),
@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn a_plan_is_checked_before_anything_runs() {
         let p = sample();
-        assert_eq!(p.name, "serveros-run-wf-12-agent-01234567");
+        assert_eq!(p.name, "imperium-run-wf-12-agent-01234567");
         assert_eq!(p.allow, vec!["api.anthropic.com", "*.npmjs.org"]);
         assert_eq!(p.timeout, Duration::from_secs(1200));
 
@@ -707,7 +707,7 @@ mod tests {
             &copied,
             "sha256:abc",
             &[("agent_tools".into(), "/opt/agent".into())],
-            Path::new("/var/lib/serveros/jobs/agent-run-x/work"),
+            Path::new("/var/lib/imperium/jobs/agent-run-x/work"),
             "172.30.0.2",
         );
         let host = &body["HostConfig"];
@@ -744,7 +744,7 @@ mod tests {
             .collect();
         assert!(env.contains(&"HTTPS_PROXY=http://172.30.0.2:3128"));
         assert!(env.contains(&"https_proxy=http://172.30.0.2:3128"));
-        assert!(env.contains(&"SERVEROS_AGENT_CHECKOUT=/work/repo"));
+        assert!(env.contains(&"IMPERIUM_AGENT_CHECKOUT=/work/repo"));
         assert!(env.contains(&"ANTHROPIC_API_KEY=sk-ant-secret"));
         // A setting the run sets itself wins over the service's own.
         assert!(env.contains(&"OPENAI_API_KEY=sk-from-service"));
@@ -758,10 +758,10 @@ mod tests {
     #[test]
     fn the_proxy_runs_as_nobody_with_this_binary_read_only() {
         let p = sample();
-        let body = proxy_body(&p, "sha256:abc", Path::new("/usr/local/bin/serverosd"));
+        let body = proxy_body(&p, "sha256:abc", Path::new("/usr/local/bin/imperiumd"));
         let host = &body["HostConfig"];
         assert_eq!(body["User"], "65534:65534");
-        assert_eq!(body["Entrypoint"], json!(["/serveros-egress"]));
+        assert_eq!(body["Entrypoint"], json!(["/imperium-egress"]));
         assert_eq!(
             body["Cmd"],
             json!([
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(host["CapDrop"], json!(["ALL"]));
         assert_eq!(host["ReadonlyRootfs"], true);
         assert_eq!(host["Mounts"][0]["ReadOnly"], true);
-        assert_eq!(host["Mounts"][0]["Source"], "/usr/local/bin/serverosd");
+        assert_eq!(host["Mounts"][0]["Source"], "/usr/local/bin/imperiumd");
         assert_eq!(body["Labels"][LABEL], p.name);
         assert!(!body.to_string().contains("sk-ant-secret"));
     }
@@ -829,8 +829,8 @@ mod tests {
     fn the_folder_is_named_after_the_run() {
         let p = sample();
         assert_eq!(
-            folder(Path::new("/var/lib/serveros/jobs"), &p),
-            PathBuf::from("/var/lib/serveros/jobs/agent-run-wf-12-agent-01234567")
+            folder(Path::new("/var/lib/imperium/jobs"), &p),
+            PathBuf::from("/var/lib/imperium/jobs/agent-run-wf-12-agent-01234567")
         );
     }
 
@@ -843,7 +843,7 @@ mod tests {
     }
 
     /// The whole run against real Docker:
-    /// `cargo build -p serverosd && cargo test -p serverosd real_docker -- --ignored`
+    /// `cargo build -p imperiumd && cargo test -p imperiumd real_docker -- --ignored`
     /// as root on Linux with Docker, git and network, and the
     /// `buildpack-deps:bookworm-curl` image (glibc, like a test build).
     /// Folders are made under `target/`, so Docker Desktop can mount them
@@ -855,7 +855,7 @@ mod tests {
         use daemon_protocol::{Actor, ActorKind, Command, Job, JobState};
         use std::sync::Arc;
 
-        // The serverosd built next to this test, wherever cargo put the test.
+        // The imperiumd built next to this test, wherever cargo put the test.
         let exe = std::env::current_exe().unwrap();
         let binary = exe
             .ancestors()
@@ -867,8 +867,8 @@ mod tests {
         std::fs::create_dir_all(&jobs_dir).unwrap();
 
         let tag = std::process::id();
-        let template = format!("serveros-agent-template-{tag}");
-        let volume = format!("serveros-agent-tools-{tag}");
+        let template = format!("imperium-agent-template-{tag}");
+        let volume = format!("imperium-agent-tools-{tag}");
         let docker = |args: &[&str]| {
             std::process::Command::new("docker")
                 .args(args)
@@ -1041,7 +1041,7 @@ mod tests {
             "blocked: refused",
             "direct: no",
             "dns: no",
-            "::serveros-blocked:: 169.254.169.254 example.com",
+            "::imperium-blocked:: 169.254.169.254 example.com",
         ] {
             assert!(said.contains(line), "{line:?} missing from:\n{said}");
         }

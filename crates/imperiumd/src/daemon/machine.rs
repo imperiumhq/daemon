@@ -107,7 +107,7 @@ impl PortRule {
     }
 }
 
-const NFT_TABLE: &str = "inet serveros";
+const NFT_TABLE: &str = "inet imperium";
 const NFT_CHAIN: &str = "input";
 
 pub async fn firewall(
@@ -119,7 +119,7 @@ pub async fn firewall(
     if !valid_firewall_rule(rule) {
         return Err(Failure::new(
             "firewall",
-            format!("{rule:?} is not a rule ServerOS will pass to the firewall"),
+            format!("{rule:?} is not a rule Imperium will pass to the firewall"),
         ));
     }
 
@@ -255,7 +255,7 @@ async fn firewall_nft(
             let Some(handle) = nft_handle(listing.tail(), &expression) else {
                 return Err(Failure::new(
                     "firewall",
-                    format!("no rule matching {rule:?} in the ServerOS chain"),
+                    format!("no rule matching {rule:?} in the Imperium chain"),
                 ));
             };
             let delete = format!("delete rule {NFT_TABLE} {NFT_CHAIN} handle {handle}");
@@ -349,7 +349,7 @@ pub fn ssh_key(user: &str, action: KeyAction, public_key: &str) -> Result<usize,
     if !valid_public_key(public_key) {
         return Err(Failure::new(
             "ssh",
-            "that is not a public key ServerOS recognises (ed25519, rsa, ecdsa)",
+            "that is not a public key Imperium recognises (ed25519, rsa, ecdsa)",
         ));
     }
 
@@ -390,7 +390,7 @@ fn ssh_key_in(
         Failure::new(
             "ssh",
             format!(
-                "{} is a link or not the user's own, so ServerOS left it alone",
+                "{} is a link or not the user's own, so Imperium left it alone",
                 home.join(what).display()
             ),
         )
@@ -499,7 +499,7 @@ mod tests {
         assert!(parse_port_rule("allow 22").is_none());
 
         let listing = vec![
-            "table inet serveros {".to_string(),
+            "table inet imperium {".to_string(),
             "\t\ttcp dport 22 accept # handle 4".to_string(),
             "\t\ttcp dport 80 accept # handle 9".to_string(),
         ];
@@ -572,7 +572,7 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             format!("{OTHER}\n")
         );
-        assert!(!home.join(".ssh/.authorized_keys.serveros-tmp").exists());
+        assert!(!home.join(".ssh/.authorized_keys.imperium-tmp").exists());
     }
 
     /// The home is the user's own, so they can put a link where the job

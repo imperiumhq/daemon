@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-pub const UNIT: &str = "serveros-tunnel";
+pub const UNIT: &str = "imperium-tunnel";
 const UNIT_DIR: &str = "/etc/systemd/system";
 const ENV_FILE: &str = "tunnel.env";
 
@@ -123,9 +123,9 @@ impl Files {
 /// connects fails instead of hanging.
 pub fn unit_text(cloudflared: &Path, env_file: &Path) -> String {
     format!(
-        "# Written by ServerOS. Taken away when the tunnel is turned off.\n\
+        "# Written by Imperium. Taken away when the tunnel is turned off.\n\
          [Unit]\n\
-         Description=Cloudflare Tunnel (set up by ServerOS)\n\
+         Description=Cloudflare Tunnel (set up by Imperium)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
@@ -516,17 +516,17 @@ mod tests {
 
     #[test]
     fn the_unit_reads_the_token_from_its_file() {
-        let files = Files::new(Path::new("/etc/serveros"));
+        let files = Files::new(Path::new("/etc/imperium"));
         let unit = unit_text(Path::new("/usr/bin/cloudflared"), &files.env);
 
-        assert_eq!(files.env, PathBuf::from("/etc/serveros/tunnel.env"));
+        assert_eq!(files.env, PathBuf::from("/etc/imperium/tunnel.env"));
         assert_eq!(
             files.unit,
-            PathBuf::from("/etc/systemd/system/serveros-tunnel.service")
+            PathBuf::from("/etc/systemd/system/imperium-tunnel.service")
         );
         assert!(unit.contains("Type=notify\n"));
         assert!(unit.contains("TimeoutStartSec=60\n"));
-        assert!(unit.contains("EnvironmentFile=/etc/serveros/tunnel.env\n"));
+        assert!(unit.contains("EnvironmentFile=/etc/imperium/tunnel.env\n"));
         assert!(unit.contains("ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run\n"));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(unit.contains("WantedBy=multi-user.target\n"));

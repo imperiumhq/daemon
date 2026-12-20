@@ -42,11 +42,11 @@ const KIND: Kind = Kind {
 };
 
 /// Labels every build container, for the sweep on start.
-pub const LABEL: &str = "serveros.serverless-build";
+pub const LABEL: &str = "imperium.serverless-build";
 
 /// Labels the cache volumes builds make, so they can be found. They're
 /// never removed by the daemon.
-pub const CACHE_LABEL: &str = "serveros.serverless-build-cache";
+pub const CACHE_LABEL: &str = "imperium.serverless-build-cache";
 
 /// Folders of builds in the jobs folder start with this.
 const FOLDER_PREFIX: &str = "serverless-build-";
@@ -89,7 +89,7 @@ const CAPS: [&str; 7] = [
 /// What a build is asked to do, checked.
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// `serveros-build-<run>-<job>`: the build's container.
+    /// `imperium-build-<run>-<job>`: the build's container.
     pub name: String,
     pub image: String,
     pub command: String,
@@ -110,7 +110,7 @@ impl Plan {
     pub fn cache_volume(&self) -> Option<String> {
         self.cache
             .as_ref()
-            .map(|c| format!("serveros-build-cache-{c}"))
+            .map(|c| format!("imperium-build-cache-{c}"))
     }
 
     /// Where in the container the script runs.
@@ -183,7 +183,7 @@ pub fn plan(job: &uuid::Uuid, spec: ServerlessBuildSpec) -> Result<Plan, Failure
         .min(u16::MAX as usize) as u16;
 
     Ok(Plan {
-        name: format!("serveros-build-{run}-{}", &job.simple().to_string()[..8]),
+        name: format!("imperium-build-{run}-{}", &job.simple().to_string()[..8]),
         image,
         command,
         env,
@@ -247,7 +247,7 @@ pub fn normal_base_dir(dir: &str) -> Option<Option<String>> {
 pub fn folder(jobs_dir: &Path, plan: &Plan) -> PathBuf {
     jobs_dir.join(format!(
         "{FOLDER_PREFIX}{}",
-        &plan.name["serveros-build-".len()..]
+        &plan.name["imperium-build-".len()..]
     ))
 }
 
@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn a_plan_is_checked_before_anything_runs() {
         let p = plan(&job(), spec()).unwrap();
-        assert_eq!(p.name, "serveros-build-app-12-build-7-01234567");
+        assert_eq!(p.name, "imperium-build-app-12-build-7-01234567");
         assert_eq!(
             p.commit.as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")
@@ -675,11 +675,11 @@ mod tests {
         assert_eq!(p.timeout, Duration::from_secs(1800));
         assert_eq!(
             p.cache_volume().as_deref(),
-            Some("serveros-build-cache-app-12")
+            Some("imperium-build-cache-app-12")
         );
         assert_eq!(
-            folder(Path::new("/var/lib/serveros/jobs"), &p),
-            PathBuf::from("/var/lib/serveros/jobs/serverless-build-app-12-build-7-01234567")
+            folder(Path::new("/var/lib/imperium/jobs"), &p),
+            PathBuf::from("/var/lib/imperium/jobs/serverless-build-app-12-build-7-01234567")
         );
 
         let with = |change: &dyn Fn(&mut ServerlessBuildSpec)| {
@@ -827,7 +827,7 @@ mod tests {
         let p = plan(&job(), spec()).unwrap();
         let body = container_body(
             &p,
-            Path::new("/var/lib/serveros/jobs/serverless-build-x/work"),
+            Path::new("/var/lib/imperium/jobs/serverless-build-x/work"),
         );
         let host = &body["HostConfig"];
         assert_eq!(body["Image"], "node:22-bookworm");
@@ -853,8 +853,8 @@ mod tests {
         assert_eq!(
             host["Mounts"],
             json!([
-                {"Type": "bind", "Source": "/var/lib/serveros/jobs/serverless-build-x/work", "Target": "/work"},
-                {"Type": "volume", "Source": "serveros-build-cache-app-12", "Target": "/cache"},
+                {"Type": "bind", "Source": "/var/lib/imperium/jobs/serverless-build-x/work", "Target": "/work"},
+                {"Type": "volume", "Source": "imperium-build-cache-app-12", "Target": "/cache"},
             ])
         );
         assert!(!body.to_string().contains("docker.sock"));

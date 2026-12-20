@@ -1,9 +1,9 @@
-//! Reads the access logs of the sites ServerOS runs, and of the sites the
+//! Reads the access logs of the sites Imperium runs, and of the sites the
 //! machine's own web servers serve (nginx, Apache, Caddy and Traefik, on
 //! the machine or in containers), while traffic is on, and reports each
 //! finished minute's rollup with telemetry. Raw lines are read and counted
 //! here; only the rollups leave the machine (see daemon_deploy::traffic and
-//! daemon_deploy::existing). ServerOS's own logs are emptied as they're
+//! daemon_deploy::existing). Imperium's own logs are emptied as they're
 //! read; the user's files and containers' output are only ever read.
 
 use std::path::Path;
@@ -19,7 +19,7 @@ use tracing::warn;
 
 use super::app::App;
 
-/// How often the logs are read. Often enough that ServerOS's own stay
+/// How often the logs are read. Often enough that Imperium's own stay
 /// small on a busy site.
 const EVERY: Duration = Duration::from_secs(10);
 /// Rollups kept while the panel is out of reach, oldest dropped first.
@@ -47,8 +47,8 @@ pub const MANUAL_KEY: &str = "traffic.manual";
 /// The longest a look at the machine's web servers may take.
 const DISCOVER_FOR: Duration = Duration::from_secs(30);
 
-/// Whether sites ServerOS didn't write are counted. Daemons that predate
-/// the setting count them whenever traffic is on for ServerOS's sites.
+/// Whether sites Imperium didn't write are counted. Daemons that predate
+/// the setting count them whenever traffic is on for Imperium's sites.
 pub fn existing_on(app: &App, proxy: &Proxy) -> bool {
     match app.state.kv_get(EXISTING_KEY).ok().flatten().as_deref() {
         Some("on") => true,
@@ -91,7 +91,7 @@ pub async fn existing_plan(app: &App, proxy: &Proxy) -> Plan {
 /// went down in it, and reading the same lines again would take it down
 /// again, every few seconds, for good. So the saved places are dropped and
 /// every log is picked up from its end: some hits go uncounted, and the
-/// machine stays in ServerOS. True when that happened.
+/// machine stays in Imperium. True when that happened.
 fn skip_what_ended_the_last_read(state: &daemon_state::State) -> bool {
     let unfinished = state.kv_get(READING_KEY).ok().flatten().as_deref() == Some("1");
     if unfinished {

@@ -238,7 +238,7 @@ fn actor_of(ctx: &JobContext) -> Actor {
 
 fn denied(d: daemon_capability::Denied) -> Failure {
     Failure::new("policy", d.explanation).with_next_step(
-        "This action is outside what ServerOS may do on this machine; see the Trust page.",
+        "This action is outside what Imperium may do on this machine; see the Trust page.",
     )
 }
 
@@ -261,7 +261,7 @@ async fn managed(app: &App, key: &str) -> Result<ManagedService, Failure> {
     }
 
     Err(
-        Failure::new("service", format!("{key} is not managed by ServerOS"))
+        Failure::new("service", format!("{key} is not managed by Imperium"))
             .with_next_step("Adopt it from the machine's Services tab first."),
     )
 }
@@ -278,7 +278,7 @@ fn explain_wings_mount(failure: Failure) -> Failure {
         "service",
         "This container was set up by Pterodactyl and needs a file Wings used to create, so Docker won't start it.",
     )
-    .with_next_step("Repair it from its service page: ServerOS recreates it without that file and keeps its data.")
+    .with_next_step("Repair it from its service page: Imperium recreates it without that file and keeps its data.")
 }
 
 async fn lifecycle(
@@ -312,7 +312,7 @@ async fn lifecycle(
         RunBy::Observed { manager } => Err(Failure::new(
             "service",
             format!(
-                "{} is run by {manager}, which ServerOS can observe but not control",
+                "{} is run by {manager}, which Imperium can observe but not control",
                 service.name
             ),
         )),
@@ -395,7 +395,7 @@ async fn switch_proxy(app: &App, name: &str, ctx: &JobContext) -> Result<(), Fai
         .ok_or_else(|| {
             Failure::new(
                 "proxy",
-                format!("{name:?} isn't a reverse proxy ServerOS can use"),
+                format!("{name:?} isn't a reverse proxy Imperium can use"),
             )
             .with_next_step(
                 "Pick Caddy, nginx, Apache, Traefik, or None to route the domain yourself.",
@@ -425,7 +425,7 @@ fn deploy_targets(app: &App, spec: &daemon_protocol::DeploySpec) -> Vec<ManagedS
     let Some(current) = daemon_deploy::ReleaseLedger::new(&app.state).current(&spec.service) else {
         return Vec::new();
     };
-    let project = format!("serveros-{}", daemon_deploy::git::sanitise(&spec.service));
+    let project = format!("imperium-{}", daemon_deploy::git::sanitise(&spec.service));
 
     Registry::new(&app.state)
         .all()
@@ -1068,7 +1068,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                         Ok(_) => {}
                         Err(_) => {
                             ctx.progress
-                                .line(format!("{key} isn't managed by ServerOS here, so it wasn't snapshotted"))
+                                .line(format!("{key} isn't managed by Imperium here, so it wasn't snapshotted"))
                                 .await;
                         }
                     }
@@ -1157,7 +1157,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 super::service_ops::register_deploy(&app, &spec, &result.container).await;
             ctx.progress
                 .line(format!(
-                    "{} container(s) now managed by ServerOS",
+                    "{} container(s) now managed by Imperium",
                     registered.len()
                 ))
                 .await;
@@ -1258,7 +1258,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             };
             let result = daemon_deploy::native::release(&ctx, &spec, &user, &reload).await;
             // An atomic release's files live beside the app's folder, which is
-            // now a link to them: ServerOS may open them as it could the folder.
+            // now a link to them: Imperium may open them as it could the folder.
             if result.is_ok() && spec.mode == daemon_protocol::ReleaseMode::Atomic {
                 let releases =
                     PathBuf::from(format!("{}-releases", spec.path.trim_end_matches('/')));
@@ -2035,7 +2035,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             }))?;
             let mut cancel = ctx.cancel.clone();
             let proxy = app.deployer.proxy();
-            // With no proxy of ServerOS's, only the sites in the machine's
+            // With no proxy of Imperium's, only the sites in the machine's
             // own web server configs are counted.
             let ours = if proxy.backend == daemon_core::config::ProxyBackend::None {
                 Ok(json!({ "enabled": enabled, "sites": 0 }))
@@ -2218,7 +2218,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 result
                     .as_ref()
                     .ok()
-                    .map(|r| format!("{} ServerOS-added artifact(s) removed", r.len()))
+                    .map(|r| format!("{} Imperium-added artifact(s) removed", r.len()))
                     .as_deref(),
             );
             Ok(json!({"removed": result?}))
@@ -2312,7 +2312,7 @@ fn set_manual(
             let forbidden = ["/proc", "/sys", "/dev", "/run/secrets"];
             if !path.is_absolute() || forbidden.iter().any(|f| path.starts_with(f)) {
                 return Err(refuse(format!(
-                    "{} isn't a log file ServerOS can read",
+                    "{} isn't a log file Imperium can read",
                     path.display()
                 )));
             }
@@ -2326,7 +2326,7 @@ fn set_manual(
             list.retain(|m| m.key != key);
             if list.len() >= MAX_MANUAL {
                 return Err(refuse(format!(
-                    "ServerOS reads at most {MAX_MANUAL} log files set by hand"
+                    "Imperium reads at most {MAX_MANUAL} log files set by hand"
                 )));
             }
             list.push(daemon_deploy::existing::Manual {
@@ -2425,7 +2425,7 @@ mod secret_tests {
         let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(64);
         let app = std::sync::Arc::new(super::App::new(
             paths.clone(),
-            daemon_core::Config::new("api.serveros.com", "mch_1"),
+            daemon_core::Config::new("api.imperiumpanel.com", "mch_1"),
             daemon_core::BuildInfo::current(),
             std::sync::Arc::clone(&state),
             audit,
@@ -2456,8 +2456,8 @@ mod secret_tests {
             "domains": ["shop.example.com"], "remote": ["10.64.3.3:23104"],
             "tls_mode": "origin_ca",
             "env": {
-                "SERVEROS_ORIGIN_CERT": edge_cert(),
-                "SERVEROS_ORIGIN_KEY": edge_key(),
+                "IMPERIUM_ORIGIN_CERT": edge_cert(),
+                "IMPERIUM_ORIGIN_KEY": edge_key(),
                 // As pasted, newline and all: scrubbed as sent and trimmed.
                 "CLOUDFLARE_API_TOKEN": format!("{EDGE_TOKEN}\n"),
             },
@@ -2529,7 +2529,7 @@ mod secret_tests {
             "shop.example.com",
             "10.64.3.3:23104",
             "\"tls_mode\":\"origin_ca\"",
-            "SERVEROS_ORIGIN_KEY",
+            "IMPERIUM_ORIGIN_KEY",
         ] {
             assert!(
                 record.payload.contains(kept),
@@ -2553,13 +2553,13 @@ mod secret_tests {
         assert_eq!(
             super::snapshot_entry(
                 "docker:0123456789ab",
-                "serveros-shop-example pass phrase-1",
+                "imperium-shop-example pass phrase-1",
                 ("20261209-120000", 42),
                 &progress
             ),
             serde_json::json!({
                 "service": "docker:0123456789ab",
-                "name": "serveros-shop-[redacted]-1",
+                "name": "imperium-shop-[redacted]-1",
                 "snapshot": "20261209-120000",
                 "bytes": 42,
             })
