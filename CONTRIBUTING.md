@@ -1,4 +1,4 @@
-# Contributing to the ImperiumHQ daemon
+# Contributing to the Imperium daemon
 
 Thanks for wanting to help. `imperiumd` runs as root on servers people care about, so the bar for changes here is high. This page explains how to get a change in without wasting your time.
 

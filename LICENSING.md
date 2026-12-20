@@ -1,13 +1,13 @@
 # Licensing
 
-The ImperiumHQ daemon, `imperiumd`, is open source. This page says what that means for you.
+The Imperium daemon, `imperiumd`, is open source. This page says what that means for you.
 
 ## The daemon: AGPL-3.0
 
 Everything in this repo is licensed under the [GNU Affero General Public License v3.0](LICENSE), unless a file says otherwise.
 
 - Copyright © 2026 ServerOS Cloud Ltd, for the ServerOS daemon this is forked from ([serveroshq/daemon](https://github.com/serveroshq/daemon)).
-- Copyright © 2026 ImperiumHQ, for the changes made here.
+- Copyright © 2026 Imperium, for the changes made here.
 
 In plain words (the license text is what counts):
 
@@ -20,7 +20,7 @@ Releases of the ServerOS daemon published before its switch to the AGPL were und
 
 ## Where this came from
 
-ImperiumHQ's daemon is a fork of the ServerOS daemon, licensed under the AGPL-3.0. ServerOS Cloud Ltd offers its own commercial licences for the upstream daemon; those cover their code, not this fork, and ImperiumHQ can't grant them. See the upstream [LICENSING.md](https://github.com/serveroshq/daemon/blob/main/LICENSING.md) for their terms.
+Imperium's daemon is a fork of the ServerOS daemon, licensed under the AGPL-3.0. ServerOS Cloud Ltd offers its own commercial licences for the upstream daemon; those cover their code, not this fork, and Imperium can't grant them. See the upstream [LICENSING.md](https://github.com/serveroshq/daemon/blob/main/LICENSING.md) for their terms.
 
 ## Contributions
 
