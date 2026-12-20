@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backup;
 pub mod console;
+pub mod egg;
 pub mod files;
 pub mod manager;
 pub mod model;
