@@ -11,19 +11,19 @@ pub struct BuildInfo {
 impl BuildInfo {
     pub const fn current() -> Self {
         Self {
-            version: match option_env!("SERVEROS_VERSION") {
+            version: match option_env!("IMPERIUM_VERSION") {
                 Some(v) => v,
                 None => env!("CARGO_PKG_VERSION"),
             },
-            commit: match option_env!("SERVEROS_COMMIT") {
+            commit: match option_env!("IMPERIUM_COMMIT") {
                 Some(c) => c,
                 None => "unknown",
             },
-            channel: match option_env!("SERVEROS_CHANNEL") {
+            channel: match option_env!("IMPERIUM_CHANNEL") {
                 Some(c) => c,
                 None => "dev",
             },
-            target: match option_env!("SERVEROS_TARGET") {
+            target: match option_env!("IMPERIUM_TARGET") {
                 Some(t) => t,
                 None => "host",
             },
@@ -32,7 +32,7 @@ impl BuildInfo {
 
     pub fn banner(&self) -> String {
         format!(
-            "serverosd {} ({}, {}, {})",
+            "imperiumd {} ({}, {}, {})",
             self.version, self.commit, self.channel, self.target
         )
     }
@@ -129,6 +129,6 @@ mod tests {
         let info = BuildInfo::current();
 
         assert!(!info.version.is_empty());
-        assert!(info.banner().starts_with("serverosd "));
+        assert!(info.banner().starts_with("imperiumd "));
     }
 }

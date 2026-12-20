@@ -76,7 +76,7 @@ pub fn root_reads(name: &str) -> bool {
         "BUILDKIT_",
         "BUILDX_",
         "COMPOSE_",
-        "SERVEROS_",
+        "IMPERIUM_",
         "SYSTEMD_",
         "DBUS_",
         "LISTEN_",

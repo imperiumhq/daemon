@@ -1,11 +1,11 @@
-pub const DEFAULT_PANEL_URL: &str = match option_env!("SERVEROS_PANEL_URL") {
-    Some(url) if !url.is_empty() => url,
-    _ => "https://api.serveros.com",
+pub const DEFAULT_PANEL_URL: &str = match option_env!("IMPERIUM_PANEL_URL") {
+    Some(url) => url,
+    None => "",
 };
 
-pub const DOCS_URL: &str = match option_env!("SERVEROS_DOCS_URL") {
+pub const DOCS_URL: &str = match option_env!("IMPERIUM_DOCS_URL") {
     Some(url) if !url.is_empty() => url,
-    _ => "https://serveros.com/docs/daemon",
+    _ => "https://github.com/imperiumhq/daemon/tree/main/docs",
 };
 
 pub fn docs(topic: &str) -> String {
@@ -23,6 +23,6 @@ mod tests {
     #[test]
     fn docs_links_join_cleanly() {
         assert_eq!(docs("/firewall"), format!("{DOCS_URL}/firewall"));
-        assert!(DEFAULT_PANEL_URL.starts_with("https://"));
+        assert!(DEFAULT_PANEL_URL.is_empty() || DEFAULT_PANEL_URL.starts_with("https://"));
     }
 }
