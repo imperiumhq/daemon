@@ -7,11 +7,11 @@ use daemon_uninstall::{Artifact, Manifest};
 
 use super::{require_root, runtime};
 
-pub const UNIT_NAME: &str = "serverosd.service";
+pub const UNIT_NAME: &str = "imperiumd.service";
 
 pub fn unit_file(binary: &Path) -> String {
     format!(
-        "[Unit]\nDescription=ServerOS daemon\nDocumentation={}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={} run\nRestart=always\nRestartSec=5\nTimeoutStopSec=90\nKillMode=mixed\nLimitNOFILE=65536\nEnvironment=SERVEROS_LOG=info\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=Imperium daemon\nDocumentation={}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={} run\nRestart=always\nRestartSec=5\nTimeoutStopSec=90\nKillMode=mixed\nLimitNOFILE=65536\nEnvironment=IMPERIUM_LOG=info\n\n[Install]\nWantedBy=multi-user.target\n",
         daemon_core::links::DOCS_URL,
         binary.display()
     )

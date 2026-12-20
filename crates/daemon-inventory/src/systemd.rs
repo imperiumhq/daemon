@@ -146,7 +146,7 @@ pub fn is_system_plumbing(name: &str) -> bool {
         "NetworkManager",
         "ssh",
         "sshd",
-        "serverosd",
+        "imperiumd",
     ];
 
     PREFIXES.iter().any(|p| name.starts_with(p)) || name.starts_with("session-")
