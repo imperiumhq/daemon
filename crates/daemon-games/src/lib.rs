@@ -1,3 +1,19 @@
 pub mod model;
+pub mod store;
 
 pub use model::{PowerAction, ServerSpec, ServerState};
+pub use store::Store;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("server {0} not found")]
+    NotFound(uuid::Uuid),
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
