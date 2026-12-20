@@ -191,12 +191,20 @@ pub fn server_container(spec: &ServerSpec, volume: &Path) -> ContainerCreateBody
     let nano_cpus =
         (spec.limits.cpu_percent > 0).then(|| (spec.limits.cpu_percent * 10_000_000) as i64);
 
+    let egg = spec.egg.as_ref();
+    let cmd = match egg {
+        Some(_) => None,
+        None => Some(vec!["/bin/sh".into(), "-c".into(), spec.rendered_startup()]),
+    };
+
     ContainerCreateBody {
         image: Some(spec.image.clone()),
-        cmd: Some(vec!["/bin/sh".into(), "-c".into(), spec.rendered_startup()]),
+        cmd,
         env: Some(spec.environment()),
         working_dir: Some(VOLUME_MOUNT.into()),
-        tty: Some(false),
+        hostname: egg.map(|_| spec.uuid.to_string()),
+        user: egg.and_then(|e| e.user.clone()),
+        tty: Some(egg.is_some()),
         open_stdin: Some(true),
         attach_stdin: Some(true),
         attach_stdout: Some(true),
