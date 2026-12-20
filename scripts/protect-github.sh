@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Locks down serveroshq/daemon so only maintainers can ship a release.
+# Locks down imperiumhq/daemon so only maintainers can ship a release.
 # Run once, right after making the repository public (rulesets and
 # environment reviewers need a public repo on GitHub's free plan).
 #
@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-REPO=serveroshq/daemon
+REPO=imperiumhq/daemon
 REVIEWER=${REVIEWER:-$(gh api user --jq .login)}
 REVIEWER_ID=$(gh api "users/$REVIEWER" --jq .id)
 
@@ -91,10 +91,10 @@ gh api -X PUT "repos/$REPO/actions/permissions/fork-pr-contributor-approval" \
   -f approval_policy=all_external_contributors >/dev/null
 
 echo "Moving secrets into the release environment"
-for secret in SERVEROS_RELEASE_KEY SERVEROS_DEPLOY_TOKEN; do
-  # From the macOS Keychain (account serveroshq/daemon) when it's there,
+for secret in IMPERIUM_RELEASE_KEY IMPERIUM_DEPLOY_TOKEN; do
+  # From the macOS Keychain (account imperiumhq/daemon) when it's there,
   # otherwise pasted in.
-  if value=$(security find-generic-password -a serveroshq/daemon -s "$secret" -w 2>/dev/null); then
+  if value=$(security find-generic-password -a imperiumhq/daemon -s "$secret" -w 2>/dev/null); then
     printf '%s' "$value" | gh secret set "$secret" --env release -R "$REPO"
     echo "$secret set from the Keychain"
   else
@@ -102,7 +102,7 @@ for secret in SERVEROS_RELEASE_KEY SERVEROS_DEPLOY_TOKEN; do
     gh secret set "$secret" --env release -R "$REPO"
   fi
 done
-for secret in SERVEROS_RELEASE_KEY SERVEROS_DEPLOY_TOKEN; do
+for secret in IMPERIUM_RELEASE_KEY IMPERIUM_DEPLOY_TOKEN; do
   gh secret delete "$secret" -R "$REPO"
 done
 

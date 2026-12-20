@@ -4,12 +4,12 @@
 # Tags go to the stable channel, prereleases (-pre.N) included; only tags
 # with "canary" in them (v0.2.0-canary.1) go to canary.
 #
-# Secrets: SERVEROS_RELEASE_KEY (hex private key from `serveros-release keygen`),
-#          SERVEROS_DEPLOY_TOKEN (the panel's SERVEROS_DEPLOY_TOKEN, to register releases).
-#          SERVEROS_SENTRY_DSN (repository secret, not the release environment's:
+# Secrets: IMPERIUM_RELEASE_KEY (hex private key from `imperium-release keygen`),
+#          IMPERIUM_DEPLOY_TOKEN (the panel's IMPERIUM_DEPLOY_TOKEN, to register releases).
+#          IMPERIUM_SENTRY_DSN (repository secret, not the release environment's:
 #          the build job bakes it in for error reports; unset means none).
-# Variables: SERVEROS_RELEASE_PUBKEY (the matching public key, baked into the binary),
-#            SERVEROS_PANEL_URL (e.g. https://serveros.com; skipped when unset).
+# Variables: IMPERIUM_RELEASE_PUBKEY (the matching public key, baked into the binary),
+#            IMPERIUM_PANEL_URL (e.g. https://imperiumpanel.com; skipped when unset).
 
 name: Release
 
@@ -30,7 +30,7 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     # Forks have no secrets and nowhere to publish.
-    if: github.repository == 'serveroshq/daemon'
+    if: github.repository == 'imperiumhq/daemon'
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -58,16 +58,16 @@ jobs:
         with:
           tool: cargo-zigbuild
       - name: Build
-        run: cargo "$CARGO_COMMAND" --release --target "$TARGET" -p serverosd
+        run: cargo "$CARGO_COMMAND" --release --target "$TARGET" -p imperiumd
         env:
           CARGO_COMMAND: ${{ matrix.target == 'aarch64-unknown-linux-musl' && 'zigbuild' || 'build' }}
           TARGET: ${{ matrix.target }}
-          SERVEROS_VERSION: ${{ github.ref_name }}
-          SERVEROS_COMMIT: ${{ github.sha }}
-          SERVEROS_CHANNEL: ${{ contains(github.ref_name, 'canary') && 'canary' || 'stable' }}
-          SERVEROS_TARGET: linux-${{ matrix.arch }}
-          SERVEROS_RELEASE_PUBKEY: ${{ vars.SERVEROS_RELEASE_PUBKEY }}
-          SERVEROS_SENTRY_DSN: ${{ secrets.SERVEROS_SENTRY_DSN }}
+          IMPERIUM_VERSION: ${{ github.ref_name }}
+          IMPERIUM_COMMIT: ${{ github.sha }}
+          IMPERIUM_CHANNEL: ${{ contains(github.ref_name, 'canary') && 'canary' || 'stable' }}
+          IMPERIUM_TARGET: linux-${{ matrix.arch }}
+          IMPERIUM_RELEASE_PUBKEY: ${{ vars.IMPERIUM_RELEASE_PUBKEY }}
+          IMPERIUM_SENTRY_DSN: ${{ secrets.IMPERIUM_SENTRY_DSN }}
       - name: Stage
         env:
           TARGET: ${{ matrix.target }}
@@ -75,15 +75,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          cp "target/$TARGET/release/serverosd" "dist/serverosd-$TAG-linux-$ARCH"
+          cp "target/$TARGET/release/imperiumd" "dist/imperiumd-$TAG-linux-$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: serverosd-${{ matrix.arch }}
+          name: imperiumd-${{ matrix.arch }}
           path: dist/*
 
   sign-and-publish:
     needs: build
-    if: github.repository == 'serveroshq/daemon'
+    if: github.repository == 'imperiumhq/daemon'
     runs-on: ubuntu-24.04
     # Holds the release key and deploy token; once the repo is public it
     # waits for a maintainer's approval and only takes v* tags
@@ -102,23 +102,23 @@ jobs:
           merge-multiple: true
       - name: Sign and write manifests
         env:
-          RELEASE_KEY: ${{ secrets.SERVEROS_RELEASE_KEY }}
+          RELEASE_KEY: ${{ secrets.IMPERIUM_RELEASE_KEY }}
           TAG: ${{ github.ref_name }}
           CHANNEL: ${{ contains(github.ref_name, 'canary') && 'canary' || 'stable' }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cargo build --release -p serveros-release
+          cargo build --release -p imperium-release
           printf '%s' "$RELEASE_KEY" > release.key
           chmod 600 release.key
           cd dist
-          sha256sum serverosd-* > SHA256SUMS
+          sha256sum imperiumd-* > SHA256SUMS
           for arch in amd64 arm64; do
-            f="serverosd-$TAG-linux-$arch"
-            ../target/release/serveros-release manifest \
+            f="imperiumd-$TAG-linux-$arch"
+            ../target/release/imperium-release manifest \
               --version "$TAG" \
               --channel "$CHANNEL" \
-              --url "https://releases.serveros.com/$TAG/$f" \
+              --url "https://releases.imperiumpanel.com/$TAG/$f" \
               --file "$f" --key ../release.key \
               --notes-url "https://github.com/$REPOSITORY/releases/tag/$TAG" \
               > "manifest-$arch.json"
@@ -133,14 +133,14 @@ jobs:
       # The panel serves the binaries daemons download, and refuses to
       # register a release until its binary is there.
       - name: Upload to the panel and register
-        if: vars.SERVEROS_PANEL_URL != ''
+        if: vars.IMPERIUM_PANEL_URL != ''
         env:
-          PANEL_URL: ${{ vars.SERVEROS_PANEL_URL }}
-          DEPLOY_TOKEN: ${{ secrets.SERVEROS_DEPLOY_TOKEN }}
+          PANEL_URL: ${{ vars.IMPERIUM_PANEL_URL }}
+          DEPLOY_TOKEN: ${{ secrets.IMPERIUM_DEPLOY_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          for f in dist/serverosd-* dist/SHA256SUMS; do
+          for f in dist/imperiumd-* dist/SHA256SUMS; do
             curl -fsS -X PUT "$PANEL_URL/api/daemon/releases/$TAG/$(basename "$f")" \
               -H "Authorization: Bearer $DEPLOY_TOKEN" \
               -H "Content-Type: application/octet-stream" -H "Accept: application/json" \

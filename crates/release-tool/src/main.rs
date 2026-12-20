@@ -6,7 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
-#[command(name = "serveros-release")]
+#[command(name = "imperium-release")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -69,7 +69,7 @@ fn main() -> anyhow::Result<()> {
                 out.display()
             );
             println!(
-                "public key (SERVEROS_RELEASE_PUBKEY): {}",
+                "public key (IMPERIUM_RELEASE_PUBKEY): {}",
                 hex::encode(key.verifying_key().to_bytes())
             );
         }
