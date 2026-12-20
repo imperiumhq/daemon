@@ -1,4 +1,5 @@
 pub mod console;
+pub mod manager;
 pub mod model;
 pub mod runtime;
 pub mod server;
@@ -6,6 +7,7 @@ pub mod stats;
 pub mod store;
 
 pub use model::{PowerAction, ServerSpec, ServerState};
+pub use manager::Manager;
 pub use server::Server;
 pub use store::Store;
 
