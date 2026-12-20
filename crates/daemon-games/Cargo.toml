@@ -7,9 +7,13 @@ description = "Game servers in containers: power, console, stats, installs, file
 
 [dependencies]
 bollard = "0.22"
+daemon-backup.workspace = true
 daemon-capability.workspace = true
 daemon-files.workspace = true
+daemon-jobs.workspace = true
 daemon-protocol.workspace = true
+daemon-services.workspace = true
+daemon-state.workspace = true
 daemon-streams.workspace = true
 futures-util.workspace = true
 serde.workspace = true

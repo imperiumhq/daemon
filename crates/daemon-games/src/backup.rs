@@ -1,0 +1,191 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use daemon_backup::{Manifest, Snapshotter, Strategy};
+use daemon_jobs::{Failure, Progress};
+use daemon_protocol::{ServiceAction, ServiceOrigin, ServiceStatus};
+use daemon_services::{Lifecycle, ManagedService, RunBy};
+use daemon_state::State;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::{Error, Result};
+
+#[derive(Clone)]
+pub struct Backups {
+    snapshotter: Snapshotter,
+    state: Arc<State>,
+}
+
+struct Untouched;
+
+impl Lifecycle for Untouched {
+    async fn act(&self, _target: &str, _action: ServiceAction) -> daemon_services::Result<()> {
+        Ok(())
+    }
+
+    async fn status(&self, _target: &str) -> daemon_services::Result<ServiceStatus> {
+        Ok(ServiceStatus::Stopped)
+    }
+
+    async fn logs(&self, _target: &str, _lines: u32) -> daemon_services::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+impl Backups {
+    pub fn new(dir: PathBuf, keep: usize) -> Result<Self> {
+        let state = State::in_memory().map_err(|e| Error::Runtime(e.to_string()))?;
+        Ok(Backups {
+            snapshotter: Snapshotter::new(
+                dir,
+                95,
+                keep.clamp(daemon_backup::MIN_KEEP, daemon_backup::MAX_KEEP),
+            ),
+            state: Arc::new(state),
+        })
+    }
+
+    fn service(uuid: Uuid, volume: PathBuf) -> ManagedService {
+        ManagedService {
+            key: format!("games:{uuid}"),
+            name: uuid.to_string(),
+            run_by: RunBy::Observed {
+                manager: "imperium-games".into(),
+            },
+            origin: ServiceOrigin::Created,
+            adopted_at: 0,
+            capabilities: vec![],
+            roots: vec![volume],
+            config_paths: vec![],
+            data_dir: None,
+            added_artifacts: vec![],
+        }
+    }
+
+    fn progress(&self, what: &str) -> Result<Progress> {
+        let id = Uuid::new_v4();
+        self.state
+            .record_job(id, "games", what, "{}")
+            .map_err(|e| Error::Runtime(e.to_string()))?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        Ok(Progress::new(id, Arc::clone(&self.state), tx, vec![]))
+    }
+
+    pub fn list(&self, uuid: Uuid) -> Vec<Manifest> {
+        self.snapshotter.list(&uuid.to_string())
+    }
+
+    pub async fn take(&self, uuid: Uuid, volume: PathBuf, reason: &str) -> Result<Manifest> {
+        let estimate = du(&volume);
+        let strategy = Strategy::Files {
+            paths: vec![volume.clone()],
+        };
+        let service = Self::service(uuid, volume);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let progress = self.progress("backup")?;
+        self.snapshotter
+            .take(
+                &service,
+                &strategy,
+                reason,
+                estimate,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .map_err(failed)
+    }
+
+    pub async fn restore(&self, uuid: Uuid, volume: PathBuf, id: &str) -> Result<Manifest> {
+        let strategy = Strategy::Files {
+            paths: vec![volume.clone()],
+        };
+        let service = Self::service(uuid, volume);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let progress = self.progress("restore")?;
+        let (_, manifest) = self
+            .snapshotter
+            .restore(&service, &strategy, id, &Untouched, &mut cancel, &progress)
+            .await
+            .map_err(failed)?;
+        Ok(manifest)
+    }
+
+    pub fn delete(&self, uuid: Uuid, id: &str) -> Result<()> {
+        if id.contains('/') || id.contains("..") || id.is_empty() {
+            return Err(Error::Invalid(format!("bad backup id {id:?}")));
+        }
+        let dir = self.snapshotter.service_dir(&uuid.to_string()).join(id);
+        if !dir.join("manifest.json").is_file() {
+            return Err(Error::Invalid(format!("backup {id} not found")));
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    pub fn archive(&self, uuid: Uuid, id: &str) -> Option<PathBuf> {
+        let manifest = self.list(uuid).into_iter().find(|m| m.id == id)?;
+        let file = manifest.files.first()?;
+        Some(
+            self.snapshotter
+                .service_dir(&uuid.to_string())
+                .join(&manifest.id)
+                .join(&file.name),
+        )
+    }
+}
+
+fn failed(f: Failure) -> Error {
+    Error::Runtime(format!("{}: {}", f.phase, f.message))
+}
+
+fn du(path: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        std::fs::read_dir(path)
+            .map(|entries| entries.flatten().map(|e| du(&e.path())).sum())
+            .unwrap_or(0)
+    } else {
+        meta.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backs_up_and_restores_a_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("volumes/one");
+        std::fs::create_dir_all(volume.join("world")).unwrap();
+        std::fs::write(volume.join("world/level.dat"), b"original").unwrap();
+        let uuid = Uuid::new_v4();
+        let backups = Backups::new(dir.path().join("backups"), 3).unwrap();
+
+        let manifest = backups.take(uuid, volume.clone(), "manual").await.unwrap();
+        assert_eq!(manifest.files[0].name, "files.tar.gz");
+        assert!(backups.archive(uuid, &manifest.id).unwrap().is_file());
+        assert_eq!(backups.list(uuid).len(), 1);
+
+        std::fs::write(volume.join("world/level.dat"), b"griefed").unwrap();
+        backups
+            .restore(uuid, volume.clone(), &manifest.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(volume.join("world/level.dat")).unwrap(),
+            b"original"
+        );
+
+        let ids: Vec<String> = backups.list(uuid).into_iter().map(|m| m.id).collect();
+        assert!(ids.len() >= 2);
+        backups.delete(uuid, &manifest.id).unwrap();
+        assert!(backups.list(uuid).iter().all(|m| m.id != manifest.id));
+        assert!(backups.delete(uuid, "../x").is_err());
+    }
+}

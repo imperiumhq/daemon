@@ -543,9 +543,13 @@ name = "daemon-games"
 version = "0.1.0"
 dependencies = [
  "bollard",
+ "daemon-backup",
  "daemon-capability",
  "daemon-files",
+ "daemon-jobs",
  "daemon-protocol",
+ "daemon-services",
+ "daemon-state",
  "daemon-streams",
  "futures-util",
  "serde",
