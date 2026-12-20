@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 daemon-core.workspace = true
+daemon-games.workspace = true
 daemon-protocol.workspace = true
 daemon-audit.workspace = true
 daemon-capability.workspace = true

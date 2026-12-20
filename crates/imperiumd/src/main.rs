@@ -61,6 +61,10 @@ enum Command {
         plan: bool,
     },
     Version,
+    Games {
+        #[command(subcommand)]
+        command: GamesCommand,
+    },
     /// The egress proxy an agent run's container goes out through; the
     /// daemon starts it in a container of its own for each run.
     #[command(hide = true)]
@@ -76,6 +80,22 @@ enum Command {
     Debug {
         #[command(subcommand)]
         command: DebugCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GamesCommand {
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        listen: std::net::SocketAddr,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value = daemon_games::serve::DEFAULT_SOCKET)]
+        socket: String,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        backups_kept: usize,
     },
 }
 
@@ -126,6 +146,25 @@ fn main() {
             println!("{}", BuildInfo::current().banner());
             Ok(())
         }
+        Command::Games {
+            command:
+                GamesCommand::Serve {
+                    listen,
+                    data_dir,
+                    socket,
+                    token_file,
+                    backups_kept,
+                },
+        } => cli::games::serve(
+            paths,
+            cli::games::ServeArgs {
+                listen,
+                data_dir,
+                socket,
+                token_file,
+                backups_kept,
+            },
+        ),
         Command::Debug {
             command: DebugCommand::SentryTest,
         } => sentry_test(&decision, reports.is_on()),

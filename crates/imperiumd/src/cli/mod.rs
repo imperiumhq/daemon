@@ -1,5 +1,6 @@
 pub mod doctor;
 pub mod enrol;
+pub mod games;
 pub mod inventory;
 pub mod status;
 pub mod uninstall;
