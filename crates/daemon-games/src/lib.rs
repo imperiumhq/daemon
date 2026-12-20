@@ -1,3 +1,4 @@
+pub mod api;
 pub mod backup;
 pub mod console;
 pub mod files;
