@@ -3,7 +3,7 @@ name = "daemon-uninstall"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "One command that removes ServerOS and leaves the server exactly as it was, printing what went and what stayed"
+description = "One command that removes Imperium and leaves the server exactly as it was, printing what went and what stayed"
 
 [dependencies]
 daemon-core.workspace = true

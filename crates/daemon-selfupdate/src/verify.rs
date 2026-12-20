@@ -53,7 +53,7 @@ mod tests {
     fn accepts_a_valid_signature_and_rejects_tampering() {
         let signing = SigningKey::generate(&mut rand::rngs::OsRng);
         let key = signing.verifying_key();
-        let binary = b"pretend this is serverosd";
+        let binary = b"pretend this is imperiumd";
         let sha = hex::encode(Sha256::digest(binary));
         let sig = base64::engine::general_purpose::STANDARD.encode(signing.sign(binary).to_bytes());
 
