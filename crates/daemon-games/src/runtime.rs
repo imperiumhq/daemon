@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use bollard::Docker;
 use bollard::container::AttachContainerResults;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding as DockerPort};
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
     KillContainerOptionsBuilder, RemoveContainerOptionsBuilder, StatsOptionsBuilder,
 };
-use bollard::Docker;
 use futures_util::{Stream, StreamExt};
 
 use crate::model::{Protocol, ServerSpec};

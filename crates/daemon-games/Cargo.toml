@@ -1,11 +1,18 @@
 [package]
 name = "daemon-games"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 license.workspace = true
 description = "Game servers in containers: power, console, stats, installs, files and backups"
 
 [dependencies]
+anyhow = "1"
+compact_str = { version = "0.10", features = ["serde"] }
+ini-roundtrip = "0.2.1"
+serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
+toml_edit = "0.25"
+xml = "1.3"
+xmltree = { version = "0.12.0", features = ["attribute-order"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bollard = "0.22"
 daemon-backup.workspace = true
