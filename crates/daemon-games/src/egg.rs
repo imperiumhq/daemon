@@ -1,0 +1,295 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::model::{InstallSpec, StopMethod};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Egg {
+    pub name: String,
+    pub author: String,
+    pub description: String,
+    pub images: BTreeMap<String, String>,
+    pub startup: String,
+    pub stop: StopMethod,
+    pub done: Vec<String>,
+    pub config_files: Value,
+    pub logs: Value,
+    pub file_denylist: Vec<String>,
+    pub features: Vec<String>,
+    pub install: Option<InstallSpec>,
+    pub variables: Vec<Variable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Variable {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub env_variable: String,
+    #[serde(default, deserialize_with = "stringish")]
+    pub default_value: String,
+    #[serde(default = "yes", deserialize_with = "boolish")]
+    pub user_viewable: bool,
+    #[serde(default = "yes", deserialize_with = "boolish")]
+    pub user_editable: bool,
+    #[serde(default, deserialize_with = "stringish")]
+    pub rules: String,
+}
+
+impl Egg {
+    pub fn parse(json: &str) -> Result<Egg> {
+        let raw: Value = serde_json::from_str(json)?;
+        let version = raw
+            .pointer("/meta/version")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(version, "PTDL_v1" | "PTDL_v2") {
+            return Err(Error::Invalid(format!(
+                "not a Pterodactyl egg (meta.version is {version:?})"
+            )));
+        }
+        let text = |key: &str| {
+            raw.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let mut images = BTreeMap::new();
+        if let Some(map) = raw.get("docker_images").and_then(Value::as_object) {
+            for (label, image) in map {
+                if let Some(image) = image.as_str() {
+                    images.insert(label.clone(), image.to_string());
+                }
+            }
+        }
+        if let Some(list) = raw.get("images").and_then(Value::as_array) {
+            for image in list.iter().filter_map(Value::as_str) {
+                images.insert(image.to_string(), image.to_string());
+            }
+        }
+        if let Some(image) = raw.get("image").and_then(Value::as_str) {
+            images.insert(image.to_string(), image.to_string());
+        }
+        if images.is_empty() {
+            return Err(Error::Invalid("the egg has no docker images".into()));
+        }
+
+        let config = raw.get("config").cloned().unwrap_or(Value::Null);
+        let startup_config = embedded(config.get("startup"));
+        let done = match startup_config.get("done") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let stop = stop_method(config.get("stop").and_then(Value::as_str).unwrap_or("^C"));
+
+        let install = raw.pointer("/scripts/installation").and_then(|i| {
+            let script = i.get("script").and_then(Value::as_str)?.to_string();
+            if script.trim().is_empty() {
+                return None;
+            }
+            Some(InstallSpec {
+                image: i
+                    .get("container")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ghcr.io/pterodactyl/installers:alpine")
+                    .to_string(),
+                entrypoint: i
+                    .get("entrypoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ash")
+                    .to_string(),
+                script,
+            })
+        });
+
+        let variables: Vec<Variable> = match raw.get("variables") {
+            Some(v) => serde_json::from_value(v.clone())?,
+            None => Vec::new(),
+        };
+        let strings = |key: &str| -> Vec<String> {
+            raw.get(key)
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        Ok(Egg {
+            name: text("name"),
+            author: text("author"),
+            description: text("description"),
+            images,
+            startup: text("startup"),
+            stop,
+            done,
+            config_files: embedded(config.get("files")),
+            logs: embedded(config.get("logs")),
+            file_denylist: strings("file_denylist"),
+            features: strings("features"),
+            install,
+            variables,
+        })
+    }
+
+    pub fn environment(
+        &self,
+        given: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut env = BTreeMap::new();
+        let mut problems = Vec::new();
+        for variable in &self.variables {
+            let value = given
+                .get(&variable.env_variable)
+                .cloned()
+                .unwrap_or_else(|| variable.default_value.clone());
+            if let Err(e) =
+                crate::rules::validate(&variable.rules, &variable.env_variable, Some(&value))
+            {
+                problems.push(e);
+            }
+            env.insert(variable.env_variable.clone(), value);
+        }
+        if !problems.is_empty() {
+            return Err(Error::Invalid(problems.join("; ")));
+        }
+        Ok(env)
+    }
+
+    pub fn image(&self, choice: Option<&str>) -> Result<String> {
+        match choice {
+            None => Ok(self.images.values().next().cloned().unwrap_or_default()),
+            Some(c) => self
+                .images
+                .get(c)
+                .cloned()
+                .or_else(|| self.images.values().find(|i| *i == c).cloned())
+                .ok_or_else(|| Error::Invalid(format!("the egg has no image {c:?}"))),
+        }
+    }
+}
+
+pub fn stop_method(stop: &str) -> StopMethod {
+    match stop {
+        "^C" | "^c" => StopMethod::Signal("SIGINT".into()),
+        "^^C" | "^^c" => StopMethod::Signal("SIGKILL".into()),
+        "^X" | "^x" => StopMethod::Signal("SIGTERM".into()),
+        "" => StopMethod::Signal("SIGTERM".into()),
+        command => StopMethod::Command(command.to_string()),
+    }
+}
+
+fn embedded(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::String(s)) if s.trim().is_empty() => Value::Object(Default::default()),
+        Some(Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or(Value::Object(Default::default()))
+        }
+        Some(Value::Null) | None => Value::Object(Default::default()),
+        Some(other) => other.clone(),
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn boolish<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        Value::String(s) => matches!(s.as_str(), "1" | "true"),
+        _ => false,
+    })
+}
+
+fn stringish<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s,
+        Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAPER: &str = r#"{
+        "meta": {"version": "PTDL_v2"},
+        "name": "Paper",
+        "author": "parker@pterodactyl.io",
+        "description": "High performance Spigot fork",
+        "features": ["eula", "java_version", "pid_limit"],
+        "docker_images": {"Java 21": "ghcr.io/pterodactyl/yolks:java_21", "Java 17": "ghcr.io/pterodactyl/yolks:java_17"},
+        "file_denylist": [],
+        "startup": "java -jar {{SERVER_JARFILE}}",
+        "config": {
+            "files": "{\r\n \"server.properties\": {\"parser\": \"properties\", \"find\": {\"server-port\": \"{{server.build.default.port}}\"}}}",
+            "startup": "{\r\n    \"done\": \")! For help, type \"\r\n}",
+            "logs": "{}",
+            "stop": "stop"
+        },
+        "scripts": {"installation": {"script": "echo hi", "container": "ghcr.io/pterodactyl/installers:alpine", "entrypoint": "ash"}},
+        "variables": [
+            {"name": "Jar", "env_variable": "SERVER_JARFILE", "default_value": "server.jar", "user_viewable": true, "user_editable": true, "rules": "required|regex:/^([\\w\\d._-]+)(\\.jar)$/"},
+            {"name": "Version", "env_variable": "MINECRAFT_VERSION", "default_value": "latest", "user_viewable": 1, "user_editable": 0, "rules": "nullable|string|max:20"}
+        ]
+    }"#;
+
+    #[test]
+    fn reads_a_v2_egg() {
+        let egg = Egg::parse(PAPER).unwrap();
+        assert_eq!(egg.name, "Paper");
+        assert_eq!(egg.images.len(), 2);
+        assert_eq!(egg.stop, StopMethod::Command("stop".into()));
+        assert_eq!(egg.done, vec![")! For help, type ".to_string()]);
+        assert_eq!(
+            egg.config_files["server.properties"]["parser"],
+            "properties"
+        );
+        assert_eq!(egg.features, vec!["eula", "java_version", "pid_limit"]);
+        assert_eq!(egg.install.as_ref().unwrap().entrypoint, "ash");
+        assert!(!egg.variables[1].user_editable);
+    }
+
+    #[test]
+    fn validates_variables_against_their_rules() {
+        let egg = Egg::parse(PAPER).unwrap();
+        let env = egg.environment(&BTreeMap::new()).unwrap();
+        assert_eq!(env["SERVER_JARFILE"], "server.jar");
+        let bad = BTreeMap::from([("SERVER_JARFILE".to_string(), "x.zip".to_string())]);
+        assert!(egg.environment(&bad).is_err());
+    }
+
+    #[test]
+    fn reads_a_v1_egg_with_one_image_and_signals() {
+        let egg = Egg::parse(
+            r#"{"meta": {"version": "PTDL_v1"}, "name": "Old", "image": "quay.io/x/y:1",
+               "startup": "./run", "config": {"stop": "^C", "startup": {"done": ["Ready", "Started"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(egg.image(None).unwrap(), "quay.io/x/y:1");
+        assert_eq!(egg.stop, StopMethod::Signal("SIGINT".into()));
+        assert_eq!(egg.done.len(), 2);
+        assert!(egg.install.is_none());
+    }
+
+    #[test]
+    fn refuses_what_isnt_an_egg() {
+        assert!(Egg::parse(r#"{"name": "x"}"#).is_err());
+        assert_eq!(stop_method("^^C"), StopMethod::Signal("SIGKILL".into()));
+    }
+}
