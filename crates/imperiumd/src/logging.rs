@@ -47,7 +47,7 @@ pub fn init(log_path: &Path, also_stderr: bool) -> anyhow::Result<()> {
         file: Mutex::new(file),
         partial: Mutex::new(Vec::new()),
     });
-    let filter = EnvFilter::try_from_env("SERVEROS_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
 
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)

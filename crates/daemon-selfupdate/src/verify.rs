@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use crate::UpdateError;
 
 pub fn release_key() -> Option<VerifyingKey> {
-    let hex_key = option_env!("SERVEROS_RELEASE_PUBKEY")?;
+    let hex_key = option_env!("IMPERIUM_RELEASE_PUBKEY")?;
     let bytes: [u8; 32] = hex::decode(hex_key).ok()?.try_into().ok()?;
 
     VerifyingKey::from_bytes(&bytes).ok()

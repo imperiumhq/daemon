@@ -15,21 +15,21 @@ DOCS_URL ?=
 # Error reports go here; unset (the default) builds a binary that sends none.
 SENTRY_DSN ?=
 
-export SERVEROS_VERSION=$(VERSION)
-export SERVEROS_COMMIT=$(COMMIT)
-export SERVEROS_CHANNEL=$(CHANNEL)
+export IMPERIUM_VERSION=$(VERSION)
+export IMPERIUM_COMMIT=$(COMMIT)
+export IMPERIUM_CHANNEL=$(CHANNEL)
 # Only export what is set: an empty value would override the built-in default.
 ifneq ($(PUBKEY),)
-export SERVEROS_RELEASE_PUBKEY=$(PUBKEY)
+export IMPERIUM_RELEASE_PUBKEY=$(PUBKEY)
 endif
 ifneq ($(PANEL_URL),)
-export SERVEROS_PANEL_URL=$(PANEL_URL)
+export IMPERIUM_PANEL_URL=$(PANEL_URL)
 endif
 ifneq ($(DOCS_URL),)
-export SERVEROS_DOCS_URL=$(DOCS_URL)
+export IMPERIUM_DOCS_URL=$(DOCS_URL)
 endif
 ifneq ($(SENTRY_DSN),)
-export SERVEROS_SENTRY_DSN=$(SENTRY_DSN)
+export IMPERIUM_SENTRY_DSN=$(SENTRY_DSN)
 endif
 
 TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl
@@ -56,7 +56,7 @@ release:
 	@mkdir -p dist
 	@for t in $(TARGETS); do \
 		echo "building $$t"; \
-		SERVEROS_TARGET=$$t cargo zigbuild --release --target $$t -p imperiumd || exit 1; \
+		IMPERIUM_TARGET=$$t cargo zigbuild --release --target $$t -p imperiumd || exit 1; \
 		arch=$$(echo $$t | sed -e 's/x86_64.*/amd64/' -e 's/aarch64.*/arm64/'); \
 		cp target/$$t/release/imperiumd dist/imperiumd-$(VERSION)-linux-$$arch; \
 	done

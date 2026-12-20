@@ -150,7 +150,7 @@ fn sentry_test(decision: &error_reports::Decision, on: bool) -> anyhow::Result<(
             anyhow::bail!("error reports are off ({why}), so nothing was sent")
         }
         error_reports::Decision::NoDsn => anyhow::bail!(
-            "this build has no error report address; set SERVEROS_SENTRY_DSN or [error_reports] dsn"
+            "this build has no error report address; set IMPERIUM_SENTRY_DSN or [error_reports] dsn"
         ),
         error_reports::Decision::On { .. } if !on => {
             anyhow::bail!("the error report address isn't a valid Sentry DSN")

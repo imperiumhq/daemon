@@ -25,6 +25,9 @@ pub fn run(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     require_root("enrolment")?;
+    if panel.trim().is_empty() {
+        anyhow::bail!("no panel address: pass --panel with your panel's URL");
+    }
 
     // Read first, so a wrong file stops here with nothing changed.
     let pinned = panel_ca
