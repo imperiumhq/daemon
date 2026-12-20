@@ -1,10 +1,12 @@
 pub mod console;
 pub mod model;
 pub mod runtime;
+pub mod server;
 pub mod stats;
 pub mod store;
 
 pub use model::{PowerAction, ServerSpec, ServerState};
+pub use server::Server;
 pub use store::Store;
 
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +15,8 @@ pub enum Error {
     NotFound(uuid::Uuid),
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("{0}")]
     Runtime(String),
     #[error(transparent)]
