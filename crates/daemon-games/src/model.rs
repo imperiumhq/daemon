@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ServerSpec {
     pub uuid: Uuid,
     #[serde(default)]
@@ -20,6 +20,26 @@ pub struct ServerSpec {
     pub stop: StopSpec,
     #[serde(default)]
     pub install: Option<InstallSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egg: Option<EggRuntime>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EggRuntime {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub done: Vec<String>,
+    #[serde(default)]
+    pub strip_ansi: bool,
+    #[serde(default)]
+    pub config_files: serde_json::Value,
+    #[serde(default)]
+    pub file_denylist: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,6 +185,11 @@ impl ServerSpec {
     pub fn environment(&self) -> Vec<String> {
         let mut vars = self.variables();
         vars.insert("STARTUP".into(), self.rendered_startup());
+        vars.entry("TZ".into()).or_insert_with(|| "UTC".into());
+        vars.entry("P_SERVER_UUID".into())
+            .or_insert_with(|| self.uuid.to_string());
+        vars.entry("P_SERVER_LOCATION".into())
+            .or_insert_with(|| "imperium".into());
         vars.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
     }
 }
@@ -184,7 +209,10 @@ pub fn render(template: &str, env: &BTreeMap<String, String>) -> String {
             return out;
         };
         let key = after[..close].trim();
-        let key = key.strip_prefix("env.").unwrap_or(key);
+        let key = key
+            .strip_prefix("env.")
+            .or_else(|| key.strip_prefix("server.build.env."))
+            .unwrap_or(key);
         match env.get(key) {
             Some(value) => out.push_str(value),
             None => out.push_str(&rest[open..open + 2 + close + 2]),
@@ -241,6 +269,15 @@ mod tests {
         assert_eq!(spec().rendered_startup(), "java -Xmx1024M -jar server.jar");
         let env = BTreeMap::from([("A".to_string(), "1".to_string())]);
         assert_eq!(render("x {{A}} {{B}} {{", &env), "x 1 {{B}} {{");
+    }
+
+    #[test]
+    fn sets_the_pterodactyl_environment() {
+        let env = spec().environment();
+        assert!(env.contains(&"TZ=UTC".to_string()));
+        assert!(env.contains(&"P_SERVER_UUID=6d3c1f0e-8a4b-4c55-9f61-2b9e6f0f7a11".to_string()));
+        assert!(env.contains(&"SERVER_PORT=25565".to_string()));
+        assert!(env.contains(&"STARTUP=java -Xmx1024M -jar server.jar".to_string()));
     }
 
     #[test]
