@@ -490,6 +490,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "daemon-games"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "daemon-http"
 version = "0.1.0"
 dependencies = [
