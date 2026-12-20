@@ -8,42 +8,40 @@ ImperiumHQ's daemon is a fork of the ServerOS daemon
 the AGPL-3.0. ImperiumHQ is not affiliated with or endorsed by ServerOS
 Cloud Ltd.
 
-`serverosd` is the one thing ServerOS installs on a machine: a single static
-binary that connects out to the panel, discovers what is already running,
-adopts it without a restart, and does the deploying, backing up, and
-watching on the panel's behalf.
+`imperiumd` is the one thing ImperiumHQ installs on a machine: a single
+static binary that connects out to the panel, runs game servers in
+containers, and does the backing up and watching on the panel's behalf.
 
-It runs as root, because installing and updating packages, editing firewall rules, and
-driving systemd and Docker need root. It is not a remote shell: everything
-it can do is a fixed, reviewed list in `crates/daemon-capability`, every
-privileged action is written to `/var/log/serveros/actions.log` in plain
-English before it happens, and the things it will never do (read
-`/etc/shadow`, read SSH private keys, leave permitted directories, phone
-anywhere but the panel and configured storage) are tests, not prose.
+It runs as root, because driving systemd, the firewall and the container
+runtime need root. It is not a remote shell: everything it can do is a
+fixed, reviewed list in `crates/daemon-capability`, every privileged action
+is written to `/var/log/imperium/actions.log` in plain English before it
+happens, and the things it will never do (read `/etc/shadow`, read SSH
+private keys, leave permitted directories, phone anywhere but the panel and
+configured storage) are tests, not prose.
 
 ## Install
 
-```
-curl -fsSL https://serveros.com/install.sh | sudo bash -s -- --token=ENROL_TOKEN
-```
-
-The script downloads the binary, verifies its checksum, and runs
-`serverosd enrol`, which prints every step. There is no inbound port: the
-daemon dials the panel over TLS 1.3 on 443 with a certificate issued at
-enrolment, and reconnects on its own.
-
-A self-hosted panel on its own certificate (a home network with no public
-domain) gives a longer command. It checks the panel's CA against the
-SHA-256 in the command first, then `serverosd enrol --panel-ca` trusts only
-that CA for the panel and keeps it in `/etc/serveros/panel-ca.crt`.
+Build it (see [Building](#building)), copy `imperiumd` to
+`/usr/local/bin/`, then enrol the machine with a token from the panel:
 
 ```
-serverosd status        what the daemon is doing
-serverosd inventory     a read-only scan of what is running here
-serverosd doctor        checks, each with a fix
-serverosd update        check for a release, or --to X to install one
-serverosd disconnect    stop management; leave every service running
-serverosd uninstall     remove ServerOS and print what went and what stayed
+sudo imperiumd enrol --token=ENROL_TOKEN --panel=https://panel.example.com
+```
+
+Enrolment prints every step. There is no inbound port for the panel link:
+the daemon dials the panel over TLS 1.3 on 443 with a certificate issued at
+enrolment, and reconnects on its own. A panel on its own certificate (a
+home network with no public domain) is trusted with `--panel-ca`, which
+keeps that CA in `/etc/imperium/panel-ca.crt` and trusts only it.
+
+```
+imperiumd status        what the daemon is doing
+imperiumd inventory     a read-only scan of what is running here
+imperiumd doctor        checks, each with a fix
+imperiumd update        check for a release, or --to X to install one
+imperiumd disconnect    stop management; leave every server running
+imperiumd uninstall     remove the daemon and print what went and what stayed
 ```
 
 ## Layout
