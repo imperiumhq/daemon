@@ -266,7 +266,7 @@ pub fn plan(spec: &NetworkSpec) -> Result<Plan, Failure> {
         })?;
         if LOOPBACK_RANGE.contains(*target.ip()) && never_offered(target.port()) {
             return Err(invalid(format!(
-                "{} can't be offered: that port is how the machine's web server, Docker or ServerOS itself is controlled",
+                "{} can't be offered: that port is how the machine's web server, Docker or Imperium itself is controlled",
                 entry.target
             )));
         }
@@ -344,7 +344,7 @@ pub fn never_offered(port: u16) -> bool {
 /// and everything else that listens there.
 ///
 /// - On loopback, only a port a Docker container publishes (`published`,
-///   read from Docker a moment ago): a database or an app ServerOS runs.
+///   read from Docker a moment ago): a database or an app Imperium runs.
 ///   A service of the machine's own that only listens on loopback (a
 ///   proxy's admin API, another database, the daemon) is never reached.
 ///   `None` means Docker couldn't be asked, and nothing is let through.

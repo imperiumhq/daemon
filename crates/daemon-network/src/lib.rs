@@ -713,7 +713,7 @@ async fn remove_firewall<E: Exec>(
 
 /// The comment on the rules a network adds to other tables' chains.
 pub fn nft_tag(network: &str) -> String {
-    format!("serveros:{}", nft_chain(network))
+    format!("imperium:{}", nft_chain(network))
 }
 
 /// The base chains on the input hook in inet tables other than ours, as
@@ -1103,9 +1103,9 @@ mod tests {
     #[tokio::test]
     async fn nftables_rules_live_in_a_chain_of_the_network_s_own() {
         let fake = machine();
-        // A fresh machine: no ServerOS input chain yet, no other tables.
+        // A fresh machine: no Imperium input chain yet, no other tables.
         fake.answer(
-            "nft list chain inet serveros input",
+            "nft list chain inet imperium input",
             false,
             &["No such file or directory"],
         );
@@ -1124,17 +1124,17 @@ mod tests {
         assert_eq!(
             fake.take(),
             vec![
-                "nft add table inet serveros",
-                "nft list chain inet serveros input",
-                "nft add chain inet serveros input { type filter hook input priority 0; policy accept; }",
-                "nft add chain inet serveros net_p7k2q9",
-                "nft flush chain inet serveros net_p7k2q9",
-                "nft add rule inet serveros net_p7k2q9 udp dport 51831 accept",
-                "nft add rule inet serveros net_p7k2q9 iifname \"sosp7k2q9\" ip saddr 10.88.3.0/24 accept",
-                "nft add rule inet serveros net_p7k2q9 iifname \"docker*\" ip saddr 172.16.0.0/12 ip daddr 10.88.3.2 tcp dport 5432 accept",
-                "nft add rule inet serveros net_p7k2q9 iifname \"br-*\" ip saddr 172.16.0.0/12 ip daddr 10.88.3.2 tcp dport 5432 accept",
-                "nft -a list chain inet serveros input",
-                "nft insert rule inet serveros input jump net_p7k2q9",
+                "nft add table inet imperium",
+                "nft list chain inet imperium input",
+                "nft add chain inet imperium input { type filter hook input priority 0; policy accept; }",
+                "nft add chain inet imperium net_p7k2q9",
+                "nft flush chain inet imperium net_p7k2q9",
+                "nft add rule inet imperium net_p7k2q9 udp dport 51831 accept",
+                "nft add rule inet imperium net_p7k2q9 iifname \"sosp7k2q9\" ip saddr 10.88.3.0/24 accept",
+                "nft add rule inet imperium net_p7k2q9 iifname \"docker*\" ip saddr 172.16.0.0/12 ip daddr 10.88.3.2 tcp dport 5432 accept",
+                "nft add rule inet imperium net_p7k2q9 iifname \"br-*\" ip saddr 172.16.0.0/12 ip daddr 10.88.3.2 tcp dport 5432 accept",
+                "nft -a list chain inet imperium input",
+                "nft insert rule inet imperium input jump net_p7k2q9",
                 "nft -j list chains",
             ]
         );
@@ -1147,21 +1147,21 @@ mod tests {
         // there, and the operator has inet filter with policy drop; ip
         // filter is iptables-nft's and is left alone.
         fake.answer(
-            "nft -a list chain inet serveros input",
+            "nft -a list chain inet imperium input",
             true,
             &["\t\tjump net_p7k2q9 # handle 12"],
         );
         fake.answer(
             "nft -j list chains",
             true,
-            &[r#"{"nftables": [{"metainfo": {"version": "1.0.6"}}, {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}}, {"chain": {"family": "inet", "table": "serveros", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}, {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}, {"chain": {"family": "inet", "table": "filter", "name": "forward", "handle": 2, "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}}]}"#],
+            &[r#"{"nftables": [{"metainfo": {"version": "1.0.6"}}, {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}}, {"chain": {"family": "inet", "table": "imperium", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}, {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}, {"chain": {"family": "inet", "table": "filter", "name": "forward", "handle": 2, "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}}]}"#],
         );
         fake.answer(
             "nft -a list chain inet filter input",
             true,
             &[
-                "\t\tudp dport 51831 accept comment \"serveros:net_p7k2q9\" # handle 30",
-                "\t\tudp dport 9 accept comment \"serveros:net_other\" # handle 31",
+                "\t\tudp dport 51831 accept comment \"imperium:net_p7k2q9\" # handle 30",
+                "\t\tudp dport 9 accept comment \"imperium:net_other\" # handle 31",
                 "\t\tct state established,related accept # handle 2",
             ],
         );
@@ -1174,15 +1174,15 @@ mod tests {
         assert!(!calls.iter().any(|c| c.contains("policy")), "{calls:?}");
         assert!(!calls
             .iter()
-            .any(|c| c.contains("insert rule inet serveros input")));
+            .any(|c| c.contains("insert rule inet imperium input")));
         assert!(!calls.iter().any(|c| c.contains(" ip filter")));
         assert_eq!(
             calls[calls.len() - 4..],
             [
                 "nft -a list chain inet filter input",
                 "nft delete rule inet filter input handle 30",
-                "nft insert rule inet filter input iifname \"sosp7k2q9\" ip saddr 10.88.3.0/24 accept comment \"serveros:net_p7k2q9\"",
-                "nft insert rule inet filter input udp dport 51831 accept comment \"serveros:net_p7k2q9\"",
+                "nft insert rule inet filter input iifname \"sosp7k2q9\" ip saddr 10.88.3.0/24 accept comment \"imperium:net_p7k2q9\"",
+                "nft insert rule inet filter input udp dport 51831 accept comment \"imperium:net_p7k2q9\"",
             ]
         );
 
@@ -1192,10 +1192,10 @@ mod tests {
         assert_eq!(
             fake.take(),
             vec![
-                "nft -a list chain inet serveros input",
-                "nft delete rule inet serveros input handle 12",
-                "nft flush chain inet serveros net_p7k2q9",
-                "nft delete chain inet serveros net_p7k2q9",
+                "nft -a list chain inet imperium input",
+                "nft delete rule inet imperium input handle 12",
+                "nft flush chain inet imperium net_p7k2q9",
+                "nft delete chain inet imperium net_p7k2q9",
                 "nft -j list chains",
                 "nft -a list chain inet filter input",
                 "nft delete rule inet filter input handle 30",
@@ -1208,10 +1208,10 @@ mod tests {
         assert!(other_input_chains("").is_empty());
         assert!(other_input_chains("not json").is_empty());
         let lines = vec![
-            "udp dport 1 accept comment \"serveros:net_a\" # handle 7".to_string(),
-            "udp dport 2 accept comment \"serveros:net_ab\" # handle 8".to_string(),
+            "udp dport 1 accept comment \"imperium:net_a\" # handle 7".to_string(),
+            "udp dport 2 accept comment \"imperium:net_ab\" # handle 8".to_string(),
         ];
-        assert_eq!(tagged_handles(&lines, "serveros:net_a"), vec![7]);
+        assert_eq!(tagged_handles(&lines, "imperium:net_a"), vec![7]);
         assert!(plain_name("filter"));
         assert!(!plain_name("filter; flush ruleset"));
     }

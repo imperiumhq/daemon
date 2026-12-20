@@ -1,11 +1,11 @@
-//! Test harness for project networks; not shipped. It does what serverosd
+//! Test harness for project networks; not shipped. It does what imperiumd
 //! does with a `network` job, minus the panel connection: on start it
 //! brings every stored network back up (the restore-on-start path), then
 //! takes jobs as the panel sends them, one JSON line per connection on a
 //! unix socket, runs each through the real job runner and answers with
 //! the job's final update as one JSON line.
 //!
-//!   network-harness serve --state /var/lib/serveros --firewall ufw \
+//!   network-harness serve --state /var/lib/imperium --firewall ufw \
 //!       --socket /run/sosnet.sock
 //!   echo '{"type":"network",...}' | socat - UNIX-CONNECT:/run/sosnet.sock
 //!
@@ -42,7 +42,7 @@ impl Handler for NetworkHandler {
         let backend = self.backend;
         Box::pin(async move {
             match ctx.command.job.clone() {
-                // As serverosd's handler: the id is checked first, then applied.
+                // As imperiumd's handler: the id is checked first, then applied.
                 Job::Network(spec) => {
                     daemon_network::spec::check_network_id(&spec.network)?;
                     networks
@@ -65,7 +65,7 @@ impl Handler for NetworkHandler {
         })
     }
 
-    // As serverosd's handler: an exec job's settings are scrubbed from its log.
+    // As imperiumd's handler: an exec job's settings are scrubbed from its log.
     fn known_secrets(&self, job: &Job) -> Vec<String> {
         daemon_services::exec::secrets(job)
     }
@@ -94,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: network-harness serve --state DIR --firewall ufw|nftables|iptables|none --socket PATH");
         std::process::exit(2);
     }
-    let state_dir = PathBuf::from(arg(&args, "--state").unwrap_or("/var/lib/serveros".into()));
+    let state_dir = PathBuf::from(arg(&args, "--state").unwrap_or("/var/lib/imperium".into()));
     let socket = PathBuf::from(arg(&args, "--socket").unwrap_or("/run/sosnet.sock".into()));
     let backend: FirewallBackend = serde_json::from_value(serde_json::Value::String(
         arg(&args, "--firewall").unwrap_or("ufw".into()),

@@ -193,10 +193,10 @@ impl Rule {
     }
 }
 
-pub const NFT_TABLE: &str = "inet serveros";
+pub const NFT_TABLE: &str = "inet imperium";
 pub const NFT_INPUT: &str = "input";
 
-/// The network's own chain: in `inet serveros` for nftables, in the filter
+/// The network's own chain: in `inet imperium` for nftables, in the filter
 /// table for iptables. Jumped to from input, so taking the network down is
 /// dropping the jump and the chain, whatever rules it had.
 pub fn nft_chain(network: &str) -> String {
