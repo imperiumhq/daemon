@@ -1,17 +1,17 @@
 # The gateway runs next to the panel (or on its own box) and holds the
 # daemons' mutual-TLS connections. Secrets come from the environment file.
 [Unit]
-Description=ServerOS gateway
-Documentation=https://serveros.com/docs/daemon
+Description=Imperium gateway
+Documentation=https://imperiumpanel.com/docs/daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=serveros-gateway
-Group=serveros-gateway
-EnvironmentFile=/etc/serveros/gateway.env
-ExecStart=/usr/local/bin/serveros-gateway
+User=imperium-gateway
+Group=imperium-gateway
+EnvironmentFile=/etc/imperium/gateway.env
+ExecStart=/usr/local/bin/imperium-gateway
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -19,7 +19,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadOnlyPaths=/etc/serveros
+ReadOnlyPaths=/etc/imperium
 
 [Install]
 WantedBy=multi-user.target

@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use clap::Parser;
 use daemon_core::error_reports;
-use serveros_gateway::config::Args;
-use serveros_gateway::panel::PanelClient;
-use serveros_gateway::registry::Registry;
-use serveros_gateway::{run_listeners, tls, Context};
+use imperium_gateway::config::Args;
+use imperium_gateway::panel::PanelClient;
+use imperium_gateway::registry::Registry;
+use imperium_gateway::{run_listeners, tls, Context};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::info;
@@ -16,10 +16,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Error reports: the DSN comes from the build or SERVEROS_SENTRY_DSN,
-    // and SERVEROS_ERROR_REPORTS=0 turns them off. No config file here.
+    // Error reports: the DSN comes from the build or IMPERIUM_SENTRY_DSN,
+    // and IMPERIUM_ERROR_REPORTS=0 turns them off. No config file here.
     let _reports = error_reports::init(
-        "serveros-gateway",
+        "imperium-gateway",
         env!("CARGO_PKG_VERSION"),
         &error_reports::decide(&error_reports::FileSettings::default()),
         &[],
@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         internal = %settings.internal,
         panel = %settings.panel_url,
         majors = ?daemon_protocol::SUPPORTED_MAJORS,
-        "serveros-gateway listening"
+        "imperium-gateway listening"
     );
 
     tokio::select! {

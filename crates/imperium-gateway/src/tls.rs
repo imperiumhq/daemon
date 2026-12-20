@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn builds_a_server_config_that_demands_client_certificates() {
         let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut ca_params = rcgen::CertificateParams::new(vec!["ServerOS Test CA".into()]).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["Imperium Test CA".into()]).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).unwrap();
 

@@ -6,9 +6,9 @@ use daemon_protocol::{Event, EventKind, Hello, MachineFacts, Severity, StreamFra
 use daemon_transport::{Link, LinkEvent};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
-use serveros_gateway::panel::PanelClient;
-use serveros_gateway::registry::Registry;
-use serveros_gateway::{run_listeners, ticket, tls, Context};
+use imperium_gateway::panel::PanelClient;
+use imperium_gateway::registry::Registry;
+use imperium_gateway::{run_listeners, ticket, tls, Context};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -33,7 +33,7 @@ fn make_pki() -> Pki {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "ServerOS Test CA");
+        .push(rcgen::DnType::CommonName, "Imperium Test CA");
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![
         rcgen::KeyUsagePurpose::KeyCertSign,

@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "serveros-gateway", version)]
+#[command(name = "imperium-gateway", version)]
 pub struct Args {
     #[arg(long, default_value = "0.0.0.0:8443", env = "GATEWAY_LISTEN")]
     pub listen: SocketAddr,
