@@ -5,6 +5,7 @@ pub mod files;
 pub mod manager;
 pub mod model;
 pub mod runtime;
+pub mod serve;
 pub mod server;
 pub mod stats;
 pub mod store;
