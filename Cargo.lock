@@ -2206,6 +2206,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "daemon-core",
+ "daemon-http",
+ "daemon-identity",
+ "daemon-protocol",
+ "daemon-transport",
+ "futures-util",
+ "hex",
+ "httparse",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "x509-parser",
+]
+
+[[package]]
 name = "imperiumd"
 version = "0.1.0"
 dependencies = [
@@ -3899,38 +3931,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
-]
-
-[[package]]
-name = "serveros-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "daemon-core",
- "daemon-http",
- "daemon-identity",
- "daemon-protocol",
- "daemon-transport",
- "futures-util",
- "hex",
- "httparse",
- "rcgen",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.24.0",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "x509-parser",
 ]
 
 [[package]]

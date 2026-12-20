@@ -25,14 +25,14 @@ members = [
     "crates/daemon-network",
     "crates/daemon-games",
     "crates/release-tool",
-    "crates/serveros-gateway",
+    "crates/imperium-gateway",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-repository = "https://github.com/serveroshq/daemon"
+repository = "https://github.com/imperiumhq/daemon"
 rust-version = "1.85"
 
 [workspace.dependencies]

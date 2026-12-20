@@ -51,7 +51,7 @@ impl PanelClient {
             secret,
             http: Client::new(
                 trust,
-                format!("serveros-gateway/{}", env!("CARGO_PKG_VERSION")),
+                format!("imperium-gateway/{}", env!("CARGO_PKG_VERSION")),
             )
             .with_timeout(std::time::Duration::from_secs(15))
             .with_max_body(4 * 1024 * 1024),

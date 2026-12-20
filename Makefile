@@ -1,4 +1,4 @@
-# Build, test, and cross-compile the ServerOS daemon.
+# Build, test, and cross-compile the Imperium daemon.
 #
 # Release builds are static musl binaries for linux/amd64 and linux/arm64.
 # On macOS install cargo-zigbuild (`brew install zig && cargo install
@@ -64,8 +64,8 @@ release:
 
 ## The gateway binary for the current host (release profile).
 gateway:
-	cargo build --release -p serveros-gateway
-	@ls -l target/release/serveros-gateway
+	cargo build --release -p imperium-gateway
+	@ls -l target/release/imperium-gateway
 
 ## Type-check for Linux from any host, using Docker.
 linux-check:
