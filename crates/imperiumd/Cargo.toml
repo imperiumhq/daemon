@@ -1,12 +1,12 @@
 [package]
-name = "serverosd"
+name = "imperiumd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The ServerOS daemon: one static binary that connects a machine to the panel"
+description = "The ImperiumHQ daemon: one static binary that connects a machine to the panel and hosts its game servers"
 
 [[bin]]
-name = "serverosd"
+name = "imperiumd"
 path = "src/main.rs"
 
 [dependencies]
