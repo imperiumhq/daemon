@@ -432,7 +432,7 @@ fn jitter(max: u64) -> u64 {
 /// Traefik do, so a site deployed before its domain pointed here would
 /// stay on plain HTTP. Try again for those every 15 minutes. At start-up,
 /// first rewrite site files an update changed, like the challenge folder
-/// moving out of /var/lib/serveros, or that listen on another address
+/// moving out of /var/lib/imperium, or that listen on another address
 /// than proxy_address in daemon.toml now says.
 async fn certificates(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(30)).await;

@@ -1,6 +1,6 @@
 //! The egress proxy an agent run's container reaches the internet through.
 //!
-//! `serverosd egress-proxy` runs in a container of its own, the only one on
+//! `imperiumd egress-proxy` runs in a container of its own, the only one on
 //! the run's internal network with a way out. It takes HTTP `CONNECT` (for
 //! HTTPS) and plain HTTP requests in absolute form, and lets one through
 //! only when its host is on the allow list; everything else gets a 403, and
@@ -375,7 +375,7 @@ async fn answer(client: &mut TcpStream, status: &str, body: &str) -> std::io::Re
     client.shutdown().await
 }
 
-/// `serverosd egress-proxy`: serves on `listen` until killed.
+/// `imperiumd egress-proxy`: serves on `listen` until killed.
 pub fn run(listen: &str, allow: &[String]) -> anyhow::Result<()> {
     let mut rules = Vec::new();
     for entry in allow {

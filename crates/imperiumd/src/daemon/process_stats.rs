@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_fake_proc_is_sampled_between_two_passes() {
-        let root = std::env::temp_dir().join(format!("serverosd-procs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("imperiumd-procs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let write = |pid: u32, name: &str, parent: u32, ticks: u64, cgroup: &str| {
             let dir = root.join(pid.to_string());

@@ -53,7 +53,7 @@ const DISRUPTIVE: &[&str] = &[
 
 /// The daemon and gateway restart with their own updates; restarting
 /// ourselves would end the job that's doing it.
-const OURS: &[&str] = &["imperiumd.service", "serveros-gateway.service"];
+const OURS: &[&str] = &["imperiumd.service", "imperium-gateway.service"];
 
 /// Packages that only take effect at boot (Debian and Ubuntu list what
 /// asked for a reboot in /run/reboot-required.pkgs).
@@ -666,7 +666,7 @@ mod tests {
         );
     }
 
-    /// `cargo test -p serverosd print_this_machines_scan -- --ignored --nocapture`
+    /// `cargo test -p imperiumd print_this_machines_scan -- --ignored --nocapture`
     #[test]
     #[ignore = "reads this machine's /proc; run by hand on a Linux machine"]
     fn print_this_machines_scan() {

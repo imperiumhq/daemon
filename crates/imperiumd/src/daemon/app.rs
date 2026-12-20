@@ -231,7 +231,7 @@ impl App {
         self.broker.set_adopted_services(adopted);
     }
 
-    /// Folders mounted into the containers ServerOS manages (created or
+    /// Folders mounted into the containers Imperium manages (created or
     /// adopted), as the latest scan saw them: where their files actually
     /// live. System locations are never added.
     pub fn add_mount_roots(&self, report: &daemon_protocol::InventoryReport) {
@@ -309,8 +309,8 @@ mod mount_tests {
     #[test]
     fn mount_sources_are_the_host_side() {
         assert_eq!(
-            mount_sources("/var/lib/serveros/volumes/8f2c:/home/container, /run/wings/machine-id/8f2c:/etc/machine-id"),
-            vec![PathBuf::from("/var/lib/serveros/volumes/8f2c"), PathBuf::from("/run/wings/machine-id/8f2c")]
+            mount_sources("/var/lib/imperium/volumes/8f2c:/home/container, /run/wings/machine-id/8f2c:/etc/machine-id"),
+            vec![PathBuf::from("/var/lib/imperium/volumes/8f2c"), PathBuf::from("/run/wings/machine-id/8f2c")]
         );
         assert!(mount_sources("").is_empty());
     }

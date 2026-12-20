@@ -109,7 +109,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
                 daemon_protocol::ServiceOrigin::Discovered => broker_state.adopted.push(managed.key.clone()),
             }
         }
-        broker_state.created.users.push("serveros".into());
+        broker_state.created.users.push("imperium".into());
         broker_state.created.users.push(backup_ops::RECEIVER_USER.into());
         let broker = Arc::new(Broker::new(Arc::clone(&audit), broker_state));
 

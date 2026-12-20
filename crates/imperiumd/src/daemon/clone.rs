@@ -136,7 +136,7 @@ pub async fn clone(
                             "volume",
                             "create",
                             "--label",
-                            "com.serveros.managed=true",
+                            "com.imperium.managed=true",
                             to,
                         ],
                         Duration::from_secs(60),
@@ -246,7 +246,7 @@ pub async fn clone(
         }
     };
 
-    // ServerOS made it, so it can be started, stopped and removed like one.
+    // Imperium made it, so it can be started, stopped and removed like one.
     let key = format!("docker:{}", &id[..id.len().min(12)]);
     let _ = Registry::new(&app.state).upsert(ManagedService {
         key: key.clone(),

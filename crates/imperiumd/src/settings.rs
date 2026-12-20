@@ -54,7 +54,7 @@ pub fn apply(config: &mut Config, settings: MachineSettings) -> Vec<String> {
     }
     if let Some(on) = settings.error_reports {
         config.error_reports.enabled = on;
-        // Takes effect now; a local SERVEROS_ERROR_REPORTS=0 still wins.
+        // Takes effect now; a local IMPERIUM_ERROR_REPORTS=0 still wins.
         daemon_core::error_reports::switch(on);
         changed.push(format!("error_reports={on}"));
     }

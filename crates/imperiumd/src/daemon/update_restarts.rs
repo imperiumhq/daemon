@@ -27,7 +27,7 @@ const MAX_UNITS: usize = 1000;
 const MAX_PER_PACKAGE: usize = 20;
 
 /// The daemon and gateway restart with their own updates.
-const OURS: &[&str] = &["imperiumd.service", "serveros-gateway.service"];
+const OURS: &[&str] = &["imperiumd.service", "imperium-gateway.service"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpcomingRestart {

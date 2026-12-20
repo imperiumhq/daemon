@@ -398,7 +398,7 @@ fn systemd_units(app: &App) -> BTreeSet<String> {
         .iter()
         .filter(|s| s.status == ServiceStatus::Running)
         .filter_map(|s| s.key.strip_prefix("systemd:"))
-        .filter(|unit| !unit.starts_with("serverosd"))
+        .filter(|unit| !unit.starts_with("imperiumd"))
         .filter(|unit| !daemon_core::logskip::skips_service(unit))
         .map(str::to_string)
         .collect()

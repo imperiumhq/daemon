@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn docker_stats_lines_parse_into_bytes() {
-        let line = r#"{"BlockIO":"0B / 0B","CPUPerc":"12.50%","ID":"abc123def456789","MemPerc":"0.12%","MemUsage":"9.5MiB / 7.66GiB","Name":"serveros-cache-redis-1","NetIO":"1.05kB / 0B","PIDs":"6"}"#;
+        let line = r#"{"BlockIO":"0B / 0B","CPUPerc":"12.50%","ID":"abc123def456789","MemPerc":"0.12%","MemUsage":"9.5MiB / 7.66GiB","Name":"imperium-cache-redis-1","NetIO":"1.05kB / 0B","PIDs":"6"}"#;
         let stat = parse_docker_stat(line).unwrap();
 
         assert_eq!(stat.id, "abc123def456789");
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn services_in_a_template_units_slice_are_found() {
-        let root = std::env::temp_dir().join(format!("serverosd-slices-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("imperiumd-slices-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let nested = root.join("system-postgresql.slice");
         std::fs::create_dir_all(root.join("cron.service")).unwrap();
