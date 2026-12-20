@@ -8,6 +8,8 @@ pub struct Stats {
     pub memory_limit_bytes: u64,
     pub network: Network,
     pub disk_bytes: u64,
+    #[serde(default)]
+    pub trash_bytes: u64,
     pub uptime_ms: u64,
 }
 
@@ -66,6 +68,7 @@ pub fn from_docker(raw: &ContainerStatsResponse) -> Stats {
         memory_limit_bytes: memory.and_then(|m| m.limit).unwrap_or(0),
         network,
         disk_bytes: 0,
+        trash_bytes: 0,
         uptime_ms: 0,
     }
 }

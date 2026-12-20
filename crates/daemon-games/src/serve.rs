@@ -20,6 +20,7 @@ pub struct Options {
     pub token: String,
     pub backups_kept: usize,
     pub version: String,
+    pub sftp: Option<SocketAddr>,
 }
 
 pub async fn serve(
@@ -34,14 +35,47 @@ pub async fn serve(
     let runtime = Runtime::connect(&options.socket)?;
     runtime.ping().await?;
     let store = Store::open(&options.data_dir)?;
+    let activity = Arc::new(crate::activity::Activity::new(
+        store.root().join("activity"),
+    ));
     let backups = Backups::new(store.backups_dir(), options.backups_kept)?;
+    let sftp_users = Arc::new(crate::sftp_users::Users::new(
+        options.data_dir.join("sftp/users.json"),
+    ));
+    if let Some(listen) = options.sftp {
+        let key = crate::sftp::host_key(&options.data_dir.join("sftp/host_key"))?;
+        let server = crate::sftp::Server {
+            users: Arc::clone(&sftp_users),
+            store: store.clone(),
+            limiter: crate::sftp_limit::Limiter::new(Default::default()),
+            activity: Arc::clone(&activity),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = crate::sftp::run(server, key, listen).await {
+                tracing::error!("sftp stopped: {e}");
+            }
+        });
+    }
+    let schedules_dir = store.root().join("schedules");
     let manager = Manager::new(store, runtime, None);
     let loaded = manager.load().await?;
     info!(servers = loaded, "game servers loaded");
+    let schedules = Arc::new(crate::schedule::Runner {
+        schedules: Arc::new(crate::schedule::Schedules::new(schedules_dir)),
+        manager: Arc::clone(&manager),
+        backups: backups.clone(),
+        activity: Some(Arc::clone(&activity)),
+    });
+    Arc::clone(&schedules).start();
 
     let api = Arc::new(Api {
         manager: Arc::clone(&manager),
+        signer: Arc::new(crate::tokens::Signer::new(&options.token)),
         backups,
+        sftp_users,
+        schedules,
+        transfers: Default::default(),
+        activity,
         token: options.token.clone(),
         version: options.version.clone(),
     });

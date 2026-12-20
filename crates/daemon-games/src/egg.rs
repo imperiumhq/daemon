@@ -237,6 +237,7 @@ impl Egg {
                 features: self.features.clone(),
                 user: request.user,
             }),
+            crash: Default::default(),
         };
         spec.validate().map_err(Error::Invalid)?;
         Ok(spec)

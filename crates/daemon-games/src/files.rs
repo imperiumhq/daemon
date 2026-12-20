@@ -8,6 +8,7 @@ use crate::{Error, Result};
 pub struct VolumeFiles {
     root: PathBuf,
     files: Files,
+    deny: Option<ignore::gitignore::Gitignore>,
 }
 
 impl VolumeFiles {
@@ -16,7 +17,38 @@ impl VolumeFiles {
         VolumeFiles {
             root: volume,
             files,
+            deny: None,
         }
+    }
+
+    pub fn with_denylist(mut self, patterns: &[String]) -> Self {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(&self.root);
+        let mut any = false;
+        for pattern in patterns {
+            let pattern = pattern.trim();
+            if !pattern.is_empty() && builder.add_line(None, pattern).is_ok() {
+                any = true;
+            }
+        }
+        if any {
+            self.deny = builder.build().ok();
+        }
+        self
+    }
+
+    pub fn denied(&self, path: &Path) -> bool {
+        let Some(deny) = &self.deny else {
+            return false;
+        };
+        if path == self.root {
+            return false;
+        }
+        deny.matched_path_or_any_parents(path, path.is_dir())
+            .is_ignore()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn path(&self, requested: &str) -> Result<PathBuf> {
@@ -28,6 +60,11 @@ impl VolumeFiles {
         if !normalized.starts_with(&self.root) {
             return Err(Error::Invalid(format!(
                 "{requested} is outside the server's files"
+            )));
+        }
+        if self.denied(&normalized) {
+            return Err(Error::Invalid(format!(
+                "{requested} is locked on this server"
             )));
         }
         Ok(normalized)
@@ -78,6 +115,14 @@ impl VolumeFiles {
                 "can't write over the server's folder".into(),
             ));
         }
+        if let Some(parent) = path.parent()
+            && parent != self.root
+            && std::fs::symlink_metadata(parent).is_err()
+        {
+            let shown = self.shown(parent);
+            let real = self.real_new(&shown)?;
+            std::fs::create_dir_all(real)?;
+        }
         let copy = self
             .files
             .write(&path, content, None)
@@ -125,11 +170,28 @@ mod tests {
     }
 
     #[test]
+    fn denylisted_files_are_locked() {
+        let (_dir, files) = volume();
+        let files = VolumeFiles::new(files.root().to_path_buf())
+            .with_denylist(&["server.jar".into(), "config/*.secret".into()]);
+        files.write("server.jar", b"x").unwrap_err();
+        files.write("config/a.secret", b"x").unwrap_err();
+        files.write("config/a.yml", b"x").unwrap();
+        assert!(files.read("/config/a.yml").is_ok());
+        assert!(files.list("/").is_ok());
+        let open = VolumeFiles::new(files.root().to_path_buf()).with_denylist(&[]);
+        open.write("server.jar", b"x").unwrap();
+    }
+
+    #[test]
     fn writes_reads_and_lists_inside_the_volume() {
         let (_dir, files) = volume();
         files.create_directory("/", "plugins").unwrap();
         files.write("/server.properties", b"motd=hi\n").unwrap();
         files.write("plugins/a.yml", b"a: 1").unwrap();
+        files.write("config/deep/b.yml", b"b: 1").unwrap();
+        assert_eq!(files.read("config/deep/b.yml").unwrap(), b"b: 1");
+        files.delete_all("/", &["config".into()]).unwrap();
         files.write("/server.properties", b"motd=hello\n").unwrap();
 
         assert_eq!(files.read("server.properties").unwrap(), b"motd=hello\n");

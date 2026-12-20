@@ -1,10 +1,12 @@
 Third-party notices
 
 Parts of imperiumd are adapted from wings-rs by Calagopus
-(https://github.com/calagopus/wings), which is published under the MIT
-licence below. Those parts are, at the time of writing:
+(https://github.com/calagopus/wings), and from the ArticNodes fork of it
+(https://github.com/ArticNodes/wings), both published under the MIT licence
+below. Those parts are, at the time of writing:
 
-  crates/daemon-games/src/configfiles/
+  crates/daemon-games/src/configfiles/   config file parsers (wings-rs)
+  crates/daemon-games/src/query.rs       game queries (ArticNodes fork)
 
 The rest of imperiumd stays under the AGPL-3.0 (see LICENSE and LICENSING.md).
 

@@ -23,6 +23,7 @@ pub struct Manager {
     pub runtime: Runtime,
     servers: RwLock<HashMap<Uuid, Arc<Server>>>,
     frames: Option<mpsc::Sender<StreamFrame>>,
+    aborted: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl Manager {
@@ -36,6 +37,7 @@ impl Manager {
             runtime,
             servers: RwLock::default(),
             frames,
+            aborted: Default::default(),
         })
     }
 
@@ -105,6 +107,18 @@ impl Manager {
         Ok(server)
     }
 
+    pub fn adopt(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
+        spec.validate().map_err(Error::Invalid)?;
+        if self.get(spec.uuid).is_ok() {
+            return Err(Error::Conflict(format!(
+                "server {} already exists",
+                spec.uuid
+            )));
+        }
+        self.store.save(&spec)?;
+        Ok(self.insert(spec))
+    }
+
     pub async fn update(&self, spec: ServerSpec) -> Result<Arc<Server>> {
         spec.validate().map_err(Error::Invalid)?;
         let server = self.get(spec.uuid)?;
@@ -147,7 +161,12 @@ impl Manager {
         if !matches!(server.state(), ServerState::Running | ServerState::Starting) {
             return Err(Error::Conflict("the server isn't running".into()));
         }
-        server.write_stdin(command).await
+        let stops = matches!(&server.spec().stop.method, StopMethod::Command(stop) if stop.trim() == command.trim());
+        server.write_stdin(command).await?;
+        if stops {
+            server.set_state(ServerState::Stopping);
+        }
+        Ok(())
     }
 
     async fn start(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
@@ -182,6 +201,7 @@ impl Manager {
         if let Some(egg) = &spec.egg {
             self.write_config_files(server, &spec, egg, &volume).await;
         }
+        self.own_volume(server, &spec, &volume).await;
         let name = self.runtime.recreate(&spec, &volume).await?;
         let done = spec
             .egg
@@ -199,6 +219,31 @@ impl Manager {
         }
         self.watch(server, name);
         Ok(())
+    }
+
+    async fn own_volume(&self, server: &Arc<Server>, spec: &ServerSpec, volume: &std::path::Path) {
+        let Some((uid, gid)) = spec
+            .egg
+            .as_ref()
+            .and_then(|e| e.user.as_deref())
+            .and_then(crate::owner::parse)
+        else {
+            return;
+        };
+        if !crate::owner::running_as_root() {
+            return;
+        }
+        let root = volume.to_path_buf();
+        match tokio::task::spawn_blocking(move || crate::owner::chown_tree(&root, uid, gid)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => server.console.emit(Event::Daemon(format!(
+                "gave {n} files to {uid}:{gid} so the server can use them"
+            ))),
+            Ok(Err(e)) => server.console.emit(Event::Daemon(format!(
+                "couldn't hand the files to {uid}:{gid}: {e}"
+            ))),
+            Err(_) => {}
+        }
     }
 
     async fn write_config_files(
@@ -295,10 +340,13 @@ impl Manager {
             let oom = matches!(manager.runtime.inspect(&name).await, Ok(Some(r)) if r.oom_killed);
             let next = match (target.state(), &code) {
                 (ServerState::Stopping, _) => ServerState::Offline,
-                (_, Ok(0)) if !oom => ServerState::Offline,
+                (_, Ok(0)) if !oom && !target.spec().crash.clean_exit_is_crash => {
+                    ServerState::Offline
+                }
                 _ => ServerState::Crashed,
             };
             if next == ServerState::Crashed {
+                let exit_code = code.as_ref().ok().copied();
                 let why = match code {
                     Ok(code) if oom => {
                         format!("the server ran out of memory and stopped (exit code {code})")
@@ -306,7 +354,42 @@ impl Manager {
                     Ok(code) => format!("the server stopped on its own with exit code {code}"),
                     Err(e) => format!("lost track of the server: {e}"),
                 };
-                target.console.emit(Event::Daemon(why));
+                target.console.emit(Event::Daemon(why.clone()));
+                let history = manager.store.crashes(target.uuid);
+                let at = crate::crash::now();
+                let restarting = crate::crash::should_restart(
+                    target.spec().crash.restart,
+                    history.last().as_ref(),
+                    at,
+                );
+                let report = crate::crash::CrashReport {
+                    at,
+                    exit_code,
+                    oom_killed: oom,
+                    reason: why,
+                    console: crate::crash::clean_tail(
+                        &target.console.history(crate::crash::TAIL_LINES),
+                    ),
+                    restarting,
+                };
+                if let Err(e) = history.record(&report) {
+                    warn!(server = %target.uuid, error = %e, "couldn't keep the crash report");
+                }
+                target.set_state(next);
+                if restarting {
+                    target.console.emit(Event::Daemon(
+                        "restarting the server after its crash".into(),
+                    ));
+                    if let Err(e) = manager.power(target.uuid, PowerAction::Start).await {
+                        warn!(server = %target.uuid, error = %e, "couldn't restart after a crash");
+                    }
+                } else if report.exit_code.is_some() && target.spec().crash.restart {
+                    target.console.emit(Event::Daemon(format!(
+                        "not restarting: it crashed again within {}s",
+                        crate::crash::RESTART_WINDOW_SECS
+                    )));
+                }
+                return;
             }
             target.set_state(next);
         });
@@ -322,6 +405,7 @@ impl Manager {
         let mut samples = Box::pin(self.runtime.stats(name));
         let mut last_cpu: Option<bollard::models::ContainerCpuStats> = None;
         let mut disk = 0u64;
+        let mut trash = 0u64;
         let mut n = 0u64;
         while let Some(Ok(mut raw)) = samples.next().await {
             if !server.state().is_up() {
@@ -340,13 +424,16 @@ impl Manager {
             if n.is_multiple_of(10) {
                 let store = self.store.clone();
                 let uuid = server.uuid;
-                disk = tokio::task::spawn_blocking(move || store.disk_usage(uuid))
-                    .await
-                    .unwrap_or(disk);
+                (disk, trash) = tokio::task::spawn_blocking(move || {
+                    (store.disk_usage(uuid), store.trash(uuid).bytes())
+                })
+                .await
+                .unwrap_or((disk, trash));
             }
             n += 1;
             let mut sample = stats::from_docker(&raw);
             sample.disk_bytes = disk;
+            sample.trash_bytes = trash;
             server.set_stats(sample);
         }
     }
@@ -426,11 +513,33 @@ impl Manager {
         Ok(())
     }
 
+    pub async fn abort_install(&self, uuid: Uuid) -> Result<()> {
+        let server = self.get(uuid)?;
+        if server.state() != ServerState::Installing {
+            return Err(Error::Conflict("the server isn't installing".into()));
+        }
+        self.aborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uuid);
+        self.runtime
+            .signal(&installer_name(&server.spec()), "SIGKILL")
+            .await
+    }
+
     pub async fn install(&self, server: &Arc<Server>) -> Result<()> {
         let _power = server.power.lock().await;
         server.set_state(ServerState::Installing);
         server.set_install_error(None);
-        let result = self.run_installer(server).await;
+        let mut result = self.run_installer(server).await;
+        let aborted = self
+            .aborted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&server.uuid);
+        if aborted && result.is_err() {
+            result = Err(Error::Runtime("the install was stopped".into()));
+        }
         if let Err(e) = &result {
             server.set_install_error(Some(e.to_string()));
             server

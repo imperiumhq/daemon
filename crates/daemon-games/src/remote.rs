@@ -1,0 +1,341 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::restic::Repository;
+use crate::s3::Bucket;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Targets {
+    #[serde(default)]
+    pub s3: Option<Bucket>,
+    #[serde(default)]
+    pub restic: Option<Repository>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Adapter {
+    Archive,
+    S3,
+    Restic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub adapter: Adapter,
+    pub created_at: u64,
+    pub bytes: u64,
+    pub files: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    pub location: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ignored: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Remote {
+    root: PathBuf,
+}
+
+impl Remote {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Remote { root: root.into() }
+    }
+
+    pub fn targets(&self) -> Result<Targets> {
+        let path = self.root.join("targets.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Invalid(format!("{}: {e}", path.display()))),
+            Err(_) => Ok(Targets::default()),
+        }
+    }
+
+    fn index(&self, uuid: Uuid) -> PathBuf {
+        self.root.join("remote").join(format!("{uuid}.json"))
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    pub fn list(&self, uuid: Uuid) -> Vec<Entry> {
+        std::fs::read(self.index(uuid))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, uuid: Uuid, entries: &[Entry]) -> Result<()> {
+        let path = self.index(uuid);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(entries)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn find(&self, uuid: Uuid, id: &str) -> Option<Entry> {
+        self.list(uuid).into_iter().find(|e| e.id == id)
+    }
+
+    pub fn forget_server(&self, uuid: Uuid) {
+        let _ = std::fs::remove_file(self.index(uuid));
+        let _ = std::fs::remove_dir_all(self.root.join("archives").join(uuid.to_string()));
+    }
+
+    fn archive(&self, uuid: Uuid, id: &str) -> PathBuf {
+        self.root
+            .join("archives")
+            .join(uuid.to_string())
+            .join(format!("{id}.tar.zst"))
+    }
+
+    pub fn archive_file(&self, uuid: Uuid, id: &str) -> Option<PathBuf> {
+        let entry = self.find(uuid, id)?;
+        (entry.adapter == Adapter::Archive).then(|| PathBuf::from(entry.location))
+    }
+
+    fn s3(targets: Targets) -> Result<Bucket> {
+        targets
+            .s3
+            .ok_or_else(|| Error::Invalid("no s3 bucket is set up for backups".into()))
+    }
+
+    fn restic(targets: Targets) -> Result<Repository> {
+        targets
+            .restic
+            .ok_or_else(|| Error::Invalid("no restic repository is set up for backups".into()))
+    }
+
+    pub async fn take(
+        &self,
+        uuid: Uuid,
+        volume: &Path,
+        adapter: Adapter,
+        ignore: &str,
+    ) -> Result<Entry> {
+        let targets = self.targets()?;
+        let id = Uuid::new_v4().to_string();
+        std::fs::create_dir_all(self.work())?;
+        let mut entry = Entry {
+            id: id.clone(),
+            adapter,
+            created_at: crate::crash::now(),
+            bytes: 0,
+            files: 0,
+            sha256: String::new(),
+            location: String::new(),
+            ignored: ignore.to_string(),
+        };
+        match adapter {
+            Adapter::Archive => {
+                let out = self.archive(uuid, &id);
+                let packed = packed(volume, ignore, out.clone()).await?;
+                entry.bytes = packed.bytes;
+                entry.files = packed.files as u64;
+                entry.sha256 = packed.sha256;
+                entry.location = out.display().to_string();
+            }
+            Adapter::S3 => {
+                let bucket = Self::s3(targets)?;
+                let out = self.work().join(format!("{id}.tar.zst"));
+                let packed = packed(volume, ignore, out.clone()).await?;
+                let key = bucket.key(&format!("{uuid}/{id}.tar.zst"));
+                let sent = bucket.put(&key, &out).await;
+                let _ = std::fs::remove_file(&out);
+                sent?;
+                entry.bytes = packed.bytes;
+                entry.files = packed.files as u64;
+                entry.sha256 = packed.sha256;
+                entry.location = key;
+            }
+            Adapter::Restic => {
+                let repo = Self::restic(targets)?;
+                repo.init().await?;
+                let (vol, ign) = (volume.to_path_buf(), ignore.to_string());
+                let files = tokio::task::spawn_blocking(move || {
+                    crate::pack::rules(&vol, &ign).map(|rules| crate::pack::walk(&vol, &rules))
+                })
+                .await
+                .map_err(|e| Error::Runtime(e.to_string()))??;
+                let list = self.work().join(format!("{id}.files"));
+                let snap = repo.backup(uuid, volume, &files, &list).await?;
+                entry.bytes = snap.bytes;
+                entry.files = snap.files;
+                entry.location = snap.id;
+            }
+        }
+        let mut all = self.list(uuid);
+        all.push(entry.clone());
+        self.save(uuid, &all)?;
+        Ok(entry)
+    }
+
+    pub async fn restore(
+        &self,
+        uuid: Uuid,
+        volume: &Path,
+        id: &str,
+        truncate: bool,
+    ) -> Result<Entry> {
+        let entry = self
+            .find(uuid, id)
+            .ok_or_else(|| Error::Invalid(format!("backup {id} not found")))?;
+        let targets = self.targets()?;
+        match entry.adapter {
+            Adapter::Archive => {
+                unpacked(
+                    PathBuf::from(&entry.location),
+                    volume,
+                    entry.sha256.clone(),
+                    truncate,
+                )
+                .await?;
+            }
+            Adapter::S3 => {
+                let bucket = Self::s3(targets)?;
+                std::fs::create_dir_all(self.work())?;
+                let file = self.work().join(format!("{id}.restore.tar.zst"));
+                let done = match bucket.get(&entry.location, &file).await {
+                    Ok(_) => unpacked(file.clone(), volume, entry.sha256.clone(), truncate).await,
+                    Err(e) => Err(e),
+                };
+                let _ = std::fs::remove_file(&file);
+                done?;
+            }
+            Adapter::Restic => {
+                let repo = Self::restic(targets)?;
+                if truncate {
+                    let vol = volume.to_path_buf();
+                    tokio::task::spawn_blocking(move || crate::pack::clear(&vol))
+                        .await
+                        .map_err(|e| Error::Runtime(e.to_string()))??;
+                }
+                repo.restore(&entry.location, volume).await?;
+            }
+        }
+        Ok(entry)
+    }
+
+    pub async fn delete(&self, uuid: Uuid, id: &str) -> Result<()> {
+        let entry = self
+            .find(uuid, id)
+            .ok_or_else(|| Error::Invalid(format!("backup {id} not found")))?;
+        let targets = self.targets()?;
+        match entry.adapter {
+            Adapter::Archive => {
+                let _ = std::fs::remove_file(&entry.location);
+            }
+            Adapter::S3 => Self::s3(targets)?.delete(&entry.location).await?,
+            Adapter::Restic => Self::restic(targets)?.forget(&entry.location).await?,
+        }
+        let rest: Vec<Entry> = self.list(uuid).into_iter().filter(|e| e.id != id).collect();
+        self.save(uuid, &rest)
+    }
+}
+
+async fn packed(volume: &Path, ignore: &str, out: PathBuf) -> Result<crate::pack::Packed> {
+    let (vol, ign, o) = (volume.to_path_buf(), ignore.to_string(), out.clone());
+    let packed = tokio::task::spawn_blocking(move || crate::pack::pack(&vol, &ign, &o))
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+    if packed.is_err() {
+        let _ = std::fs::remove_file(&out);
+    }
+    packed
+}
+
+async fn unpacked(file: PathBuf, volume: &Path, sha256: String, truncate: bool) -> Result<()> {
+    let vol = volume.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if !sha256.is_empty() && crate::pack::sha256(&file)? != sha256 {
+            return Err(Error::Runtime(
+                "the backup doesn't match its checksum".into(),
+            ));
+        }
+        if truncate {
+            crate::pack::clear(&vol)?;
+        }
+        crate::pack::unpack(&file, &vol).map(|_| ())
+    })
+    .await
+    .map_err(|e| Error::Runtime(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_default_to_none_and_read_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path());
+        assert_eq!(remote.targets().unwrap(), Targets::default());
+        std::fs::write(
+            dir.path().join("targets.json"),
+            r#"{"s3": {"endpoint": "http://127.0.0.1:9000", "bucket": "b", "access_key": "a", "secret_key": "s", "path_style": true},
+                "restic": {"repository": "/srv/restic", "password": "p"}}"#,
+        )
+        .unwrap();
+        let targets = remote.targets().unwrap();
+        assert_eq!(targets.s3.unwrap().region, "us-east-1");
+        assert_eq!(targets.restic.unwrap().binary, vec!["restic".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn archives_honour_ignore_rules_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path().join("backups"));
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("logs")).unwrap();
+        std::fs::write(volume.join("world.dat"), b"original").unwrap();
+        std::fs::write(volume.join("logs/latest.log"), b"noise").unwrap();
+        let uuid = Uuid::new_v4();
+        let entry = remote
+            .take(uuid, &volume, Adapter::Archive, "logs/")
+            .await
+            .unwrap();
+        assert_eq!(entry.files, 1);
+        assert!(remote.archive_file(uuid, &entry.id).unwrap().is_file());
+
+        std::fs::write(volume.join("world.dat"), b"griefed").unwrap();
+        std::fs::write(volume.join("extra.txt"), b"x").unwrap();
+        remote
+            .restore(uuid, &volume, &entry.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(volume.join("world.dat")).unwrap(),
+            b"original"
+        );
+        assert!(!volume.join("extra.txt").exists());
+
+        remote.delete(uuid, &entry.id).await.unwrap();
+        assert!(remote.list(uuid).is_empty());
+        assert!(!PathBuf::from(&entry.location).exists());
+    }
+
+    #[tokio::test]
+    async fn missing_targets_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path());
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        let uuid = Uuid::new_v4();
+        let err = remote
+            .take(uuid, &volume, Adapter::S3, "")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no s3 bucket"), "{err}");
+        assert!(remote.list(uuid).is_empty());
+        assert!(remote.delete(uuid, "nope").await.is_err());
+    }
+}
