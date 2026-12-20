@@ -61,3 +61,48 @@ async fn shutdown() {
         _ = term.recv() => {}
     }
 }
+
+pub fn egg(file: &std::path::Path, vars: &[String], image: Option<&str>) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("could not read {}: {e}", file.display()))?;
+    let egg = daemon_games::egg::Egg::parse(&text)?;
+    let mut given = std::collections::BTreeMap::new();
+    for var in vars {
+        let (key, value) = var
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--var takes KEY=VALUE, not {var:?}"))?;
+        given.insert(key.to_string(), value.to_string());
+    }
+    println!("{} by {}", egg.name, egg.author);
+    println!("image: {}", egg.image(image)?);
+    println!("startup: {}", egg.startup);
+    if !egg.features.is_empty() {
+        println!("features: {}", egg.features.join(", "));
+    }
+    println!(
+        "install: {}",
+        egg.install
+            .as_ref()
+            .map(|i| format!("{} ({})", i.image, i.entrypoint))
+            .unwrap_or_else(|| "none".into())
+    );
+    for variable in &egg.variables {
+        let value = given
+            .get(&variable.env_variable)
+            .unwrap_or(&variable.default_value);
+        println!(
+            "  {}={} [{}]{}",
+            variable.env_variable,
+            value,
+            variable.rules,
+            if variable.user_editable {
+                ""
+            } else {
+                " (admin only)"
+            }
+        );
+    }
+    egg.environment(&given)?;
+    println!("the variables pass the egg's rules");
+    Ok(())
+}

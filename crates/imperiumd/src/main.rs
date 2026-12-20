@@ -97,6 +97,13 @@ enum GamesCommand {
         #[arg(long, default_value_t = 5)]
         backups_kept: usize,
     },
+    Egg {
+        file: PathBuf,
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        #[arg(long)]
+        image: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -165,6 +172,9 @@ fn main() {
                 backups_kept,
             },
         ),
+        Command::Games {
+            command: GamesCommand::Egg { file, vars, image },
+        } => cli::games::egg(&file, &vars, image.as_deref()),
         Command::Debug {
             command: DebugCommand::SentryTest,
         } => sentry_test(&decision, reports.is_on()),
