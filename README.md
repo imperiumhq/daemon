@@ -106,6 +106,25 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 | `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory` |
 | `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
 
+### Pterodactyl eggs
+
+Eggs (`PTDL_v1` and `PTDL_v2`) run as they are: the image list, startup,
+variables and their rules, `config.files` (properties, yaml, json, ini, xml,
+toml and plain files), the startup done line, the stop command or signal and
+the install script, which runs in its own container with the server's files
+at `/mnt/server`.
+
+```sh
+imperiumd games egg egg-paper.json --var MINECRAFT_VERSION=1.21.4
+curl -H "Authorization: Bearer $IMPERIUM_GAMES_TOKEN" -H 'content-type: application/json' \
+  -d '{"egg": '"$(cat egg-paper.json)"', "image": "Java 21", "ports": [{"port": 25565}]}' \
+  http://127.0.0.1:8090/api/servers/from-egg
+```
+
+`POST /api/eggs/parse` returns what an egg holds, for a panel to show its
+variables. Paper, Rust, FiveM (with txAdmin) and Garry's Mod are tested end
+to end against Podman.
+
 Stopping sends the server's stop command (or signal), waits, then kills it.
 A server that exits on its own is marked crashed.
 
