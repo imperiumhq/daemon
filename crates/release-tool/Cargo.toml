@@ -1,5 +1,5 @@
 [package]
-name = "serveros-release"
+name = "imperium-release"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ description = "Release-side tooling: generate the signing key, sign a binary, wr
 publish = false
 
 [[bin]]
-name = "serveros-release"
+name = "imperium-release"
 path = "src/main.rs"
 
 [dependencies]
