@@ -42,6 +42,7 @@ pub fn serve(paths: Paths, args: ServeArgs) -> anyhow::Result<()> {
         token: token.trim().to_string(),
         backups_kept: args.backups_kept,
         version: BuildInfo::current().version.to_string(),
+        sftp: None,
     };
 
     super::runtime()?.block_on(async move { serve::serve(options, shutdown()).await })?;

@@ -32,6 +32,14 @@ impl Store {
         self.root.join("volumes").join(uuid.to_string())
     }
 
+    pub fn crashes(&self, uuid: Uuid) -> crate::crash::History {
+        crate::crash::History::new(self.root.join("crashes").join(format!("{uuid}.json")))
+    }
+
+    pub fn trash(&self, uuid: Uuid) -> crate::trash::Trash {
+        crate::trash::Trash::new(self.root.join("trash").join(uuid.to_string()))
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
     }
@@ -93,6 +101,8 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         }
+        let _ = std::fs::remove_file(self.crashes(uuid).path());
+        let _ = std::fs::remove_dir_all(self.trash(uuid).dir());
         if with_files {
             let volume = self.volume(uuid);
             if volume.exists() {

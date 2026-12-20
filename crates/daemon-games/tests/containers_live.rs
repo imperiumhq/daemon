@@ -112,6 +112,7 @@ async fn a_server_that_exits_by_itself_has_crashed() {
     let manager = manager(dir.path()).await;
     let mut spec = spec("echo going; exit 3");
     spec.install = None;
+    spec.crash.restart = false;
     let uuid = spec.uuid;
     let server = manager.create(spec).await.unwrap();
     let mut state = server.watch_state();
@@ -124,6 +125,40 @@ async fn a_server_that_exits_by_itself_has_crashed() {
     .await
     .unwrap()
     .unwrap();
+    let crashes = manager.store.crashes(uuid).list();
+    assert_eq!(crashes.len(), 1);
+    assert_eq!(crashes[0].exit_code, Some(3));
+    assert_eq!(crashes[0].console, vec!["going".to_string()]);
+    assert!(!crashes[0].restarting);
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_crash_is_restarted_once_then_left_alone() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec("echo going; sleep 1; exit 4");
+    spec.install = None;
+    let uuid = spec.uuid;
+    manager.create(spec).await.unwrap();
+
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while manager.store.crashes(uuid).list().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the server should crash twice");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let crashes = manager.store.crashes(uuid).list();
+    assert_eq!(crashes.len(), 2);
+    assert!(crashes[0].restarting);
+    assert!(!crashes[1].restarting);
+    assert_eq!(manager.get(uuid).unwrap().state(), ServerState::Crashed);
     manager.delete(uuid).await.unwrap();
 }
 
@@ -151,4 +186,136 @@ async fn a_daemon_restart_picks_running_servers_back_up() {
 
     second.power(uuid, PowerAction::Stop).await.unwrap();
     second.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn typing_the_stop_command_stops_and_a_clean_exit_crashes() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    spec.crash.restart = false;
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+
+    let mut events = server.console.subscribe();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    until(&mut events, |e| e == &Event::Console("ready".into())).await;
+    manager.send_command(uuid, "stop").await.unwrap();
+    let mut state = server.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        state.wait_for(|s| *s == ServerState::Offline),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(manager.store.crashes(uuid).list().is_empty());
+
+    let mut spec = server.spec();
+    spec.startup = "echo ready; sleep 1; exit 0".into();
+    manager.update(spec).await.unwrap();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        state.wait_for(|s| *s == ServerState::Crashed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(manager.store.crashes(uuid).list()[0].exit_code, Some(0));
+
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_install_can_be_stopped() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    if let Some(install) = spec.install.as_mut() {
+        install.script = "echo starting; sleep 300".into();
+    }
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !server.console.history(10).contains(&"starting".to_string()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the install should start");
+    manager.abort_install(uuid).await.unwrap();
+    let mut state = server.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        state.wait_for(|s| *s == ServerState::Offline),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        server.install_error().as_deref(),
+        Some("the install was stopped")
+    );
+    assert!(manager.abort_install(uuid).await.is_err());
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_schedule_runs_its_tasks_in_order() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    let mut events = server.console.subscribe();
+
+    let runner = Arc::new(daemon_games::schedule::Runner {
+        schedules: Arc::new(daemon_games::schedule::Schedules::new(
+            dir.path().join("schedules"),
+        )),
+        manager: Arc::clone(&manager),
+        backups: daemon_games::backup::Backups::new(dir.path().join("backups"), 3).unwrap(),
+        activity: Some(Arc::new(daemon_games::activity::Activity::new(
+            dir.path().join("activity"),
+        ))),
+    });
+    let schedule: daemon_games::schedule::Schedule = serde_json::from_value(serde_json::json!({
+        "name": "say then back up",
+        "cron": "0 4 * * *",
+        "only_when_online": true,
+        "tasks": [
+            {"action": "command", "command": "first"},
+            {"action": "command", "command": "second", "delay_secs": 1},
+            {"action": "backup"}
+        ]
+    }))
+    .unwrap();
+    let saved = runner.schedules.put(uuid, schedule).unwrap();
+    let run = runner.run(uuid, saved.id).await.unwrap();
+    assert!(run.ok, "{run:?}");
+    until(&mut events, |e| e == &Event::Console("got first".into())).await;
+    until(&mut events, |e| e == &Event::Console("got second".into())).await;
+    assert_eq!(runner.backups.remote.list(uuid).len(), 1);
+    assert_eq!(runner.schedules.list(uuid)[0].last_run, Some(run));
+    let noted = runner.activity.as_ref().unwrap().list(uuid, 5, None);
+    assert_eq!(noted[0].event, "server:schedule.ran");
+    assert_eq!(noted[0].user.as_deref(), Some("schedule:say then back up"));
+
+    manager.power(uuid, PowerAction::Kill).await.unwrap();
+    let skipped = runner.run(uuid, saved.id).await.unwrap();
+    assert!(!skipped.ok);
+    manager.delete(uuid).await.unwrap();
 }

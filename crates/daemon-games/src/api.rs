@@ -6,7 +6,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,12 +22,17 @@ use crate::{Error, Manager};
 
 pub struct Api {
     pub manager: Arc<Manager>,
+    pub signer: Arc<crate::tokens::Signer>,
     pub backups: Backups,
+    pub sftp_users: Arc<crate::sftp_users::Users>,
+    pub schedules: Arc<crate::schedule::Runner>,
+    pub transfers: Arc<crate::transfer::Transfers>,
+    pub activity: Arc<crate::activity::Activity>,
     pub token: String,
     pub version: String,
 }
 
-type Shared = State<Arc<Api>>;
+pub(crate) type Shared = State<Arc<Api>>;
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -41,7 +46,7 @@ impl IntoResponse for Error {
     }
 }
 
-type Reply<T> = std::result::Result<T, Error>;
+pub(crate) type Reply<T> = std::result::Result<T, Error>;
 
 pub fn router(api: Arc<Api>) -> Router {
     let servers = Router::new()
@@ -54,7 +59,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/power", post(power))
         .route("/{uuid}/commands", post(commands))
         .route("/{uuid}/logs", get(logs))
+        .route("/{uuid}/query", post(query))
+        .route("/{uuid}/crashes", get(crashes))
         .route("/{uuid}/reinstall", post(reinstall))
+        .route("/{uuid}/install/abort", post(abort_install))
         .route("/{uuid}/ws", get(websocket))
         .route("/{uuid}/files/list-directory", get(list_directory))
         .route("/{uuid}/files/contents", get(file_contents))
@@ -63,23 +71,136 @@ pub fn router(api: Arc<Api>) -> Router {
             post(write_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/{uuid}/files/delete", post(delete_files))
+        .route("/{uuid}/files/rename", put(rename_files))
+        .route("/{uuid}/files/copy", post(copy_file))
+        .route("/{uuid}/files/chmod", post(chmod_files))
+        .route("/{uuid}/files/compress", post(compress_files))
+        .route("/{uuid}/files/decompress", post(decompress_file))
+        .route("/{uuid}/files/pull", post(pull_file))
+        .route("/{uuid}/files/search", get(search_files))
+        .route("/{uuid}/files/directory-sizes", get(directory_sizes))
+        .route("/{uuid}/files/trash", get(list_trash).delete(empty_trash))
+        .route("/{uuid}/files/trash/{id}/restore", post(restore_trash))
+        .route("/{uuid}/files/trash/{id}", delete(delete_trash))
         .route("/{uuid}/files/create-directory", post(create_directory))
+        .route("/{uuid}/tokens", post(crate::links::mint))
+        .route("/{uuid}/schedules", get(list_schedules).post(put_schedule))
+        .route(
+            "/{uuid}/schedules/{id}",
+            put(update_schedule).delete(delete_schedule),
+        )
+        .route("/{uuid}/schedules/{id}/run", post(run_schedule))
+        .route(
+            "/{uuid}/transfer",
+            get(crate::transfer::status).post(crate::transfer::start),
+        )
+        .route("/{uuid}/sftp/users", get(list_sftp_users))
+        .route(
+            "/{uuid}/sftp/users/{username}",
+            put(set_sftp_user).delete(delete_sftp_user),
+        )
         .route("/{uuid}/backups", get(list_backups))
         .route("/{uuid}/backup", post(take_backup))
         .route("/{uuid}/backups/{id}/restore", post(restore_backup))
-        .route("/{uuid}/backups/{id}", delete(delete_backup));
+        .route("/{uuid}/backups/{id}", delete(delete_backup))
+        .route("/{uuid}/activity", get(list_activity))
+        .layer(middleware::from_fn_with_state(Arc::clone(&api), record));
+
+    let public = Router::new()
+        .route("/download/file", get(crate::links::download_file))
+        .route("/download/backup", get(crate::links::download_backup))
+        .route(
+            "/upload/file",
+            post(crate::links::upload).layer(DefaultBodyLimit::max(4 * 1024 * 1024 * 1024)),
+        )
+        .route(
+            "/api/transfers",
+            post(crate::transfer::receive).layer(DefaultBodyLimit::disable()),
+        )
+        .with_state(Arc::clone(&api));
 
     Router::new()
         .route("/api/system", get(system))
+        .route("/api/transfers/token", post(crate::transfer::mint))
         .route("/api/eggs/parse", post(parse_egg))
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
         .with_state(api)
+        .merge(public)
 }
 
 #[derive(Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+async fn record(State(api): Shared, request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_string();
+    let rest = request.uri().path().to_string();
+    let query = request.uri().query().map(str::to_string);
+    let user = request
+        .headers()
+        .get(crate::activity::USER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(200).collect::<String>())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<crate::tokens::Claims>()
+                .and_then(|c| c.user.clone())
+        });
+    let ip = request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string());
+    let response = next.run(request).await;
+    let Some(event) = crate::activity::event_for(&method, &rest) else {
+        return response;
+    };
+    let server = rest
+        .split('/')
+        .find(|p| !p.is_empty())
+        .and_then(|p| Uuid::parse_str(p).ok());
+    if let Some(server) = server
+        && response.status().is_success()
+        && event != "server:delete"
+    {
+        let metadata = match query {
+            Some(q) => json!({"query": q}),
+            None => Value::Null,
+        };
+        let entry = crate::activity::Entry {
+            at: crate::crash::now(),
+            event,
+            user,
+            ip,
+            metadata,
+        };
+        if let Err(e) = api.activity.record(server, entry) {
+            tracing::warn!(%server, error = %e, "couldn't keep the activity entry");
+        }
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    before: Option<u64>,
+}
+
+async fn list_activity(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(query): Query<ActivityQuery>,
+) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    Ok(Json(json!(api.activity.list(uuid, limit, query.before))))
 }
 
 async fn authorise(
@@ -95,6 +216,25 @@ async fn authorise(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string);
     let given = header.or(query.token).unwrap_or_default();
+    if crate::tokens::looks_signed(&given) {
+        let mut request = request;
+        let claims = api.signer.verify(&given, crate::crash::now());
+        let path = request.uri().path().to_string();
+        return match claims {
+            Ok(claims)
+                if claims.kind == crate::tokens::Kind::Websocket
+                    && path == format!("/api/servers/{}/ws", claims.server) =>
+            {
+                request.extensions_mut().insert(claims);
+                next.run(request).await
+            }
+            _ => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unauthorised"})),
+            )
+                .into_response(),
+        };
+    }
     if api.token.is_empty() || !same(given.as_bytes(), api.token.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -170,6 +310,10 @@ async fn update_server(
 
 async fn delete_server(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<StatusCode> {
     api.manager.delete(uuid).await?;
+    api.backups.remote.forget_server(uuid);
+    api.sftp_users.remove_server(uuid)?;
+    api.schedules.schedules.forget_server(uuid);
+    api.activity.forget_server(uuid);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -222,17 +366,64 @@ async fn logs(
     ))
 }
 
+#[derive(Deserialize)]
+struct QueryRequest {
+    protocol: crate::query::Protocol,
+    port: u16,
+}
+
+async fn query(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(request): Json<QueryRequest>,
+) -> Reply<Response> {
+    let spec = api.manager.get(uuid)?.spec();
+    let Some(binding) = spec.ports.iter().find(|p| p.port == request.port) else {
+        return Err(Error::Invalid(
+            "this port is not assigned to the server".into(),
+        ));
+    };
+    let ip = match binding.ip.parse::<std::net::IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() => ip,
+        _ => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let address = std::net::SocketAddr::new(ip, request.port);
+    Ok(match crate::query::query(request.protocol, address).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    })
+}
+
+async fn crashes(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<impl IntoResponse> {
+    api.manager.get(uuid)?;
+    Ok(Json(api.manager.store.crashes(uuid).list()))
+}
+
 async fn reinstall(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<StatusCode> {
     api.manager.reinstall(uuid).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
-fn volume(api: &Api, uuid: Uuid) -> Reply<VolumeFiles> {
-    api.manager.get(uuid)?;
+async fn abort_install(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<StatusCode> {
+    api.manager.abort_install(uuid).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub(crate) fn volume(api: &Api, uuid: Uuid) -> Reply<VolumeFiles> {
+    let server = api.manager.get(uuid)?;
     let root = api.manager.store.volume(uuid);
     std::fs::create_dir_all(&root)?;
     let root = std::fs::canonicalize(root)?;
-    Ok(VolumeFiles::new(root))
+    let deny = server
+        .spec()
+        .egg
+        .map(|e| e.file_denylist)
+        .unwrap_or_default();
+    Ok(VolumeFiles::new(root).with_denylist(&deny))
 }
 
 #[derive(Deserialize)]
@@ -281,6 +472,8 @@ struct DeleteBody {
     #[serde(default)]
     root: String,
     files: Vec<String>,
+    #[serde(default)]
+    trash: bool,
 }
 
 async fn delete_files(
@@ -288,7 +481,223 @@ async fn delete_files(
     Path(uuid): Path<Uuid>,
     Json(body): Json<DeleteBody>,
 ) -> Reply<StatusCode> {
-    volume(&api, uuid)?.delete(&body.root, &body.files)?;
+    let files = volume(&api, uuid)?;
+    let trash = api.manager.store.trash(uuid);
+    blocking(move || {
+        if body.trash {
+            trash.put(&files, &body.root, &body.files).map(|_| ())
+        } else {
+            files.delete_all(&body.root, &body.files).map(|_| ())
+        }
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> crate::Result<T> + Send + 'static,
+) -> Reply<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    #[serde(default)]
+    root: String,
+    files: Vec<crate::fileops::Rename>,
+}
+
+async fn rename_files(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<RenameBody>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let renamed = blocking(move || files.rename(&body.root, &body.files)).await?;
+    Ok(Json(json!({"renamed": renamed})))
+}
+
+#[derive(Deserialize)]
+struct CopyBody {
+    location: String,
+}
+
+async fn copy_file(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<CopyBody>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let made = blocking(move || files.copy(&body.location)).await?;
+    Ok(Json(json!({"path": made})))
+}
+
+#[derive(Deserialize)]
+struct ChmodBody {
+    #[serde(default)]
+    root: String,
+    files: Vec<crate::fileops::Chmod>,
+}
+
+async fn chmod_files(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<ChmodBody>,
+) -> Reply<StatusCode> {
+    let files = volume(&api, uuid)?;
+    blocking(move || files.chmod(&body.root, &body.files)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct CompressBody {
+    #[serde(default)]
+    root: String,
+    files: Vec<String>,
+    #[serde(default)]
+    format: crate::archive::Format,
+    name: Option<String>,
+}
+
+async fn compress_files(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<CompressBody>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let made = blocking(move || {
+        crate::archive::compress(
+            &files,
+            &body.root,
+            &body.files,
+            body.format,
+            body.name.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(json!({"path": made})))
+}
+
+#[derive(Deserialize)]
+struct DecompressBody {
+    #[serde(default)]
+    root: String,
+    file: String,
+}
+
+async fn decompress_file(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<DecompressBody>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let count =
+        blocking(move || crate::archive::decompress(&files, &body.root, &body.file)).await?;
+    Ok(Json(json!({"entries": count})))
+}
+
+#[derive(Deserialize)]
+struct PullBody {
+    #[serde(default, alias = "directory")]
+    root: String,
+    url: String,
+    file_name: Option<String>,
+}
+
+async fn pull_file(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<PullBody>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let (path, bytes) = crate::pull::pull(
+        &files,
+        &body.root,
+        &body.url,
+        body.file_name.as_deref(),
+        crate::pull::MAX_BYTES,
+        false,
+    )
+    .await?;
+    Ok(Json(json!({"path": path, "bytes": bytes})))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    root: String,
+    query: String,
+    #[serde(default)]
+    include_content: bool,
+    limit: Option<usize>,
+}
+
+async fn search_files(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<SearchQuery>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let found = blocking(move || {
+        crate::search::search(
+            &files,
+            &q.root,
+            &q.query,
+            q.include_content,
+            q.limit.unwrap_or(100).min(1000),
+        )
+    })
+    .await?;
+    Ok(Json(json!(found)))
+}
+
+#[derive(Deserialize)]
+struct RootQuery {
+    #[serde(default)]
+    root: String,
+}
+
+async fn directory_sizes(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<RootQuery>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let sizes = blocking(move || crate::search::directory_sizes(&files, &q.root)).await?;
+    Ok(Json(json!(sizes)))
+}
+
+async fn list_trash(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    Ok(Json(json!(api.manager.store.trash(uuid).list())))
+}
+
+async fn empty_trash(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    let trash = api.manager.store.trash(uuid);
+    let removed = blocking(move || trash.empty()).await?;
+    Ok(Json(json!({"removed": removed})))
+}
+
+async fn restore_trash(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, String)>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let trash = api.manager.store.trash(uuid);
+    let path = blocking(move || trash.restore(&files, &id)).await?;
+    Ok(Json(json!({"path": path})))
+}
+
+async fn delete_trash(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, String)>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    let trash = api.manager.store.trash(uuid);
+    blocking(move || trash.delete(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -308,23 +717,179 @@ async fn create_directory(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_backups(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+async fn list_schedules(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
     api.manager.get(uuid)?;
-    Ok(Json(json!(api.backups.list(uuid))))
+    let all = api.schedules.schedules.list(uuid);
+    let now = time::OffsetDateTime::now_utc();
+    let shown: Vec<Value> = all
+        .into_iter()
+        .map(|s| {
+            let next = crate::cron::Cron::parse(&s.cron)
+                .ok()
+                .filter(|_| s.enabled)
+                .and_then(|c| c.next_after(now))
+                .map(|t| t.unix_timestamp());
+            let mut v = json!(s);
+            v["next_run_at"] = json!(next);
+            v
+        })
+        .collect();
+    Ok(Json(json!(shown)))
 }
 
-async fn take_backup(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<impl IntoResponse> {
+async fn put_schedule(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(mut schedule): Json<crate::schedule::Schedule>,
+) -> Reply<(StatusCode, Json<Value>)> {
     api.manager.get(uuid)?;
-    let manifest = api
+    schedule.id = Uuid::new_v4();
+    schedule.last_run = None;
+    let saved = api.schedules.schedules.put(uuid, schedule)?;
+    Ok((StatusCode::CREATED, Json(json!(saved))))
+}
+
+async fn update_schedule(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, Uuid)>,
+    Json(mut schedule): Json<crate::schedule::Schedule>,
+) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    if !api
+        .schedules
+        .schedules
+        .list(uuid)
+        .iter()
+        .any(|s| s.id == id)
+    {
+        return Err(Error::Invalid(format!("no schedule {id}")));
+    }
+    schedule.id = id;
+    Ok(Json(json!(api.schedules.schedules.put(uuid, schedule)?)))
+}
+
+async fn delete_schedule(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, Uuid)>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.schedules.schedules.remove(uuid, id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_schedule(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, Uuid)>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    if !api
+        .schedules
+        .schedules
+        .list(uuid)
+        .iter()
+        .any(|s| s.id == id)
+    {
+        return Err(Error::Invalid(format!("no schedule {id}")));
+    }
+    let runner = Arc::clone(&api.schedules);
+    tokio::spawn(async move {
+        if let Err(e) = runner.run(uuid, id).await {
+            tracing::warn!(server = %uuid, schedule = %id, error = %e, "schedule didn't run");
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn list_sftp_users(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    Ok(Json(json!(api.sftp_users.for_server(uuid))))
+}
+
+async fn set_sftp_user(
+    State(api): Shared,
+    Path((uuid, username)): Path<(Uuid, String)>,
+    Json(change): Json<crate::sftp_users::Change>,
+) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    let users = Arc::clone(&api.sftp_users);
+    let shown = blocking(move || users.set(uuid, &username, change)).await?;
+    Ok(Json(json!(shown)))
+}
+
+async fn delete_sftp_user(
+    State(api): Shared,
+    Path((uuid, username)): Path<(Uuid, String)>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.sftp_users.remove(uuid, &username)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_backups(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
+    api.manager.get(uuid)?;
+    let mut all: Vec<Value> = api
         .backups
-        .take(uuid, api.manager.store.volume(uuid), "manual")
-        .await?;
-    Ok((StatusCode::CREATED, Json(manifest)))
+        .list(uuid)
+        .into_iter()
+        .map(|m| {
+            let mut v = json!(m);
+            v["adapter"] = json!("snapshot");
+            v
+        })
+        .collect();
+    all.extend(api.backups.remote.list(uuid).into_iter().map(|e| json!(e)));
+    Ok(Json(json!(all)))
+}
+
+#[derive(Deserialize, Default)]
+struct BackupBody {
+    #[serde(default)]
+    adapter: Option<String>,
+    #[serde(default)]
+    ignore: String,
+}
+
+fn adapter(name: Option<&str>) -> Reply<Option<crate::remote::Adapter>> {
+    use crate::remote::Adapter;
+    match name.unwrap_or("local") {
+        "snapshot" => Ok(None),
+        "local" | "wings" | "archive" => Ok(Some(Adapter::Archive)),
+        "s3" => Ok(Some(Adapter::S3)),
+        "restic" => Ok(Some(Adapter::Restic)),
+        other => Err(Error::Invalid(format!("unknown backup adapter {other:?}"))),
+    }
+}
+
+async fn take_backup(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    body: Option<Json<BackupBody>>,
+) -> Reply<impl IntoResponse> {
+    api.manager.get(uuid)?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let volume = api.manager.store.volume(uuid);
+    let made = match adapter(body.adapter.as_deref())? {
+        None => json!(api.backups.take(uuid, volume, "manual").await?),
+        Some(kind) => json!(
+            api.backups
+                .remote
+                .take(uuid, &volume, kind, &body.ignore)
+                .await?
+        ),
+    };
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+#[derive(Deserialize, Default)]
+struct RestoreBody {
+    #[serde(default)]
+    truncate_directory: bool,
 }
 
 async fn restore_backup(
     State(api): Shared,
     Path((uuid, id)): Path<(Uuid, String)>,
+    body: Option<Json<RestoreBody>>,
 ) -> Reply<Json<Value>> {
     let server = api.manager.get(uuid)?;
     if server.state().is_up() || server.state() == ServerState::Installing {
@@ -332,10 +897,17 @@ async fn restore_backup(
             "stop the server before restoring a backup".into(),
         ));
     }
-    let manifest = api
-        .backups
-        .restore(uuid, api.manager.store.volume(uuid), &id)
-        .await?;
+    let truncate = body.map(|Json(b)| b.truncate_directory).unwrap_or(false);
+    let volume = api.manager.store.volume(uuid);
+    if api.backups.remote.find(uuid, &id).is_some() {
+        let entry = api
+            .backups
+            .remote
+            .restore(uuid, &volume, &id, truncate)
+            .await?;
+        return Ok(Json(json!(entry)));
+    }
+    let manifest = api.backups.restore(uuid, volume, &id).await?;
     Ok(Json(json!(manifest)))
 }
 
@@ -344,17 +916,39 @@ async fn delete_backup(
     Path((uuid, id)): Path<(Uuid, String)>,
 ) -> Reply<StatusCode> {
     api.manager.get(uuid)?;
-    api.backups.delete(uuid, &id)?;
+    if api.backups.remote.find(uuid, &id).is_some() {
+        api.backups.remote.delete(uuid, &id).await?;
+    } else {
+        api.backups.delete(uuid, &id)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn websocket(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    claims: Option<axum::Extension<crate::tokens::Claims>>,
     ws: WebSocketUpgrade,
 ) -> Reply<Response> {
     api.manager.get(uuid)?;
-    Ok(ws.on_upgrade(move |socket| console_socket(api, uuid, socket)))
+    let claims = claims.map(|axum::Extension(c)| c);
+    if let Some(c) = &claims
+        && !c.can("websocket.connect")
+    {
+        return Err(Error::Invalid("this token can't open the console".into()));
+    }
+    Ok(ws.on_upgrade(move |socket| console_socket(api, uuid, socket, claims)))
+}
+
+fn allowed(claims: &Option<crate::tokens::Claims>, permission: &str) -> bool {
+    claims.as_ref().is_none_or(|c| c.can(permission))
+}
+
+fn visible(claims: &Option<crate::tokens::Claims>, event: &Event) -> bool {
+    match event {
+        Event::Install(_) => allowed(claims, "admin.websocket.install"),
+        _ => true,
+    }
 }
 
 #[derive(Deserialize)]
@@ -384,7 +978,12 @@ async fn send(socket: &mut WebSocket, value: Value) -> bool {
         .is_ok()
 }
 
-async fn console_socket(api: Arc<Api>, uuid: Uuid, mut socket: WebSocket) {
+async fn console_socket(
+    api: Arc<Api>,
+    uuid: Uuid,
+    mut socket: WebSocket,
+    claims: Option<crate::tokens::Claims>,
+) {
     let Ok(server) = api.manager.get(uuid) else {
         return;
     };
@@ -396,7 +995,7 @@ async fn console_socket(api: Arc<Api>, uuid: Uuid, mut socket: WebSocket) {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
-                    if !send(&mut socket, outbound(&event)).await {
+                    if visible(&claims, &event) && !send(&mut socket, outbound(&event)).await {
                         return;
                     }
                 }
@@ -413,7 +1012,7 @@ async fn console_socket(api: Arc<Api>, uuid: Uuid, mut socket: WebSocket) {
                 let Ok(inbound) = serde_json::from_str::<Inbound>(text.as_str()) else {
                     continue;
                 };
-                if let Some(reply) = handle(&api, uuid, inbound).await
+                if let Some(reply) = handle(&api, uuid, inbound, &claims).await
                     && !send(&mut socket, reply).await {
                         return;
                     }
@@ -422,9 +1021,16 @@ async fn console_socket(api: Arc<Api>, uuid: Uuid, mut socket: WebSocket) {
     }
 }
 
-async fn handle(api: &Arc<Api>, uuid: Uuid, inbound: Inbound) -> Option<Value> {
+async fn handle(
+    api: &Arc<Api>,
+    uuid: Uuid,
+    inbound: Inbound,
+    claims: &Option<crate::tokens::Claims>,
+) -> Option<Value> {
     let server = api.manager.get(uuid).ok()?;
+    let denied = || Some(json!({"event": "daemon error", "args": ["permission denied"]}));
     let result = match inbound.event.as_str() {
+        "send command" if !allowed(claims, "control.console") => return denied(),
         "send command" => match inbound.args.first() {
             Some(command) => api.manager.send_command(uuid, command).await,
             None => Ok(()),
@@ -434,6 +1040,14 @@ async fn handle(api: &Arc<Api>, uuid: Uuid, inbound: Inbound) -> Option<Value> {
                 .args
                 .first()
                 .and_then(|a| serde_json::from_value::<PowerAction>(json!(a)).ok());
+            let needed = match action {
+                Some(PowerAction::Start) => "control.start",
+                Some(PowerAction::Restart) => "control.restart",
+                _ => "control.stop",
+            };
+            if !allowed(claims, needed) {
+                return denied();
+            }
             match action {
                 Some(action) => {
                     let manager = Arc::clone(&api.manager);

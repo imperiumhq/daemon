@@ -22,6 +22,29 @@ pub struct ServerSpec {
     pub install: Option<InstallSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egg: Option<EggRuntime>,
+    #[serde(default)]
+    pub crash: CrashSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrashSpec {
+    #[serde(default = "yes")]
+    pub restart: bool,
+    #[serde(default = "yes")]
+    pub clean_exit_is_crash: bool,
+}
+
+impl Default for CrashSpec {
+    fn default() -> Self {
+        CrashSpec {
+            restart: true,
+            clean_exit_is_crash: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

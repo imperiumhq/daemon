@@ -15,6 +15,7 @@ use crate::{Error, Result};
 pub struct Backups {
     snapshotter: Snapshotter,
     state: Arc<State>,
+    pub remote: crate::remote::Remote,
 }
 
 struct Untouched;
@@ -37,6 +38,7 @@ impl Backups {
     pub fn new(dir: PathBuf, keep: usize) -> Result<Self> {
         let state = State::in_memory().map_err(|e| Error::Runtime(e.to_string()))?;
         Ok(Backups {
+            remote: crate::remote::Remote::new(&dir),
             snapshotter: Snapshotter::new(
                 dir,
                 95,
