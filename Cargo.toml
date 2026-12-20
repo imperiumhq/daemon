@@ -23,6 +23,7 @@ members = [
     "crates/daemon-selfupdate",
     "crates/daemon-uninstall",
     "crates/daemon-network",
+    "crates/daemon-games",
     "crates/release-tool",
     "crates/serveros-gateway",
 ]

@@ -1,0 +1,13 @@
+[package]
+name = "daemon-games"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Game servers in containers: power, console, stats, installs, files and backups"
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
