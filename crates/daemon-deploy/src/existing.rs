@@ -1,4 +1,4 @@
-//! Traffic for the sites ServerOS didn't write: the ones the machine's own
+//! Traffic for the sites Imperium didn't write: the ones the machine's own
 //! nginx or Apache serves, from the access logs their configs already
 //! write. Those files belong to the user, so they're only ever read: the
 //! daemon follows each one like `tail -F` (a byte offset and inode per
@@ -9,14 +9,14 @@
 //! Lines are read with the file's own format (nginx `log_format`, Apache
 //! `LogFormat`): `combined`, `common`, `vhost_combined`, or anything else
 //! built from the usual variables, JSON included. They're counted exactly
-//! like the logs of sites ServerOS runs (see `traffic`), and only the
+//! like the logs of sites Imperium runs (see `traffic`), and only the
 //! rollups leave the machine.
 //!
 //! A file several sites write, whose lines don't say which site they were
 //! for, is counted as one site and reported as shared, rather than guessed
 //! at. Asking for response times on a site (`timing`) gives it a copy of
-//! its log in ServerOS's own format, with the host and the time each
-//! request took; that copy is ServerOS's, so it's emptied as it's read.
+//! its log in Imperium's own format, with the host and the time each
+//! request took; that copy is Imperium's, so it's emptied as it's read.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -108,8 +108,8 @@ fn nginx_field(name: &str) -> Field {
         "host" | "http_host" | "server_name" => Field::Host,
         "request_time" => Field::Secs,
         // Not nginx's: for Traefik's common format, written as a template.
-        "serveros_router" => Field::Router,
-        "serveros_ms" => Field::Millis,
+        "imperium_router" => Field::Router,
+        "imperium_ms" => Field::Millis,
         _ => Field::Other,
     }
 }
@@ -956,7 +956,7 @@ impl Streams {
 
 /// A site key for one of these sites: the server (with its container, for
 /// one in a container) and its first name. The dot keeps it apart from the
-/// sites ServerOS writes, whose keys never have one.
+/// sites Imperium writes, whose keys never have one.
 pub fn site_key(server: &str, name: Option<&str>) -> String {
     let name: String = name
         .unwrap_or("default")
@@ -1070,7 +1070,7 @@ pub enum Route {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineFormat {
     Template(Template),
-    /// ServerOS's own JSON line (its copies for nginx and Apache).
+    /// Imperium's own JSON line (its copies for nginx and Apache).
     Line,
     Caddy,
     Traefik,
@@ -1137,7 +1137,7 @@ impl LineFormat {
 }
 
 /// Traefik's common format, as a template.
-pub const TRAEFIK_COMMON: &str = "$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\" $request_count \"$serveros_router\" \"$upstream\" ${serveros_ms}ms";
+pub const TRAEFIK_COMMON: &str = "$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\" $request_count \"$imperium_router\" \"$upstream\" ${imperium_ms}ms";
 const COMMON: &str =
     "$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent";
 
@@ -1153,7 +1153,7 @@ pub enum Reader {
         id: (u64, u64),
         file: PathBuf,
     },
-    /// ServerOS's own file: emptied as it's read.
+    /// Imperium's own file: emptied as it's read.
     Drain(PathBuf),
     /// A container's output, through Docker.
     Container { id: String, stderr: bool },
@@ -1199,9 +1199,9 @@ struct Group {
     catch_all: bool,
     editable: bool,
     unlogged: Option<String>,
-    /// Its only logs are ServerOS's own (its sites are counted there).
+    /// Its only logs are Imperium's own (its sites are counted there).
     ours: bool,
-    /// It writes a log ServerOS added for it, shared with other sites
+    /// It writes a log Imperium added for it, shared with other sites
     /// (Traefik's one access log): emptied as it's read.
     drained: bool,
 }
@@ -1229,10 +1229,10 @@ pub fn manual_key(name: &str) -> String {
 }
 
 /// Which files and outputs to read and which site each line counts for,
-/// from the vhosts the configs describe. `traffic_dir` is where ServerOS's
+/// from the vhosts the configs describe. `traffic_dir` is where Imperium's
 /// own logs are (its own sites' files there are skipped; the copies in its
 /// `existing` folder are read in place of the logs they copy). `ours` are
-/// the domains of the sites ServerOS writes, which are counted there.
+/// the domains of the sites Imperium writes, which are counted there.
 pub fn plan(vhosts: &[VhostLogs], traffic_dir: &Path) -> Plan {
     plan_with(vhosts, traffic_dir, &[], &[])
 }
@@ -1246,7 +1246,7 @@ pub fn plan_with(
     let copies = traffic_dir.join(COPY_DIR);
     let mut groups: Vec<(String, Group)> = Vec::new();
     for vhost in vhosts {
-        if vhost.config_path.contains("/serveros.d/") {
+        if vhost.config_path.contains("/imperium.d/") {
             continue;
         }
         if !vhost.names.is_empty() && vhost.names.iter().all(|n| ours.contains(n)) {
@@ -1624,10 +1624,10 @@ pub fn collect(
                             .map(|(_, site)| site.clone())
                     })
                     .or_else(|| {
-                        // A router of ServerOS's own or Traefik's, or one it
+                        // A router of Imperium's own or Traefik's, or one it
                         // doesn't know (counted by host).
                         let ours = hit.router.as_deref().is_some_and(|r| {
-                            r.starts_with("serveros-") || r.ends_with("@internal")
+                            r.starts_with("imperium-") || r.ends_with("@internal")
                         });
                         (!ours).then(|| host_route(sites)).flatten()
                     }),
@@ -1650,7 +1650,7 @@ pub fn collect(
     counted
 }
 
-/// A copy ServerOS has a web server write, emptied as it's read, with the
+/// A copy Imperium has a web server write, emptied as it's read, with the
 /// backups Caddy rolls a full one into (`<name>-<time>.log`): read once,
 /// then deleted.
 fn drain_copy(path: &Path) -> Vec<String> {
@@ -1675,7 +1675,7 @@ fn drain_copy(path: &Path) -> Vec<String> {
     lines
 }
 
-/// Empties the copies ServerOS writes for response times while traffic is
+/// Empties the copies Imperium writes for response times while traffic is
 /// off, so they don't grow with nobody reading them.
 pub fn empty_copies(traffic_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(traffic_dir.join(COPY_DIR)) else {
@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn a_shared_log_without_hosts_is_one_site_and_with_hosts_is_split() {
-        let traffic = Path::new("/var/log/serveros-traffic");
+        let traffic = Path::new("/var/log/imperium-traffic");
         let vhosts = vec![
             vhost(
                 "nginx",
@@ -2073,8 +2073,8 @@ mod tests {
             vhost(
                 "nginx",
                 &["app.test"],
-                "/etc/nginx/serveros.d/app.conf",
-                &[("/var/log/serveros-traffic/app.log", "x")],
+                "/etc/nginx/imperium.d/app.conf",
+                &[("/var/log/imperium-traffic/app.log", "x")],
             ),
             vhost(
                 "apache",
@@ -2146,7 +2146,7 @@ mod tests {
                 "/etc/nginx/sites-enabled/shop",
                 &[
                     ("/var/log/nginx/access.log", NGINX_COMBINED),
-                    (copy.to_str().unwrap(), "serveros_timed"),
+                    (copy.to_str().unwrap(), "imperium_timed"),
                 ],
             ),
             vhost(
@@ -2187,13 +2187,13 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&copy).unwrap().len(),
             0,
-            "ServerOS's own copy is emptied"
+            "Imperium's own copy is emptied"
         );
         assert_eq!(rollups.finished(i64::MAX / 2)[0].p50_ms, Some(20.0));
     }
 
     #[test]
-    fn keys_never_look_like_the_sites_serveros_writes() {
+    fn keys_never_look_like_the_sites_imperium_writes() {
         assert_eq!(
             site_key("nginx", Some("Shop.Example.com")),
             "nginx.shop.example.com"
@@ -2217,7 +2217,7 @@ mod tests {
     }
 
     /// Production's shape: three sites into one file (a catch-all among
-    /// them), ServerOS's own site skipped, a site with no log listed as
+    /// them), Imperium's own site skipped, a site with no log listed as
     /// not logged, and every line counted for the site Caddy routed it to.
     #[test]
     fn caddy_sites_sharing_one_file_are_split_by_host_with_a_catch_all() {
@@ -2234,18 +2234,18 @@ mod tests {
             catch_all,
             editable: true,
             unlogged: logs.is_empty().then(|| "off".to_string()),
-            roots: vec!["/var/www/serveros/public".into()],
+            roots: vec!["/var/www/imperium/public".into()],
             logs,
             ..Default::default()
         };
         let vhosts = vec![
-            site(&["releases.serveros.com"], false, vec![log.clone()]),
-            site(&["gateway.serveros.com"], false, vec![log.clone()]),
+            site(&["releases.imperiumpanel.com"], false, vec![log.clone()]),
+            site(&["gateway.imperiumpanel.com"], false, vec![log.clone()]),
             site(
-                &["graf.serveros.com"],
+                &["graf.imperiumpanel.com"],
                 false,
                 vec![LogFile::file(
-                    "/var/log/serveros-traffic/grafana.log",
+                    "/var/log/imperium-traffic/grafana.log",
                     FORMAT_CADDY,
                     None,
                 )],
@@ -2253,21 +2253,21 @@ mod tests {
             site(&[], true, vec![log.clone()]),
             site(&["quiet.test"], false, vec![]),
         ];
-        let ours = vec!["graf.serveros.com".to_string()];
-        let plan = plan_with(&vhosts, Path::new("/var/log/serveros-traffic"), &ours, &[]);
+        let ours = vec!["graf.imperiumpanel.com".to_string()];
+        let plan = plan_with(&vhosts, Path::new("/var/log/imperium-traffic"), &ours, &[]);
         let keys: Vec<&str> = plan.sites.iter().map(|s| s.info.site.as_str()).collect();
         assert_eq!(
             keys,
             vec![
                 "caddy.any",
-                "caddy.gateway.serveros.com",
+                "caddy.gateway.imperiumpanel.com",
                 "caddy.quiet.test",
-                "caddy.releases.serveros.com"
+                "caddy.releases.imperiumpanel.com"
             ]
         );
         let any = plan.site("caddy.any").unwrap();
         assert!(any.info.catch_all && any.info.timed && !any.info.shared);
-        assert_eq!(any.info.roots, vec!["/var/www/serveros/public"]);
+        assert_eq!(any.info.roots, vec!["/var/www/imperium/public"]);
         let quiet = plan.site("caddy.quiet.test").unwrap();
         assert_eq!(quiet.info.unlogged.as_deref(), Some("off"));
         assert!(quiet.info.logs.is_empty() && quiet.info.editable);
@@ -2283,9 +2283,9 @@ mod tests {
         append(
             &access,
             &[
-                &caddy_line("releases.serveros.com", "/v1/VERSION", 200, 0.001),
-                &caddy_line("gateway.serveros.com:443", "/api/gateway/x", 200, 0.04),
-                &caddy_line("liam.serveros.com", "/machines", 200, 0.12),
+                &caddy_line("releases.imperiumpanel.com", "/v1/VERSION", 200, 0.001),
+                &caddy_line("gateway.imperiumpanel.com:443", "/api/gateway/x", 200, 0.04),
+                &caddy_line("liam.imperiumpanel.com", "/machines", 200, 0.12),
                 &caddy_line("acme.example", "/", 404, 0.01),
                 "not json",
             ],
@@ -2301,8 +2301,8 @@ mod tests {
                 .map(|r| r.requests)
                 .sum::<u64>()
         };
-        assert_eq!(count("caddy.releases.serveros.com"), 1);
-        assert_eq!(count("caddy.gateway.serveros.com"), 1);
+        assert_eq!(count("caddy.releases.imperiumpanel.com"), 1);
+        assert_eq!(count("caddy.gateway.imperiumpanel.com"), 1);
         assert_eq!(count("caddy.any"), 2);
         let any = done.iter().find(|r| r.site == "caddy.any").unwrap();
         assert_eq!(any.p95_ms, Some(120.0));
@@ -2357,7 +2357,7 @@ mod tests {
                 router(&["shop.test"], &["http-0-a@docker", "https-0-a@docker"]),
                 router(&["blog.test"], &["blog@docker"]),
             ],
-            Path::new("/var/log/serveros-traffic"),
+            Path::new("/var/log/imperium-traffic"),
             &[],
             &[],
         );
@@ -2395,13 +2395,13 @@ mod tests {
                 line("https-0-a@docker", "shop.test"),
                 line("http-0-a@docker", "shop.test"),
                 line("blog@docker", "blog.test"),
-                line("serveros-x@file", "blog.test"),
+                line("imperium-x@file", "blog.test"),
                 line("dashboard@internal", "shop.test"),
                 "time=\"2026-11-20\" level=info msg=\"Configuration loaded\"".to_string(),
             ],
         );
         let mut rollups = Rollups::new();
-        // An unknown router falls back to the host; ServerOS's own and
+        // An unknown router falls back to the host; Imperium's own and
         // Traefik's internal ones don't.
         assert_eq!(
             collect(&plan, &mut Tailer::default(), &lines, &mut rollups, 0),
@@ -2439,7 +2439,7 @@ mod tests {
             name: "API".into(),
             path: file.clone(),
         }];
-        let plan = plan_with(&[], Path::new("/var/log/serveros-traffic"), &[], &manual);
+        let plan = plan_with(&[], Path::new("/var/log/imperium-traffic"), &[], &manual);
         assert_eq!(plan.sites[0].info.site, "log.api");
         assert!(plan.sites[0].info.manual);
         let mut tailer = Tailer::default();
@@ -2461,12 +2461,12 @@ mod tests {
     }
 
     /// Reads logs real servers wrote (nginx.log, apache.log and
-    /// apache-vhost.log in $SERVEROS_EXISTING_LOGS), each from the same
+    /// apache-vhost.log in $IMPERIUM_EXISTING_LOGS), each from the same
     /// five requests, and checks every line counts.
     #[test]
     #[ignore]
     fn reads_what_real_servers_write() {
-        let Ok(dir) = std::env::var("SERVEROS_EXISTING_LOGS") else {
+        let Ok(dir) = std::env::var("IMPERIUM_EXISTING_LOGS") else {
             return;
         };
         let dir = PathBuf::from(dir);

@@ -13,7 +13,7 @@ pub struct BuildLimits {
 
 pub fn image_tag(service: &str, commit: &str) -> String {
     format!(
-        "serveros/{}:{}",
+        "imperium/{}:{}",
         crate::git::sanitise(service),
         &commit[..commit.len().min(12)]
     )
@@ -21,7 +21,7 @@ pub fn image_tag(service: &str, commit: &str) -> String {
 
 pub fn container_name(service: &str, commit: &str) -> String {
     format!(
-        "serveros-{}-{}",
+        "imperium-{}-{}",
         crate::git::sanitise(service),
         &commit[..commit.len().min(12)]
     )
@@ -29,17 +29,17 @@ pub fn container_name(service: &str, commit: &str) -> String {
 
 /// The other name a release of `commit` can run under, so the commit that's
 /// live can be started again beside itself. The slot goes after the commit,
-/// so the name still reads as `serveros-<app>-<commit>` with `-b` on the end.
+/// so the name still reads as `imperium-<app>-<commit>` with `-b` on the end.
 pub fn alternate_container_name(service: &str, commit: &str) -> String {
     format!("{}-b", container_name(service, commit))
 }
 
 /// The label on an app's containers and volumes naming the app.
-pub const APP_LABEL: &str = "com.serveros.app";
+pub const APP_LABEL: &str = "com.imperium.app";
 
 /// The label on an app's images holding the fingerprint of what they were
 /// built from, so a deploy of the same files can use the image as it is.
-pub const BUILD_LABEL: &str = "serveros.build";
+pub const BUILD_LABEL: &str = "imperium.build";
 
 /// The named volume an app keeps the folder `path` in. It's the same for
 /// every release, so what one version writes there is there for the next.
@@ -56,7 +56,7 @@ pub fn volume_name(service: &str, path: &str) -> String {
         })
         .collect();
     let slug = if slug.is_empty() { "root".into() } else { slug };
-    format!("serveros-{}_{}", crate::git::sanitise(service), slug)
+    format!("imperium-{}_{}", crate::git::sanitise(service), slug)
 }
 
 /// Which volume to mount at each folder the image declares with VOLUME, as
@@ -222,7 +222,7 @@ pub async fn ensure_volume(volume: &str, service: &str) -> Result<(), Failure> {
         "volume",
         "create",
         "--label",
-        "com.serveros.managed=true",
+        "com.imperium.managed=true",
         "--label",
         &app,
         volume,
@@ -234,7 +234,7 @@ pub async fn ensure_volume(volume: &str, service: &str) -> Result<(), Failure> {
 
 /// The Docker volume an app's own named volume (`spec.volumes`) is.
 pub fn app_volume_name(service: &str, name: &str) -> String {
-    format!("serveros-{}-{name}", crate::git::sanitise(service))
+    format!("imperium-{}-{name}", crate::git::sanitise(service))
 }
 
 /// Checks the app's own volumes: names Docker accepts, absolute paths that
@@ -533,7 +533,7 @@ pub async fn build(
             format!("no {dockerfile} in the repository at this commit"),
         )
         .with_next_step(
-            "Add a Dockerfile, point the app at a Compose file, or let ServerOS work out how to build it (Railpack) in the app's build settings.",
+            "Add a Dockerfile, point the app at a Compose file, or let Imperium work out how to build it (Railpack) in the app's build settings.",
         ));
     }
     if let Some(target) = options.target {
@@ -824,10 +824,10 @@ fn parse_exposed_ports(json: &str) -> Vec<u16> {
     ports
 }
 
-/// The host ports every container ServerOS made has asked for, running or
+/// The host ports every container Imperium made has asked for, running or
 /// not: a stopped release keeps its port for a rollback.
 pub async fn claimed_ports() -> std::collections::BTreeSet<u16> {
-    let ids = docker_output(&["ps", "-aq", "--filter", "label=com.serveros.managed=true"])
+    let ids = docker_output(&["ps", "-aq", "--filter", "label=com.imperium.managed=true"])
         .await
         .unwrap_or_default();
     let ids: Vec<&str> = ids.split_whitespace().collect();
@@ -864,7 +864,7 @@ pub fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// The first port from `preferred` on, through the 20000-29999 range ServerOS
+/// The first port from `preferred` on, through the 20000-29999 range Imperium
 /// gives releases, that isn't `taken`.
 pub fn pick_port(preferred: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
     let start = preferred.clamp(20_000, 29_999) - 20_000;
@@ -874,7 +874,7 @@ pub fn pick_port(preferred: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
 }
 
 /// Whether the machine's Docker sets a log driver or log options for every
-/// container already; then ServerOS leaves logging to it.
+/// container already; then Imperium leaves logging to it.
 pub fn docker_sets_logging() -> bool {
     [
         "/etc/docker/daemon.json",
@@ -917,7 +917,7 @@ pub fn check_network(name: &str) -> Result<(), Failure> {
             "network",
             format!("{name:?} is one of Docker's own networks, so apps can't share it by name"),
         )
-        .with_next_step("Pick another name, like serveros."));
+        .with_next_step("Pick another name, like imperium."));
     }
     Ok(())
 }
@@ -937,7 +937,7 @@ pub async fn ensure_network(name: &str) -> Result<(), Failure> {
         "--driver",
         "bridge",
         "--label",
-        "com.serveros.managed=true",
+        "com.imperium.managed=true",
         name,
     ])
     .await
@@ -982,7 +982,7 @@ impl RunSpec<'_> {
     fn common_args(&self) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--label".into(),
-            "com.serveros.managed=true".into(),
+            "com.imperium.managed=true".into(),
             "--label".into(),
             format!("{APP_LABEL}={}", self.service),
             "--add-host".into(),
@@ -1143,7 +1143,7 @@ fn start_failure(outcome: ChildOutcome, what: &str, host_port: u16) -> Failure {
             format!("port {host_port} on this machine is already in use, so the app couldn't start on it"),
         )
         .with_output(outcome.tail().to_vec())
-        .with_next_step("Deploy again: ServerOS picks a port that's free.");
+        .with_next_step("Deploy again: Imperium picks a port that's free.");
     }
     match failure_from("start", outcome, what) {
         f if f.next_step.as_deref() == Some(BUILD_NEXT_STEP) => f.with_next_step(
@@ -1415,7 +1415,7 @@ pub async fn compose_up(
 }
 
 /// The running containers of one service of a Compose project, as Compose
-/// named them (`serveros-www-web-1`).
+/// named them (`imperium-www-web-1`).
 pub async fn compose_service_containers(
     project: &str,
     service: &str,
@@ -1672,19 +1672,19 @@ mod tests {
     fn names_are_derived_from_service_and_commit() {
         assert_eq!(
             image_tag("shop/web", "abcdef1234567890"),
-            "serveros/shop-web:abcdef123456"
+            "imperium/shop-web:abcdef123456"
         );
-        assert_eq!(container_name("app", "a1b2c3d"), "serveros-app-a1b2c3d");
+        assert_eq!(container_name("app", "a1b2c3d"), "imperium-app-a1b2c3d");
         assert_eq!(
             alternate_container_name("shop", "abcdef1234567890"),
-            "serveros-shop-abcdef123456-b"
+            "imperium-shop-abcdef123456-b"
         );
     }
 
     #[test]
     fn builds_are_labelled_with_what_they_were_built_from() {
         let none = DockerfileOptions::default();
-        let args = build_args(true, "Dockerfile", "serveros/shop:abc", "f00d", true, &none);
+        let args = build_args(true, "Dockerfile", "imperium/shop:abc", "f00d", true, &none);
         assert_eq!(
             args,
             [
@@ -1692,11 +1692,11 @@ mod tests {
                 "--pull",
                 "--progress=plain",
                 "--label",
-                "serveros.build=f00d",
+                "imperium.build=f00d",
                 "-f",
                 "Dockerfile",
                 "-t",
-                "serveros/shop:abc",
+                "imperium/shop:abc",
                 "."
             ]
         );
@@ -1707,7 +1707,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_label(r#"{"serveros.build":"f00d","x":"y"}"#, BUILD_LABEL).as_deref(),
+            parse_label(r#"{"imperium.build":"f00d","x":"y"}"#, BUILD_LABEL).as_deref(),
             Some("f00d")
         );
         assert_eq!(parse_label("null\n", BUILD_LABEL), None);
@@ -1777,7 +1777,7 @@ mod tests {
         let argv = build_args(
             true,
             "Dockerfile",
-            "serveros/shop:abc",
+            "imperium/shop:abc",
             "f00d",
             true,
             &options,
@@ -1789,7 +1789,7 @@ mod tests {
         assert!(joined.contains("--target web"));
         assert!(joined.contains("--no-cache"));
         assert!(joined.contains("--build-arg NODE_ENV --build-arg NPM_TOKEN"));
-        assert!(joined.ends_with("-t serveros/shop:abc ."));
+        assert!(joined.ends_with("-t imperium/shop:abc ."));
 
         for bad in ["", "1X", "MY-VAR", "a.b", "X Y"] {
             let args = BTreeMap::from([(bad.to_string(), "v".to_string())]);
@@ -1818,13 +1818,13 @@ mod tests {
     fn volume_names_are_per_app_and_folder() {
         assert_eq!(
             volume_name("dayline-media", "/data"),
-            "serveros-dayline-media_data"
+            "imperium-dayline-media_data"
         );
         assert_eq!(
             volume_name("shop", "/var/www/html/storage/"),
-            "serveros-shop_var-www-html-storage"
+            "imperium-shop_var-www-html-storage"
         );
-        assert_eq!(volume_name("my app", "/"), "serveros-my-app_root");
+        assert_eq!(volume_name("my app", "/"), "imperium-my-app_root");
     }
 
     #[test]
@@ -1835,7 +1835,7 @@ mod tests {
             plan_volumes("shop", &declared, &previous),
             vec![
                 ("4f2a9c".to_string(), "/data".to_string()),
-                ("serveros-shop_cache".to_string(), "/cache".to_string()),
+                ("imperium-shop_cache".to_string(), "/cache".to_string()),
             ]
         );
         assert!(plan_volumes("shop", &[], &previous).is_empty());
@@ -1869,11 +1869,11 @@ mod tests {
         );
 
         let run = RunSpec {
-            name: "serveros-shop-abc",
-            image: "serveros/shop:abc",
+            name: "imperium-shop-abc",
+            image: "imperium/shop:abc",
             service: "shop",
             env: &plan,
-            env_file: Some(Path::new("/var/lib/serveros/apps/shop/abc.env")),
+            env_file: Some(Path::new("/var/lib/imperium/apps/shop/abc.env")),
             volumes: &[],
             network: None,
             log_rotation: false,
@@ -1883,7 +1883,7 @@ mod tests {
             !args.contains("s3cret") && !args.contains("MIIEvQ"),
             "{args}"
         );
-        assert!(args.contains("--env-file /var/lib/serveros/apps/shop/abc.env"));
+        assert!(args.contains("--env-file /var/lib/imperium/apps/shop/abc.env"));
 
         assert!(plan_env(&env(&[("bad name", "x")])).is_err());
         assert!(plan_env(&env(&[("", "x")])).is_err());
@@ -1931,7 +1931,7 @@ mod tests {
         let args = build_args(
             true,
             "Dockerfile",
-            "serveros/shop:abc",
+            "imperium/shop:abc",
             "f00d",
             true,
             &DockerfileOptions {
@@ -1966,15 +1966,15 @@ mod tests {
     #[test]
     fn app_containers_join_the_shared_network_and_rotate_logs() {
         let plan = plan_env(&env(&[("PORT", "3000")])).unwrap();
-        let volumes = vec![("serveros-shop-uploads".to_string(), "/data".to_string())];
+        let volumes = vec![("imperium-shop-uploads".to_string(), "/data".to_string())];
         let run = RunSpec {
-            name: "serveros-shop-abc",
-            image: "serveros/shop:abc",
+            name: "imperium-shop-abc",
+            image: "imperium/shop:abc",
             service: "shop",
             env: &plan,
             env_file: None,
             volumes: &volumes,
-            network: Some("serveros"),
+            network: Some("imperium"),
             log_rotation: true,
         };
         let args = create_args(
@@ -1989,17 +1989,17 @@ mod tests {
         .unwrap();
         let line = args.join(" ");
         assert!(line.starts_with(
-            "create --name serveros-shop-abc --restart unless-stopped -p 127.0.0.1:20001:3000 "
+            "create --name imperium-shop-abc --restart unless-stopped -p 127.0.0.1:20001:3000 "
         ));
         assert!(line.contains("--log-opt max-size=10m --log-opt max-file=3"));
         assert!(line.contains("--add-host host.docker.internal:host-gateway"));
-        assert!(line.contains("-v serveros-shop-uploads:/data"));
-        assert!(line.contains("--label com.serveros.app=shop"));
+        assert!(line.contains("-v imperium-shop-uploads:/data"));
+        assert!(line.contains("--label com.imperium.app=shop"));
         assert!(line.contains("--cpus=0.5"));
         // Created on Docker's own bridge: the shared network is joined
         // after, so the bridge stays its first.
         assert!(!line.contains("--network"));
-        assert_eq!(args.last().unwrap(), "serveros/shop:abc");
+        assert_eq!(args.last().unwrap(), "imperium/shop:abc");
 
         let quiet = RunSpec {
             log_rotation: false,
@@ -2018,23 +2018,23 @@ mod tests {
             ("JWT_KEY", "one\ntwo"),
         ]))
         .unwrap();
-        let volumes = vec![("serveros-shop-data".to_string(), "/data".to_string())];
+        let volumes = vec![("imperium-shop-data".to_string(), "/data".to_string())];
         let run = RunSpec {
-            name: &release_container_name("serveros-shop-abc"),
-            image: "serveros/shop:abc",
+            name: &release_container_name("imperium-shop-abc"),
+            image: "imperium/shop:abc",
             service: "shop",
             env: &plan,
-            env_file: Some(Path::new("/var/lib/serveros/apps/shop/abc.env")),
+            env_file: Some(Path::new("/var/lib/imperium/apps/shop/abc.env")),
             volumes: &volumes,
-            network: Some("serveros"),
+            network: Some("imperium"),
             log_rotation: true,
         };
         let args = release_args(&run, "php artisan migrate --force");
         let line = args.join(" ");
-        assert!(line.starts_with("create --name serveros-shop-abc-release "));
-        assert!(line.contains("-v serveros-shop-data:/data"));
+        assert!(line.starts_with("create --name imperium-shop-abc-release "));
+        assert!(line.contains("-v imperium-shop-data:/data"));
         assert!(line.contains("-e JWT_KEY"));
-        assert!(line.contains("--env-file /var/lib/serveros/apps/shop/abc.env"));
+        assert!(line.contains("--env-file /var/lib/imperium/apps/shop/abc.env"));
         assert!(!line.contains("DATABASE_URL"));
         assert!(!line.contains("postgres://"));
         // Nothing sends it traffic: no port, no name on the network.
@@ -2044,7 +2044,7 @@ mod tests {
             [
                 "--entrypoint",
                 "sh",
-                "serveros/shop:abc",
+                "imperium/shop:abc",
                 "-c",
                 "php artisan migrate --force"
             ]
@@ -2129,7 +2129,7 @@ mod tests {
 
     #[test]
     fn network_names_are_checked() {
-        assert!(check_network("serveros").is_ok());
+        assert!(check_network("imperium").is_ok());
         assert!(check_network("acme_apps-1.internal").is_ok());
         for bad in ["", "-x", "has space", "a/b", "bridge", "host", "none"] {
             assert!(check_network(bad).is_err(), "{bad:?}");
@@ -2147,8 +2147,8 @@ mod tests {
     #[test]
     fn a_read_only_volume_is_mounted_with_ro_and_still_wins_its_folder() {
         let declared = vec![
-            ("serveros-shop_assets".to_string(), "/assets".to_string()),
-            ("serveros-shop_cache".to_string(), "/cache".to_string()),
+            ("imperium-shop_assets".to_string(), "/assets".to_string()),
+            ("imperium-shop_cache".to_string(), "/cache".to_string()),
         ];
         let own = [
             daemon_protocol::VolumeMount {
@@ -2161,9 +2161,9 @@ mod tests {
         assert_eq!(
             all,
             [
-                ("serveros-shop_cache".to_string(), "/cache".to_string()),
-                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
-                ("serveros-shop-uploads".to_string(), "/uploads".to_string()),
+                ("imperium-shop_cache".to_string(), "/cache".to_string()),
+                ("imperium-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("imperium-shop-uploads".to_string(), "/uploads".to_string()),
             ]
         );
         let read_only: Vec<bool> = all.iter().map(|(_, p)| read_only(p)).collect();
@@ -2173,8 +2173,8 @@ mod tests {
 
         let env = EnvPlan::default();
         let run = RunSpec {
-            name: "serveros-shop-abc",
-            image: "serveros-shop:abc",
+            name: "imperium-shop-abc",
+            image: "imperium-shop:abc",
             service: "shop",
             env: &env,
             env_file: None,
@@ -2184,11 +2184,11 @@ mod tests {
         };
         let args = run.common_args();
         assert!(
-            args.contains(&"serveros-shop-assets:/assets:ro".to_string()),
+            args.contains(&"imperium-shop-assets:/assets:ro".to_string()),
             "{args:?}"
         );
         assert!(
-            args.contains(&"serveros-shop-uploads:/uploads".to_string()),
+            args.contains(&"imperium-shop-uploads:/uploads".to_string()),
             "{args:?}"
         );
     }
@@ -2216,17 +2216,17 @@ mod tests {
             assert_eq!(failure.phase, "volumes", "{bad:?}");
         }
 
-        assert_eq!(app_volume_name("my shop", "data"), "serveros-my-shop-data");
+        assert_eq!(app_volume_name("my shop", "data"), "imperium-my-shop-data");
         let declared = vec![
-            ("serveros-shop_data".to_string(), "/data".to_string()),
-            ("serveros-shop_cache".to_string(), "/cache".to_string()),
+            ("imperium-shop_data".to_string(), "/data".to_string()),
+            ("imperium-shop_cache".to_string(), "/cache".to_string()),
         ];
         // The app's own volume wins where both name a folder.
         assert_eq!(
             with_app_volumes("shop", declared, &[mount("uploads", "/data/")]),
             [
-                ("serveros-shop_cache".to_string(), "/cache".to_string()),
-                ("serveros-shop-uploads".to_string(), "/data".to_string()),
+                ("imperium-shop_cache".to_string(), "/cache".to_string()),
+                ("imperium-shop-uploads".to_string(), "/data".to_string()),
             ]
         );
     }
@@ -2234,10 +2234,10 @@ mod tests {
     #[test]
     fn a_compose_stack_settles_when_nothing_fails() {
         let parsed = parse_states(
-            "/serveros-shop-web-1\trunning\t0\t0\n/serveros-shop-migrate-1\texited\t0\t0\nbad line\n",
+            "/imperium-shop-web-1\trunning\t0\t0\n/imperium-shop-migrate-1\texited\t0\t0\nbad line\n",
         );
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].name, "serveros-shop-web-1");
+        assert_eq!(parsed[0].name, "imperium-shop-web-1");
         assert_eq!(compose_problem(&parsed, &parsed), None);
 
         let state = |name: &str, status: &str, code: i64, restarts: u64| ContainerState {
@@ -2293,12 +2293,12 @@ mod tests {
         );
 
         let mounts = r#"[
-            {"Type":"volume","Name":"serveros-shop_data","Source":"/var/lib/docker/volumes/serveros-shop_data/_data","Destination":"/data","RW":true},
+            {"Type":"volume","Name":"imperium-shop_data","Source":"/var/lib/docker/volumes/imperium-shop_data/_data","Destination":"/data","RW":true},
             {"Type":"bind","Source":"/etc/hosts","Destination":"/etc/hosts","RW":false}
         ]"#;
         assert_eq!(
             parse_container_volumes(mounts),
-            BTreeMap::from([("/data".to_string(), "serveros-shop_data".to_string())])
+            BTreeMap::from([("/data".to_string(), "imperium-shop_data".to_string())])
         );
         assert!(parse_container_volumes("").is_empty());
     }

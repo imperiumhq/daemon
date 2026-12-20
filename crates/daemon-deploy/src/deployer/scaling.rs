@@ -555,7 +555,7 @@ fn names_and_running(listed: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// Whether `name`, by its name alone, is a copy of one of `service`'s
-/// releases: `serveros-<app>-<commit>`, or that with `-b`, then `-c2` on.
+/// releases: `imperium-<app>-<commit>`, or that with `-b`, then `-c2` on.
 fn is_copy_name(service: &str, name: &str) -> bool {
     let Some((base, nth)) = name.rsplit_once("-c") else {
         return false;
@@ -566,7 +566,7 @@ fn is_copy_name(service: &str, name: &str) -> bool {
     {
         return false;
     }
-    let prefix = format!("serveros-{}-", crate::git::sanitise(service));
+    let prefix = format!("imperium-{}-", crate::git::sanitise(service));
     let Some(rest) = base.strip_prefix(&prefix) else {
         return false;
     };
@@ -629,7 +629,7 @@ async fn copy_port(container: &str, nth: u32, also_taken: &[u16]) -> Result<u16,
     .ok_or_else(|| {
         Failure::new(
             "start",
-            "every local port ServerOS gives apps (20000 to 29999) is in use",
+            "every local port Imperium gives apps (20000 to 29999) is in use",
         )
     })
 }
@@ -1107,7 +1107,7 @@ impl Deployer {
         {
             return Err(Failure::new(
                 "scale",
-                format!("{service} isn't served by ServerOS's reverse proxy, which shares requests between copies"),
+                format!("{service} isn't served by Imperium's reverse proxy, which shares requests between copies"),
             )
             .with_next_step("Give the app a domain served by Caddy, nginx, Apache or Traefik, then scale it."));
         }
@@ -1866,8 +1866,8 @@ fn not_the_apps(releases: &[Release], ports: &[u16]) -> Option<u16> {
 }
 
 /// Where an edge job's Origin CA certificate and key are, in its secrets.
-pub const ORIGIN_CERT_ENV: &str = "SERVEROS_ORIGIN_CERT";
-pub const ORIGIN_KEY_ENV: &str = "SERVEROS_ORIGIN_KEY";
+pub const ORIGIN_CERT_ENV: &str = "IMPERIUM_ORIGIN_CERT";
+pub const ORIGIN_KEY_ENV: &str = "IMPERIUM_ORIGIN_KEY";
 
 /// Splits an edge job's upstreams into the app's ports here
 /// (`127.0.0.1:port`) and its copies on other machines.
@@ -2154,7 +2154,7 @@ impl Deployer {
         if proxy.backend == daemon_core::config::ProxyBackend::None {
             return Err(Failure::new(
                 "upstreams",
-                "this machine uses an external proxy, so ServerOS can't share its requests with other machines",
+                "this machine uses an external proxy, so Imperium can't share its requests with other machines",
             ));
         }
         if !remote.is_empty() {
@@ -2200,7 +2200,7 @@ impl Deployer {
         if proxy.backend == daemon_core::config::ProxyBackend::None {
             return Err(Failure::new(
                 "upstreams",
-                "this machine uses an external proxy, so ServerOS can't serve other machines' apps from it",
+                "this machine uses an external proxy, so Imperium can't serve other machines' apps from it",
             ));
         }
         let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
@@ -2432,20 +2432,20 @@ mod tests {
 
     #[test]
     fn copies_are_named_after_their_release_and_numbered_from_two() {
-        assert_eq!(copy_name("serveros-shop-abc", 2), "serveros-shop-abc-c2");
+        assert_eq!(copy_name("imperium-shop-abc", 2), "imperium-shop-abc-c2");
         assert_eq!(
-            copy_number("serveros-shop-abc", "serveros-shop-abc-c3"),
+            copy_number("imperium-shop-abc", "imperium-shop-abc-c3"),
             Some(3)
         );
         assert_eq!(
-            copy_number("serveros-shop-abc", "serveros-shop-abc-b-c3"),
+            copy_number("imperium-shop-abc", "imperium-shop-abc-b-c3"),
             None
         );
         assert_eq!(
-            copy_number("serveros-shop-abc", "serveros-shop-abc-c1"),
+            copy_number("imperium-shop-abc", "imperium-shop-abc-c1"),
             None
         );
-        assert_eq!(copy_number("serveros-shop-abc", "serveros-shop-abc"), None);
+        assert_eq!(copy_number("imperium-shop-abc", "imperium-shop-abc"), None);
     }
 
     #[test]
@@ -2546,7 +2546,7 @@ mod tests {
         }
         assert_eq!(
             copy_is_gone(&Err(
-                "Error response from daemon: No such container: serveros-shop-abc-c2".into()
+                "Error response from daemon: No such container: imperium-shop-abc-c2".into()
             )),
             Ok(true)
         );
@@ -2589,32 +2589,32 @@ mod tests {
     #[test]
     fn copies_are_told_by_name_from_releases_and_other_apps() {
         for copy in [
-            "serveros-shop-abcdef123456-c2",
-            "serveros-shop-abcdef123456-b-c3",
-            "serveros-shop-a1b2c3d-c20",
-            "serveros-shop-c12345678901-c2",
+            "imperium-shop-abcdef123456-c2",
+            "imperium-shop-abcdef123456-b-c3",
+            "imperium-shop-a1b2c3d-c20",
+            "imperium-shop-c12345678901-c2",
         ] {
             assert!(is_copy_name("shop", copy), "{copy}");
         }
         for other in [
-            "serveros-shop-abcdef123456",
-            "serveros-shop-abcdef123456-b",
-            "serveros-shop-c1234567",
-            "serveros-shop-c12345678901",
-            "serveros-shop-abcdef123456-c1",
-            "serveros-shop-abcdef123456-c",
-            "serveros-shop-abcdef123456-c+2",
-            "serveros-shop-api-abcdef123456-c2",
-            "serveros-shop-abcdef1234567-c2",
-            "serveros-shop-ABCDEF123456-c2",
-            "serveros-shop-abcdef123456-release-c2",
+            "imperium-shop-abcdef123456",
+            "imperium-shop-abcdef123456-b",
+            "imperium-shop-c1234567",
+            "imperium-shop-c12345678901",
+            "imperium-shop-abcdef123456-c1",
+            "imperium-shop-abcdef123456-c",
+            "imperium-shop-abcdef123456-c+2",
+            "imperium-shop-api-abcdef123456-c2",
+            "imperium-shop-abcdef1234567-c2",
+            "imperium-shop-ABCDEF123456-c2",
+            "imperium-shop-abcdef123456-release-c2",
             "shop-abcdef123456-c2",
         ] {
             assert!(!is_copy_name("shop", other), "{other}");
         }
         assert!(is_copy_name(
             "shop-api",
-            "serveros-shop-api-abcdef123456-c2"
+            "imperium-shop-api-abcdef123456-c2"
         ));
     }
 
@@ -2627,26 +2627,26 @@ mod tests {
         assert_eq!(bound_ports("null"), Vec::<u16>::new());
         assert_eq!(bound_ports("{}"), Vec::<u16>::new());
         let containers = vec![
-            ("serveros-shop-abcdef123456".to_string(), vec![21000]),
-            ("serveros-shop-abcdef123456-c2".to_string(), vec![21001]),
-            ("serveros-shop-abcdef123456-c3".to_string(), vec![21002]),
-            ("serveros-shop-abcdef123456-c4".to_string(), vec![21003]),
-            ("serveros-shop-0123456789ab-c2".to_string(), vec![]),
+            ("imperium-shop-abcdef123456".to_string(), vec![21000]),
+            ("imperium-shop-abcdef123456-c2".to_string(), vec![21001]),
+            ("imperium-shop-abcdef123456-c3".to_string(), vec![21002]),
+            ("imperium-shop-abcdef123456-c4".to_string(), vec![21003]),
+            ("imperium-shop-0123456789ab-c2".to_string(), vec![]),
             // A release whose commit is c and digits, not a copy.
-            ("serveros-shop-c12345678901".to_string(), vec![]),
-            ("serveros-shop-c12345678901-c2".to_string(), vec![]),
+            ("imperium-shop-c12345678901".to_string(), vec![]),
+            ("imperium-shop-c12345678901-c2".to_string(), vec![]),
         ];
         assert_eq!(
             orphans(
                 "shop",
                 &containers,
-                &["serveros-shop-abcdef123456-c2".to_string()],
+                &["imperium-shop-abcdef123456-c2".to_string()],
                 &[21000, 21001, 21003],
             ),
             vec![
-                "serveros-shop-abcdef123456-c3".to_string(),
-                "serveros-shop-0123456789ab-c2".to_string(),
-                "serveros-shop-c12345678901-c2".to_string()
+                "imperium-shop-abcdef123456-c3".to_string(),
+                "imperium-shop-0123456789ab-c2".to_string(),
+                "imperium-shop-c12345678901-c2".to_string()
             ]
         );
     }
@@ -2687,7 +2687,7 @@ mod tests {
             network: None,
             compose_file: None,
             copies: vec![Copy {
-                container: "serveros-shop-abcdef123456-c2".into(),
+                container: "imperium-shop-abcdef123456-c2".into(),
                 port: 21001,
             }],
         };
@@ -2721,19 +2721,19 @@ mod tests {
         };
         let releases = vec![release("abcdef123456"), release("c12345678901")];
         for kept in [
-            "serveros-shop-c12345678901",
-            "serveros-shop-c98765432109",
-            "serveros-shop-abcdef123456",
-            "serveros-shop-abcdef123456-b",
-            "serveros-shop-c1234567",
+            "imperium-shop-c12345678901",
+            "imperium-shop-c98765432109",
+            "imperium-shop-abcdef123456",
+            "imperium-shop-abcdef123456-b",
+            "imperium-shop-c1234567",
         ] {
             assert!(!retires_as_copy("shop", &releases, kept), "{kept}");
             assert!(!retires_as_copy("shop", &[], kept), "{kept}");
         }
         for copy in [
-            "serveros-shop-c12345678901-c2",
-            "serveros-shop-abcdef123456-c3",
-            "serveros-shop-0123456789ab-c2",
+            "imperium-shop-c12345678901-c2",
+            "imperium-shop-abcdef123456-c3",
+            "imperium-shop-0123456789ab-c2",
         ] {
             assert!(retires_as_copy("shop", &releases, copy), "{copy}");
         }
@@ -2742,7 +2742,7 @@ mod tests {
     fn staged_release(commit: &str, container: &str, port: u16, status: &str) -> Release {
         Release {
             commit: commit.into(),
-            image: format!("serveros-shop:{commit}"),
+            image: format!("imperium-shop:{commit}"),
             container: container.into(),
             port,
             deployed_at: 0,
@@ -2763,8 +2763,8 @@ mod tests {
 
     #[test]
     fn a_rollback_retire_removes_the_staged_release_and_puts_the_running_one_back() {
-        let old = "serveros-shop-aaaaaaa11111";
-        let new = "serveros-shop-bbbbbbb22222";
+        let old = "imperium-shop-aaaaaaa11111";
+        let new = "imperium-shop-bbbbbbb22222";
         let mut staged = staged_release("bbbbbbb22222", new, 21002, "live");
         staged.copies = vec![Copy {
             container: format!("{new}-c2"),
@@ -2775,7 +2775,7 @@ mod tests {
             releases: vec![
                 staged_release(
                     "ccccccc33333",
-                    "serveros-shop-ccccccc33333",
+                    "imperium-shop-ccccccc33333",
                     21003,
                     "standby",
                 ),
@@ -2784,7 +2784,7 @@ mod tests {
             ],
         };
         let listed = names(&[
-            "serveros-shop-ccccccc33333",
+            "imperium-shop-ccccccc33333",
             old,
             &format!("{old}-c2"),
             &format!("{old}-c3"),
@@ -2860,13 +2860,13 @@ mod tests {
 
     #[test]
     fn a_rollback_retire_with_nothing_running_to_go_back_to_changes_nothing() {
-        let new = "serveros-shop-bbbbbbb22222";
+        let new = "imperium-shop-bbbbbbb22222";
         let all = releases::ServiceReleases {
             current: Some("bbbbbbb22222".into()),
             releases: vec![
                 staged_release(
                     "aaaaaaa11111",
-                    "serveros-shop-aaaaaaa11111",
+                    "imperium-shop-aaaaaaa11111",
                     21001,
                     "standby",
                 ),
@@ -2874,7 +2874,7 @@ mod tests {
             ],
         };
         // The release before is stopped: it was retired already.
-        let listed = names(&["serveros-shop-aaaaaaa11111", new]);
+        let listed = names(&["imperium-shop-aaaaaaa11111", new]);
         let err = unstage("shop", &all, &listed, &names(&[new])).unwrap_err();
         assert!(err.contains("nothing to go back to"), "{err}");
         let err = unstage("shop", &releases::ServiceReleases::default(), &[], &[]).unwrap_err();
@@ -2894,10 +2894,10 @@ mod tests {
     fn a_running_container_reads_back_without_its_images_own_settings() {
         let container = r#"[{
             "Image": "sha256:abc",
-            "Config": {"Image": "serveros/shop:abc", "Env": ["PATH=/usr/bin", "PORT=3000", "SECRET=a=b", "LANG=C.UTF-8"]},
+            "Config": {"Image": "imperium/shop:abc", "Env": ["PATH=/usr/bin", "PORT=3000", "SECRET=a=b", "LANG=C.UTF-8"]},
             "Mounts": [],
             "HostConfig": {"NanoCpus": 500000000, "Memory": 268435456},
-            "NetworkSettings": {"Networks": {"bridge": {}, "serveros": {}}}
+            "NetworkSettings": {"Networks": {"bridge": {}, "imperium": {}}}
         }]"#;
         let image = r#"["PATH=/usr/bin","LANG=en_US.UTF-8"]"#;
         let running = parse_running(container, image).unwrap();
@@ -2911,7 +2911,7 @@ mod tests {
                 ("SECRET".to_string(), "a=b".to_string()),
             ])
         );
-        assert_eq!(running.network.as_deref(), Some("serveros"));
+        assert_eq!(running.network.as_deref(), Some("imperium"));
         assert_eq!(running.limits.cpu_millis, Some(500));
         assert_eq!(running.limits.memory_mb, Some(256));
         assert!(running.mounts.is_empty());
@@ -2919,7 +2919,7 @@ mod tests {
 
         let with_data = r#"[{
             "Config": {"Image": "x", "Env": null},
-            "Mounts": [{"Type": "volume", "Name": "serveros-shop-data", "Source": "/var/lib/docker/volumes/x", "Destination": "/data"},
+            "Mounts": [{"Type": "volume", "Name": "imperium-shop-data", "Source": "/var/lib/docker/volumes/x", "Destination": "/data"},
                        {"Type": "bind", "Source": "/srv/uploads", "Destination": "/uploads"}],
             "HostConfig": {},
             "NetworkSettings": {"Networks": {"bridge": {}}}
@@ -2928,7 +2928,7 @@ mod tests {
         assert_eq!(
             running.mounts,
             vec![
-                "volume serveros-shop-data:/data",
+                "volume imperium-shop-data:/data",
                 "bind /srv/uploads:/uploads"
             ]
         );
@@ -2937,7 +2937,7 @@ mod tests {
         assert_eq!(
             running.volumes,
             vec![
-                ("serveros-shop-data".to_string(), "/data".to_string()),
+                ("imperium-shop-data".to_string(), "/data".to_string()),
                 ("/srv/uploads".to_string(), "/uploads".to_string()),
             ]
         );
@@ -2948,8 +2948,8 @@ mod tests {
         let mixed = r#"[{
             "Config": {"Image": "x", "Env": null},
             "Mounts": [
-                {"Type": "volume", "Name": "serveros-shop-assets", "Destination": "/assets", "RW": false},
-                {"Type": "volume", "Name": "serveros-shop-data", "Destination": "/data", "RW": true}
+                {"Type": "volume", "Name": "imperium-shop-assets", "Destination": "/assets", "RW": false},
+                {"Type": "volume", "Name": "imperium-shop-data", "Destination": "/data", "RW": true}
             ],
             "HostConfig": {},
             "NetworkSettings": {"Networks": {"bridge": {}}}
@@ -2957,7 +2957,7 @@ mod tests {
         let running = parse_running(mixed, "null").unwrap();
         let refused = refuse_writes("shop", &running, false).unwrap_err();
         assert!(
-            refused.message.contains("volume serveros-shop-data:/data"),
+            refused.message.contains("volume imperium-shop-data:/data"),
             "{}",
             refused.message
         );
@@ -2969,8 +2969,8 @@ mod tests {
         };
         assert!(refuse_writes("shop", &read_only, false).is_ok());
 
-        let rw = [("serveros-shop-data".to_string(), "/data".to_string())];
-        let ro = [("serveros-shop-assets".to_string(), "/assets:ro".to_string())];
+        let rw = [("imperium-shop-data".to_string(), "/data".to_string())];
+        let ro = [("imperium-shop-assets".to_string(), "/assets:ro".to_string())];
         assert!(copies_may_share(&[], false));
         assert!(copies_may_share(&ro, false));
         assert!(!copies_may_share(&rw, false));
@@ -3044,7 +3044,7 @@ mod tests {
         let read_only = r#"[{
             "Config": {"Image": "x", "Env": null},
             "Mounts": [
-                {"Type": "volume", "Name": "serveros-shop-assets", "Source": "/var/lib/docker/volumes/x", "Destination": "/assets", "RW": false},
+                {"Type": "volume", "Name": "imperium-shop-assets", "Source": "/var/lib/docker/volumes/x", "Destination": "/assets", "RW": false},
                 {"Type": "bind", "Source": "/srv/config", "Destination": "/etc/app", "RW": false}
             ],
             "HostConfig": {},
@@ -3055,7 +3055,7 @@ mod tests {
         assert_eq!(
             running.volumes,
             vec![
-                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("imperium-shop-assets".to_string(), "/assets:ro".to_string()),
                 ("/srv/config".to_string(), "/etc/app:ro".to_string()),
             ]
         );
@@ -3063,14 +3063,14 @@ mod tests {
         let mixed = r#"[{
             "Config": {"Image": "x", "Env": null},
             "Mounts": [
-                {"Type": "volume", "Name": "serveros-shop-assets", "Destination": "/assets", "RW": false},
-                {"Type": "volume", "Name": "serveros-shop-data", "Destination": "/data", "RW": true}
+                {"Type": "volume", "Name": "imperium-shop-assets", "Destination": "/assets", "RW": false},
+                {"Type": "volume", "Name": "imperium-shop-data", "Destination": "/data", "RW": true}
             ],
             "HostConfig": {},
             "NetworkSettings": {"Networks": {"bridge": {}}}
         }]"#;
         let running = parse_running(mixed, "null").unwrap();
-        assert_eq!(running.mounts, vec!["volume serveros-shop-data:/data"]);
+        assert_eq!(running.mounts, vec!["volume imperium-shop-data:/data"]);
         assert_eq!(running.volumes.len(), 2);
     }
 
@@ -3092,7 +3092,7 @@ mod tests {
         let release = |commit: &str| Release {
             commit: commit.into(),
             image: "x".into(),
-            container: format!("serveros-shop-{commit}"),
+            container: format!("imperium-shop-{commit}"),
             port: 21000,
             deployed_at: 0,
             status: "standby".into(),
@@ -3113,17 +3113,17 @@ mod tests {
             ],
         };
         let (names, running) = names_and_running(
-            "serveros-shop-aaaaaaaaaaaa\trunning\nserveros-shop-aaaaaaaaaaaa-c2\trunning\nserveros-shop-bbbbbbbbbbbb\trunning\nserveros-shop-bbbbbbbbbbbb-c2\trunning\nserveros-shop-cccccccccccc\texited\nserveros-shop-cccccccccccc-c2\trunning\nserveros-shop-dddddddddddd-c2\trunning\n",
+            "imperium-shop-aaaaaaaaaaaa\trunning\nimperium-shop-aaaaaaaaaaaa-c2\trunning\nimperium-shop-bbbbbbbbbbbb\trunning\nimperium-shop-bbbbbbbbbbbb-c2\trunning\nimperium-shop-cccccccccccc\texited\nimperium-shop-cccccccccccc-c2\trunning\nimperium-shop-dddddddddddd-c2\trunning\n",
         );
         assert_eq!(names.len(), 7);
         assert_eq!(running.len(), 6);
         // The live release isn't held, nor one already stopped, nor one
         // the ledger doesn't know.
         let held = held_for_retire(&all, &running);
-        assert_eq!(held, vec!["serveros-shop-aaaaaaaaaaaa".to_string()]);
+        assert_eq!(held, vec!["imperium-shop-aaaaaaaaaaaa".to_string()]);
         assert_eq!(
             copies_held(&names, &held),
-            vec!["serveros-shop-aaaaaaaaaaaa-c2".to_string()]
+            vec!["imperium-shop-aaaaaaaaaaaa-c2".to_string()]
         );
     }
 
@@ -3132,23 +3132,23 @@ mod tests {
         // A release whose commit starts with c and digits looks like a
         // copy by its name alone, and is never taken for one.
         let all = vec![
-            "serveros-shop-abc".to_string(),
-            "serveros-shop-abc-c2".to_string(),
-            "serveros-shop-abc-c3".to_string(),
-            "serveros-shop-abc-b".to_string(),
-            "serveros-shop-abc-release".to_string(),
-            "serveros-shop-c12345678901".to_string(),
-            "serveros-shop-c12345678901-c2".to_string(),
+            "imperium-shop-abc".to_string(),
+            "imperium-shop-abc-c2".to_string(),
+            "imperium-shop-abc-c3".to_string(),
+            "imperium-shop-abc-b".to_string(),
+            "imperium-shop-abc-release".to_string(),
+            "imperium-shop-c12345678901".to_string(),
+            "imperium-shop-c12345678901-c2".to_string(),
         ];
         let releases = vec![
-            "serveros-shop-abc".to_string(),
-            "serveros-shop-c12345678901".to_string(),
+            "imperium-shop-abc".to_string(),
+            "imperium-shop-c12345678901".to_string(),
         ];
         assert_eq!(
-            strays(&all, &releases, &["serveros-shop-abc-c2".to_string()]),
+            strays(&all, &releases, &["imperium-shop-abc-c2".to_string()]),
             vec![
-                "serveros-shop-abc-c3".to_string(),
-                "serveros-shop-c12345678901-c2".to_string()
+                "imperium-shop-abc-c3".to_string(),
+                "imperium-shop-c12345678901-c2".to_string()
             ]
         );
     }

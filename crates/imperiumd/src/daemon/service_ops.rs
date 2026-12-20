@@ -87,7 +87,7 @@ pub async fn remove(
             Ok(json!({ "removed": containers.len(), "volumes_deleted": volumes.len() }))
         }
         RunBy::Docker { container } => {
-            // A release of an app ServerOS deployed keeps its data in the
+            // A release of an app Imperium deployed keeps its data in the
             // app's named volumes, which `rm -v` leaves: find them first.
             let app_volumes = if delete_data {
                 let format = format!("{{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
@@ -148,7 +148,7 @@ pub async fn remove(
         _ => Err(Failure::new(
             "remove",
             format!(
-                "{} isn't a container, so ServerOS won't remove it",
+                "{} isn't a container, so Imperium won't remove it",
                 service.name
             ),
         )
@@ -156,7 +156,7 @@ pub async fn remove(
     }
 }
 
-const DAEMON_DEPENDENCIES: &[&str] = &["serverosd", "serveros-gateway"];
+const DAEMON_DEPENDENCIES: &[&str] = &["imperiumd", "imperium-gateway"];
 
 fn is_daemon_dependency(name: &str, image: &str) -> bool {
     let name = name.trim_start_matches('/').to_ascii_lowercase();
@@ -233,7 +233,7 @@ pub async fn remove_adopted(
         return Err(Failure::new(
             "remove",
             format!(
-                "{} isn't a container, so ServerOS won't remove it",
+                "{} isn't a container, so Imperium won't remove it",
                 service.name
             ),
         )
@@ -256,11 +256,11 @@ pub async fn remove_adopted(
         return Err(Failure::new(
             "remove",
             format!(
-                "{} is part of ServerOS itself, so it can't be removed from here",
+                "{} is part of Imperium itself, so it can't be removed from here",
                 service.name
             ),
         )
-        .with_next_step("Uninstall ServerOS from the machine instead."));
+        .with_next_step("Uninstall Imperium from the machine instead."));
     }
 
     let mounts = docker(&[
@@ -321,7 +321,7 @@ pub async fn remove_adopted(
 
 pub async fn register_deploy(app: &App, spec: &DeploySpec, container: &str) -> Vec<String> {
     let registry = Registry::new(&app.state);
-    let project = format!("serveros-{}", sanitise(&spec.service));
+    let project = format!("imperium-{}", sanitise(&spec.service));
     let now = daemon_state::State::now();
     let compose = spec.compose_file.is_some();
 
@@ -419,7 +419,7 @@ pub async fn register_deploy(app: &App, spec: &DeploySpec, container: &str) -> V
 }
 
 /// Whether `container` is one of `service`'s releases. The deployer names
-/// them `serveros-<app>-<commit>`, with `-b` after it for a commit started
+/// them `imperium-<app>-<commit>`, with `-b` after it for a commit started
 /// again beside itself, and labels them with the app. A container that's
 /// still there is told by its label; one that's gone by its name, where the
 /// part after the app has to be a commit: up to 12 hex characters.
@@ -427,7 +427,7 @@ fn is_release_of(service: &str, container: &str, apps: &BTreeMap<String, String>
     if let Some(app) = apps.get(container).filter(|app| !app.is_empty()) {
         return app == service;
     }
-    let Some(rest) = container.strip_prefix(&format!("serveros-{}-", sanitise(service))) else {
+    let Some(rest) = container.strip_prefix(&format!("imperium-{}-", sanitise(service))) else {
         return false;
     };
     let commit = rest.strip_suffix("-b").unwrap_or(rest);
@@ -454,14 +454,14 @@ pub async fn register_earlier_deploys(app: &App) -> usize {
         let project = cols.next().unwrap_or("").trim();
         let compose_service = cols.next().unwrap_or("").trim();
 
-        let run_by = if project.starts_with("serveros-") {
+        let run_by = if project.starts_with("imperium-") {
             RunBy::Compose {
                 container: name.to_string(),
                 project: project.to_string(),
                 dir: String::new(),
                 service: (!compose_service.is_empty()).then(|| compose_service.to_string()),
             }
-        } else if project.is_empty() && name.starts_with("serveros-") {
+        } else if project.is_empty() && name.starts_with("imperium-") {
             RunBy::Docker {
                 container: name.to_string(),
             }
@@ -662,16 +662,16 @@ mod tests {
     #[test]
     fn the_daemon_and_gateway_are_never_removable() {
         assert!(is_daemon_dependency(
-            "/serveros-gateway",
-            "ghcr.io/serveroshq/serveros-gateway:1.4"
+            "/imperium-gateway",
+            "ghcr.io/imperiumhq/imperium-gateway:1.4"
         ));
-        assert!(is_daemon_dependency("/gw", "serveros-gateway@sha256:abc"));
-        assert!(is_daemon_dependency("/serverosd", "debian:12"));
+        assert!(is_daemon_dependency("/gw", "imperium-gateway@sha256:abc"));
+        assert!(is_daemon_dependency("/imperiumd", "debian:12"));
         assert!(!is_daemon_dependency(
             "/8f2c1d-wings",
             "ghcr.io/pterodactyl/yolks:java_17"
         ));
-        assert!(!is_daemon_dependency("/my-serverosd-notes", "nginx:1.27"));
+        assert!(!is_daemon_dependency("/my-imperiumd-notes", "nginx:1.27"));
     }
 
     #[test]
@@ -688,43 +688,43 @@ mod tests {
     fn an_apps_releases_are_its_own_containers_only() {
         let none = BTreeMap::new();
         for name in [
-            "serveros-shop-abcdef123456",
-            "serveros-shop-abcdef123456-b",
-            "serveros-shop-a1b2c3d",
+            "imperium-shop-abcdef123456",
+            "imperium-shop-abcdef123456-b",
+            "imperium-shop-a1b2c3d",
         ] {
             assert!(is_release_of("shop", name, &none), "{name}");
         }
         for name in [
-            "serveros-shop-api-abcdef123456",
-            "serveros-shop-api-abcdef123456-b",
-            "serveros-shop-staging-a1b2c3d",
-            "serveros-shop",
-            "serveros-shop-",
-            "serveros-shop-abcdef1234567",
-            "serveros-shopping-abcdef123456",
+            "imperium-shop-api-abcdef123456",
+            "imperium-shop-api-abcdef123456-b",
+            "imperium-shop-staging-a1b2c3d",
+            "imperium-shop",
+            "imperium-shop-",
+            "imperium-shop-abcdef1234567",
+            "imperium-shopping-abcdef123456",
         ] {
             assert!(!is_release_of("shop", name, &none), "{name}");
         }
         assert!(is_release_of(
             "shop-api",
-            "serveros-shop-api-abcdef123456",
+            "imperium-shop-api-abcdef123456",
             &none
         ));
 
         // A container that's still there goes by its label.
         let apps = BTreeMap::from([
-            ("serveros-shop-cafe-b".to_string(), "shop-cafe".to_string()),
-            ("serveros-shop-cafe".to_string(), "shop".to_string()),
-            ("serveros-shop-abc123".to_string(), String::new()),
+            ("imperium-shop-cafe-b".to_string(), "shop-cafe".to_string()),
+            ("imperium-shop-cafe".to_string(), "shop".to_string()),
+            ("imperium-shop-abc123".to_string(), String::new()),
         ]);
-        assert!(!is_release_of("shop", "serveros-shop-cafe-b", &apps));
-        assert!(is_release_of("shop", "serveros-shop-cafe", &apps));
-        assert!(is_release_of("shop", "serveros-shop-abc123", &apps));
+        assert!(!is_release_of("shop", "imperium-shop-cafe-b", &apps));
+        assert!(is_release_of("shop", "imperium-shop-cafe", &apps));
+        assert!(is_release_of("shop", "imperium-shop-abc123", &apps));
         // Names go through the same sanitising as the deployer's.
-        assert!(is_release_of("my app", "serveros-my-app-abc1234", &none));
+        assert!(is_release_of("my app", "imperium-my-app-abc1234", &none));
         assert_eq!(
             daemon_deploy::container::container_name("my app", "abc1234"),
-            "serveros-my-app-abc1234"
+            "imperium-my-app-abc1234"
         );
     }
 
@@ -751,12 +751,12 @@ mod tests {
                 .collect(),
         };
         let live = vec![
-            ("shop".to_string(), release("serveros-shop-abc", 2)),
-            ("blog".to_string(), release("serveros-blog-abc", 0)),
+            ("shop".to_string(), release("imperium-shop-abc", 2)),
+            ("blog".to_string(), release("imperium-blog-abc", 0)),
         ];
-        assert!(live_with_copies(&live, "serveros-shop-abc").is_some());
-        assert!(live_with_copies(&live, "/serveros-shop-abc").is_some());
-        assert!(live_with_copies(&live, "serveros-blog-abc").is_none());
+        assert!(live_with_copies(&live, "imperium-shop-abc").is_some());
+        assert!(live_with_copies(&live, "/imperium-shop-abc").is_some());
+        assert!(live_with_copies(&live, "imperium-blog-abc").is_none());
         assert!(live_with_copies(&live, "3f2a9c1e0b7d").is_none());
     }
 

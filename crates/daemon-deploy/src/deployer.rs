@@ -430,7 +430,7 @@ impl Deployer {
         write_private(&path, body.as_bytes())
             .map_err(|e| Failure::new("env", format!("could not write {}: {e}", path.display())))?;
 
-        if let Some((uid, gid)) = daemon_files::lookup_user("serveros") {
+        if let Some((uid, gid)) = daemon_files::lookup_user("imperium") {
             let _ = std::os::unix::fs::chown(&path, Some(uid), Some(gid));
         }
 
@@ -965,7 +965,7 @@ impl Deployer {
         let port = container::pick_port(usual, taken).ok_or_else(|| {
             Failure::new(
                 "start",
-                "every local port ServerOS gives apps (20000 to 29999) is in use",
+                "every local port Imperium gives apps (20000 to 29999) is in use",
             )
             .with_next_step("Remove apps or old releases you no longer need, then deploy again.")
         })?;
@@ -1583,7 +1583,7 @@ impl Deployer {
         let commit = &spec.commit;
 
         progress.phase("env", Some(25)).await;
-        let project = format!("serveros-{}", git::sanitise(service));
+        let project = format!("imperium-{}", git::sanitise(service));
         let dir = self.compose_dir(service);
         for (set, what) in [
             (
@@ -2264,7 +2264,7 @@ fn build_fingerprint(spec: &DeploySpec) -> String {
     }
 
     let mut hash = Sha256::new();
-    field(&mut hash, "serveros.build/1");
+    field(&mut hash, "imperium.build/1");
     field(&mut hash, &spec.repo);
     field(&mut hash, &spec.commit);
     optional(&mut hash, spec.dockerfile.as_deref());
@@ -2491,7 +2491,7 @@ mod tests {
         let mut files = std::collections::BTreeMap::new();
         files.insert("compose.yaml".to_string(), "services: {}\n".to_string());
         files.insert(
-            ".serveros/Dockerfile".to_string(),
+            ".imperium/Dockerfile".to_string(),
             "FROM scratch\n".to_string(),
         );
 
@@ -2500,7 +2500,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("compose.yaml")).unwrap(),
             "services: {}\n"
         );
-        assert!(dir.path().join(".serveros/Dockerfile").is_file());
+        assert!(dir.path().join(".imperium/Dockerfile").is_file());
 
         for bad in ["../escape", "/etc/passwd", "a/../../b", "./x", ""] {
             let mut files = std::collections::BTreeMap::new();
@@ -2543,13 +2543,13 @@ mod tests {
 
         // A folder on the way that is a link is refused, and nothing is
         // made where it points.
-        std::os::unix::fs::symlink(outside.path(), repo.path().join(".serveros")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".imperium")).unwrap();
         let mut files = std::collections::BTreeMap::new();
         files.insert(
-            ".serveros/Dockerfile".to_string(),
+            ".imperium/Dockerfile".to_string(),
             "FROM scratch\n".to_string(),
         );
-        files.insert(".serveros/deep/er/file".to_string(), "x".to_string());
+        files.insert(".imperium/deep/er/file".to_string(), "x".to_string());
         assert!(write_files(repo.path(), &files).is_err());
         assert!(!outside.path().join("Dockerfile").exists());
         assert!(!outside.path().join("deep").exists());
@@ -2590,7 +2590,7 @@ mod tests {
             "service": "web",
             "repo": "https://github.com/acme/shop.git",
             "commit": "a".repeat(40),
-            "files": {".serveros/Dockerfile": "FROM node:22\n"},
+            "files": {".imperium/Dockerfile": "FROM node:22\n"},
         }))
         .unwrap();
         let base = build_fingerprint(&spec);
@@ -2612,7 +2612,7 @@ mod tests {
             Box::new(|s| s.dockerfile = Some(String::new())),
             Box::new(|s| {
                 s.files
-                    .insert(".serveros/Dockerfile".into(), "FROM node:20\n".into());
+                    .insert(".imperium/Dockerfile".into(), "FROM node:20\n".into());
             }),
             Box::new(|s| {
                 s.files.insert("extra".into(), String::new());
@@ -2757,7 +2757,7 @@ mod tests {
         let result = DeployResult {
             service: "web".into(),
             commit: "a".repeat(40),
-            container: "serveros-web-aaaaaaaaaaaa".into(),
+            container: "imperium-web-aaaaaaaaaaaa".into(),
             port: 20001,
             domains: vec![],
             previous: None,
@@ -2816,12 +2816,12 @@ mod tests {
         assert_eq!(context, root.join("apps/web"));
         let mut files = std::collections::BTreeMap::new();
         files.insert(
-            ".serveros/Dockerfile".to_string(),
+            ".imperium/Dockerfile".to_string(),
             "FROM scratch\n".to_string(),
         );
         write_files(&context, &files).unwrap();
-        assert!(root.join("apps/web/.serveros/Dockerfile").is_file());
-        assert!(!root.join(".serveros").exists());
+        assert!(root.join("apps/web/.imperium/Dockerfile").is_file());
+        assert!(!root.join(".imperium").exists());
 
         let missing = build_context(repo.path(), Some(Path::new("apps/api")), "abcdef1234", true)
             .unwrap_err();
@@ -2855,7 +2855,7 @@ mod tests {
     fn redeploying_the_live_commit_does_not_stop_it() {
         let release = |container: &str| Release {
             commit: "a".repeat(40),
-            image: "serveros/shop:aaaaaaaaaaaa".into(),
+            image: "imperium/shop:aaaaaaaaaaaa".into(),
             container: container.into(),
             port: 20000,
             deployed_at: 0,
@@ -2868,21 +2868,21 @@ mod tests {
             compose_file: None,
             copies: Vec::new(),
         };
-        let same = release("serveros-shop-aaaaaaaaaaaa");
-        let older = release("serveros-shop-bbbbbbbbbbbb");
+        let same = release("imperium-shop-aaaaaaaaaaaa");
+        let older = release("imperium-shop-bbbbbbbbbbbb");
 
-        assert!(to_drain(Some(&same), "serveros-shop-aaaaaaaaaaaa").is_none());
+        assert!(to_drain(Some(&same), "imperium-shop-aaaaaaaaaaaa").is_none());
         // The live commit deployed again runs beside it, so the old one
         // is drained like any other.
         assert_eq!(
-            to_drain(Some(&same), "serveros-shop-aaaaaaaaaaaa-b").map(|r| r.container.as_str()),
-            Some("serveros-shop-aaaaaaaaaaaa")
+            to_drain(Some(&same), "imperium-shop-aaaaaaaaaaaa-b").map(|r| r.container.as_str()),
+            Some("imperium-shop-aaaaaaaaaaaa")
         );
         assert_eq!(
-            to_drain(Some(&older), "serveros-shop-aaaaaaaaaaaa").map(|r| r.container.as_str()),
-            Some("serveros-shop-bbbbbbbbbbbb")
+            to_drain(Some(&older), "imperium-shop-aaaaaaaaaaaa").map(|r| r.container.as_str()),
+            Some("imperium-shop-bbbbbbbbbbbb")
         );
-        assert!(to_drain(None, "serveros-shop-aaaaaaaaaaaa").is_none());
+        assert!(to_drain(None, "imperium-shop-aaaaaaaaaaaa").is_none());
     }
 
     #[test]
@@ -2905,7 +2905,7 @@ mod tests {
         };
 
         let first = slot_for("shop", &commit, None);
-        assert_eq!(first.name, "serveros-shop-aaaaaaaaaaaa");
+        assert_eq!(first.name, "imperium-shop-aaaaaaaaaaaa");
         assert_eq!(first.port, releases::port_for("shop", &commit));
 
         // Another commit live: the usual name and port.
@@ -2914,7 +2914,7 @@ mod tests {
 
         // Itself live: the other slot, then back again.
         let second = slot_for("shop", &commit, Some(&release(&first, &commit)));
-        assert_eq!(second.name, "serveros-shop-aaaaaaaaaaaa-b");
+        assert_eq!(second.name, "imperium-shop-aaaaaaaaaaaa-b");
         assert_ne!(second.port, first.port);
         assert!((20_000..30_000).contains(&second.port));
         assert_eq!(
@@ -2943,8 +2943,8 @@ mod tests {
 
         // Recorded before the flag was kept, and after.
         for compose in [
-            release("serveros-shop", "serveros-shop", false),
-            release("serveros-shop", "serveros-shop", true),
+            release("imperium-shop", "imperium-shop", false),
+            release("imperium-shop", "imperium-shop", true),
         ] {
             let failure = refuse_compose(Some(&compose)).unwrap_err();
             assert_eq!(failure.phase, "rollback");
@@ -2953,8 +2953,8 @@ mod tests {
         }
 
         let container = release(
-            "serveros-shop-aaaaaaaaaaaa",
-            "serveros/shop:aaaaaaaaaaaa",
+            "imperium-shop-aaaaaaaaaaaa",
+            "imperium/shop:aaaaaaaaaaaa",
             false,
         );
         assert!(refuse_compose(Some(&container)).is_ok());
