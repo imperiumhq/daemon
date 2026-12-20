@@ -179,12 +179,81 @@ impl Manager {
         self.runtime.ensure_image(&spec.image).await?;
         let volume = self.store.volume(spec.uuid);
         std::fs::create_dir_all(&volume)?;
+        if let Some(egg) = &spec.egg {
+            self.write_config_files(server, &spec, egg, &volume).await;
+        }
         let name = self.runtime.recreate(&spec, &volume).await?;
+        let done = spec
+            .egg
+            .as_ref()
+            .map(|e| e.done.clone())
+            .unwrap_or_default();
+        if !done.is_empty() {
+            let strip = spec.egg.as_ref().is_some_and(|e| e.strip_ansi);
+            self.wait_for_done(server, done, strip);
+        }
         self.follow(server, &name, false).await?;
         self.runtime.start(&name).await?;
-        server.set_state(ServerState::Running);
+        if spec.egg.as_ref().is_none_or(|e| e.done.is_empty()) {
+            server.set_state(ServerState::Running);
+        }
         self.watch(server, name);
         Ok(())
+    }
+
+    async fn write_config_files(
+        &self,
+        server: &Arc<Server>,
+        spec: &ServerSpec,
+        egg: &crate::model::EggRuntime,
+        volume: &std::path::Path,
+    ) {
+        let configs = crate::configfiles::from_egg(&egg.config_files);
+        if configs.is_empty() {
+            return;
+        }
+        let context = crate::egg::context(spec);
+        let volume = volume.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::configfiles::apply(&configs, &volume, &context)
+        })
+        .await;
+        match result {
+            Ok(Ok(files)) if !files.is_empty() => server
+                .console
+                .emit(Event::Daemon(format!("updated {}", files.join(", ")))),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                warn!(server = %server.uuid, error = %e, "couldn't update config files");
+                server
+                    .console
+                    .emit(Event::Daemon(format!("couldn't update config files: {e}")));
+            }
+            Err(e) => warn!(server = %server.uuid, error = %e, "config file task failed"),
+        }
+    }
+
+    fn wait_for_done(&self, server: &Arc<Server>, done: Vec<String>, strip: bool) {
+        let target = Arc::clone(server);
+        let mut events = server.console.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let line = match events.recv().await {
+                    Ok(Event::Console(line)) => line,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                if target.state() != ServerState::Starting {
+                    return;
+                }
+                let line = if strip { strip_ansi(&line) } else { line };
+                if done.iter().any(|d| line.contains(d.as_str())) {
+                    target.set_state(ServerState::Running);
+                    return;
+                }
+            }
+        });
     }
 
     async fn reattach(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
@@ -448,6 +517,23 @@ impl Manager {
             server.set_stdin(None).await;
         }
     }
+}
+
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn installer_name(spec: &ServerSpec) -> String {
