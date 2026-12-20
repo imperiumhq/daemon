@@ -34,7 +34,7 @@ pub async fn install(
 
     let client = Client::new(
         Trust::WebPki,
-        format!("serverosd/{current_version} (update)"),
+        format!("imperiumd/{current_version} (update)"),
     )
     .with_timeout(std::time::Duration::from_secs(600));
     let response = client.get(&candidate.url).await?;
@@ -105,9 +105,9 @@ mod tests {
     #[test]
     fn extracts_hosts_from_https_urls_only() {
         assert_eq!(
-            super::url::host("https://releases.serveros.com/v1.2.0/serverosd-linux-amd64")
+            super::url::host("https://releases.imperiumpanel.com/v1.2.0/imperiumd-linux-amd64")
                 .as_deref(),
-            Some("releases.serveros.com")
+            Some("releases.imperiumpanel.com")
         );
         assert_eq!(super::url::host("http://insecure/x"), None);
     }

@@ -55,7 +55,7 @@ pub struct Report {
 
 impl Report {
     pub fn render(&self) -> String {
-        let mut out = String::from("ServerOS has been removed.\n\nRemoved:\n");
+        let mut out = String::from("Imperium has been removed.\n\nRemoved:\n");
         for r in &self.removed {
             out.push_str(&format!("  - {r}\n"));
         }
@@ -107,7 +107,7 @@ pub fn plan(paths: &Paths, manifest: &Manifest, managed_services: &[String]) -> 
             .push(format!("{service} (managed, now unmanaged; still running)"));
     }
     report.left_behind.push(
-        "every service, app, database, container, and certificate ServerOS did not create".into(),
+        "every service, app, database, container, and certificate Imperium did not create".into(),
     );
 
     report
@@ -164,7 +164,7 @@ fn remove_line(path: &Path, line: &str) -> bool {
     };
     let kept: Vec<&str> = text
         .lines()
-        .filter(|l| l.trim() != line.trim() && !l.contains("Added by ServerOS"))
+        .filter(|l| l.trim() != line.trim() && !l.contains("Added by Imperium"))
         .collect();
     let mut out = kept.join("\n");
     if text.ends_with('\n') {
@@ -228,14 +228,14 @@ mod tests {
         Manifest::record(
             &path,
             Artifact::SystemdUnit {
-                name: "serverosd.service".into(),
+                name: "imperiumd.service".into(),
             },
         )
         .unwrap();
         Manifest::record(
             &path,
             Artifact::SystemdUnit {
-                name: "serverosd.service".into(),
+                name: "imperiumd.service".into(),
             },
         )
         .unwrap();
@@ -243,7 +243,7 @@ mod tests {
             &path,
             Artifact::LineInFile {
                 path: "/etc/caddy/Caddyfile".into(),
-                line: "import /etc/caddy/serveros.d/*.caddy".into(),
+                line: "import /etc/caddy/imperium.d/*.caddy".into(),
             },
         )
         .unwrap();
@@ -268,12 +268,12 @@ mod tests {
     fn removes_only_the_line_it_added() {
         let dir = tempfile::tempdir().unwrap();
         let caddyfile = dir.path().join("Caddyfile");
-        std::fs::write(&caddyfile, "example.com {\n}\n\n# Added by ServerOS: per-service sites live in serveros.d.\nimport /etc/caddy/serveros.d/*.caddy\n").unwrap();
+        std::fs::write(&caddyfile, "example.com {\n}\n\n# Added by Imperium: per-service sites live in imperium.d.\nimport /etc/caddy/imperium.d/*.caddy\n").unwrap();
 
         let result = remove_artifact(
             &Artifact::LineInFile {
                 path: caddyfile.clone(),
-                line: "import /etc/caddy/serveros.d/*.caddy".into(),
+                line: "import /etc/caddy/imperium.d/*.caddy".into(),
             },
             &|_, _| true,
         );

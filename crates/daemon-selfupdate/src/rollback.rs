@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     fn guard(dir: &Path) -> RollbackGuard {
-        let binary = dir.join("serverosd");
+        let binary = dir.join("imperiumd");
         std::fs::write(&binary, b"new").unwrap();
         std::fs::write(binary.with_extension("previous"), b"old").unwrap();
         RollbackGuard {
