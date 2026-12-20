@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
-use crate::model::{InstallSpec, StopMethod};
+use crate::model::{
+    EggRuntime, InstallSpec, Limits, PortBinding, ServerSpec, StopMethod, StopSpec,
+};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -181,6 +184,111 @@ impl Egg {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct FromEgg {
+    #[serde(default = "Uuid::new_v4")]
+    pub uuid: Uuid,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub ports: Vec<PortBinding>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub skip_install: bool,
+}
+
+impl Egg {
+    pub fn server(&self, request: FromEgg) -> Result<ServerSpec> {
+        let env = self.environment(&request.variables)?;
+        let spec = ServerSpec {
+            uuid: request.uuid,
+            name: if request.name.is_empty() {
+                self.name.clone()
+            } else {
+                request.name
+            },
+            image: self.image(request.image.as_deref())?,
+            startup: self.startup.clone(),
+            env,
+            limits: request.limits,
+            ports: request.ports,
+            stop: StopSpec {
+                method: self.stop.clone(),
+                ..StopSpec::default()
+            },
+            install: if request.skip_install {
+                None
+            } else {
+                self.install.clone()
+            },
+            egg: Some(EggRuntime {
+                name: self.name.clone(),
+                done: self.done.clone(),
+                strip_ansi: false,
+                config_files: self.config_files.clone(),
+                file_denylist: self.file_denylist.clone(),
+                features: self.features.clone(),
+                user: request.user,
+            }),
+        };
+        spec.validate().map_err(Error::Invalid)?;
+        Ok(spec)
+    }
+}
+
+pub fn context(spec: &ServerSpec) -> crate::configfiles::Context {
+    use crate::configfiles::{
+        Allocations, Build, Container, Context, DefaultAllocation, EggRef, Meta,
+    };
+    let environment = spec
+        .variables()
+        .into_iter()
+        .map(|(k, v)| (k.into(), Value::String(v)))
+        .collect();
+    Context {
+        uuid: spec.uuid,
+        invocation: spec.rendered_startup().into(),
+        meta: Meta {
+            name: spec.name.as_str().into(),
+            description: Default::default(),
+        },
+        container: Container {
+            image: spec.image.as_str().into(),
+        },
+        egg: EggRef {
+            id: spec
+                .egg
+                .as_ref()
+                .map(|e| e.name.as_str())
+                .unwrap_or_default()
+                .into(),
+        },
+        allocations: Allocations {
+            force_outgoing_ip: false,
+            default: spec.ports.first().map(|p| DefaultAllocation {
+                ip: p.ip.as_str().into(),
+                port: p.port,
+            }),
+        },
+        build: Build {
+            memory_limit: spec.limits.memory_mb as i64,
+            cpu_limit: spec.limits.cpu_percent as i64,
+            disk_space: spec.limits.disk_mb,
+            ..Build::default()
+        },
+        environment,
+        interface: "172.18.0.1".into(),
+        ..Context::default()
+    }
+}
+
 pub fn stop_method(stop: &str) -> StopMethod {
     match stop {
         "^C" | "^c" => StopMethod::Signal("SIGINT".into()),
@@ -285,6 +393,28 @@ mod tests {
         assert_eq!(egg.stop, StopMethod::Signal("SIGINT".into()));
         assert_eq!(egg.done.len(), 2);
         assert!(egg.install.is_none());
+    }
+
+    #[test]
+    fn builds_a_server_from_an_egg() {
+        let egg = Egg::parse(PAPER).unwrap();
+        let request: FromEgg = serde_json::from_value(serde_json::json!({
+            "image": "Java 17",
+            "variables": {"MINECRAFT_VERSION": "1.21.4"},
+            "limits": {"memory_mb": 2048},
+            "ports": [{"port": 25565}]
+        }))
+        .unwrap();
+        let spec = egg.server(request).unwrap();
+        assert_eq!(spec.image, "ghcr.io/pterodactyl/yolks:java_17");
+        assert_eq!(spec.env["MINECRAFT_VERSION"], "1.21.4");
+        assert_eq!(spec.env["SERVER_JARFILE"], "server.jar");
+        assert_eq!(spec.rendered_startup(), "java -jar server.jar");
+        let runtime = spec.egg.as_ref().unwrap();
+        assert_eq!(runtime.done, vec![")! For help, type ".to_string()]);
+        let context = context(&spec);
+        assert_eq!(context.allocations.default.unwrap().port, 25565);
+        assert_eq!(context.build.memory_limit, 2048);
     }
 
     #[test]
