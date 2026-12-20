@@ -1,0 +1,329 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use daemon_protocol::StreamFrame;
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::console::{Console, Event};
+use crate::model::{PowerAction, ServerSpec, ServerState, StopMethod};
+use crate::runtime::Runtime;
+use crate::server::Server;
+use crate::store::Store;
+use crate::{stats, Error, Result};
+
+const KILL_WAIT: Duration = Duration::from_secs(15);
+
+pub struct Manager {
+    pub store: Store,
+    pub runtime: Runtime,
+    servers: RwLock<HashMap<Uuid, Arc<Server>>>,
+    frames: Option<mpsc::Sender<StreamFrame>>,
+}
+
+impl Manager {
+    pub fn new(
+        store: Store,
+        runtime: Runtime,
+        frames: Option<mpsc::Sender<StreamFrame>>,
+    ) -> Arc<Self> {
+        Arc::new(Manager {
+            store,
+            runtime,
+            servers: RwLock::default(),
+            frames,
+        })
+    }
+
+    pub async fn load(self: &Arc<Self>) -> Result<usize> {
+        let specs = self.store.all()?;
+        let count = specs.len();
+        for spec in specs {
+            let server = self.insert(spec);
+            if let Err(e) = self.reattach(&server).await {
+                warn!(server = %server.uuid, error = %e, "could not pick the server back up");
+            }
+        }
+        Ok(count)
+    }
+
+    fn insert(&self, spec: ServerSpec) -> Arc<Server> {
+        let console = Console::new(spec.uuid, self.frames.clone());
+        let server = Arc::new(Server::new(spec, console));
+        self.servers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(server.uuid, Arc::clone(&server));
+        server
+    }
+
+    pub fn list(&self) -> Vec<Arc<Server>> {
+        let mut all: Vec<_> = self
+            .servers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        all.sort_by_key(|s| s.uuid);
+        all
+    }
+
+    pub fn get(&self, uuid: Uuid) -> Result<Arc<Server>> {
+        self.servers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&uuid)
+            .cloned()
+            .ok_or(Error::NotFound(uuid))
+    }
+
+    pub async fn create(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
+        spec.validate().map_err(Error::Invalid)?;
+        if self.get(spec.uuid).is_ok() {
+            return Err(Error::Conflict(format!(
+                "server {} already exists",
+                spec.uuid
+            )));
+        }
+        self.store.save(&spec)?;
+        Ok(self.insert(spec))
+    }
+
+    pub async fn update(&self, spec: ServerSpec) -> Result<Arc<Server>> {
+        spec.validate().map_err(Error::Invalid)?;
+        let server = self.get(spec.uuid)?;
+        self.store.save(&spec)?;
+        server.set_spec(spec);
+        Ok(server)
+    }
+
+    pub async fn delete(&self, uuid: Uuid) -> Result<()> {
+        let server = self.get(uuid)?;
+        let _power = server.power.lock().await;
+        server.set_state(ServerState::Stopping);
+        let spec = server.spec();
+        self.runtime.remove(&spec.container_name()).await?;
+        self.store.remove(uuid, true)?;
+        self.servers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&uuid);
+        server.set_state(ServerState::Offline);
+        Ok(())
+    }
+
+    pub async fn power(self: &Arc<Self>, uuid: Uuid, action: PowerAction) -> Result<()> {
+        let server = self.get(uuid)?;
+        match action {
+            PowerAction::Start => self.start(&server).await,
+            PowerAction::Stop => self.stop(&server).await,
+            PowerAction::Kill => self.kill(&server).await,
+            PowerAction::Restart => {
+                self.stop(&server).await?;
+                self.start(&server).await
+            }
+        }
+    }
+
+    pub async fn send_command(&self, uuid: Uuid, command: &str) -> Result<()> {
+        let server = self.get(uuid)?;
+        if !matches!(server.state(), ServerState::Running | ServerState::Starting) {
+            return Err(Error::Conflict("the server isn't running".into()));
+        }
+        server.write_stdin(command).await
+    }
+
+    async fn start(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
+        let _power = server.power.lock().await;
+        let state = server.state();
+        if state.is_up() {
+            return Err(Error::Conflict("the server is already running".into()));
+        }
+        server.set_state(ServerState::Starting);
+        if let Err(e) = self.boot(server).await {
+            server
+                .console
+                .emit(Event::Daemon(format!("could not start: {e}")));
+            server.set_state(ServerState::Offline);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn boot(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
+        let spec = server.spec();
+        server.console.emit(Event::Daemon(format!(
+            "pulling {} if it isn't here yet",
+            spec.image
+        )));
+        self.runtime.ensure_image(&spec.image).await?;
+        let volume = self.store.volume(spec.uuid);
+        std::fs::create_dir_all(&volume)?;
+        let name = self.runtime.recreate(&spec, &volume).await?;
+        self.follow(server, &name, false).await?;
+        self.runtime.start(&name).await?;
+        server.set_state(ServerState::Running);
+        self.watch(server, name);
+        Ok(())
+    }
+
+    async fn reattach(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
+        let name = server.spec().container_name();
+        let Some(running) = self.runtime.inspect(&name).await? else {
+            return Ok(());
+        };
+        if !running.running {
+            return Ok(());
+        }
+        self.follow(server, &name, false).await?;
+        server.set_state(ServerState::Running);
+        self.watch(server, name);
+        info!(server = %server.uuid, "picked up a running server");
+        Ok(())
+    }
+
+    async fn follow(&self, server: &Arc<Server>, name: &str, logs: bool) -> Result<()> {
+        let attached = self.runtime.attach(name, logs).await?;
+        server.set_stdin(Some(attached.input)).await;
+        let target = Arc::clone(server);
+        let mut output = attached.output;
+        tokio::spawn(async move {
+            while let Some(Ok(chunk)) = output.next().await {
+                target.console.push_bytes(&chunk.into_bytes());
+            }
+            target.console.flush();
+        });
+        Ok(())
+    }
+
+    fn watch(self: &Arc<Self>, server: &Arc<Server>, name: String) {
+        let manager = Arc::clone(self);
+        let target = Arc::clone(server);
+        let stats_name = name.clone();
+        tokio::spawn(async move {
+            let code = manager.runtime.wait(&name).await;
+            target.set_stdin(None).await;
+            let oom = matches!(manager.runtime.inspect(&name).await, Ok(Some(r)) if r.oom_killed);
+            let next = match (target.state(), &code) {
+                (ServerState::Stopping, _) => ServerState::Offline,
+                (_, Ok(0)) if !oom => ServerState::Offline,
+                _ => ServerState::Crashed,
+            };
+            if next == ServerState::Crashed {
+                let why = match code {
+                    Ok(code) if oom => {
+                        format!("the server ran out of memory and stopped (exit code {code})")
+                    }
+                    Ok(code) => format!("the server stopped on its own with exit code {code}"),
+                    Err(e) => format!("lost track of the server: {e}"),
+                };
+                target.console.emit(Event::Daemon(why));
+            }
+            target.set_state(next);
+        });
+
+        let manager = Arc::clone(self);
+        let target = Arc::clone(server);
+        tokio::spawn(async move {
+            manager.sample_stats(&target, &stats_name).await;
+        });
+    }
+
+    async fn sample_stats(&self, server: &Arc<Server>, name: &str) {
+        let mut samples = Box::pin(self.runtime.stats(name));
+        let mut last_cpu: Option<bollard::models::ContainerCpuStats> = None;
+        let mut disk = 0u64;
+        let mut n = 0u64;
+        while let Some(Ok(mut raw)) = samples.next().await {
+            if !server.state().is_up() {
+                break;
+            }
+            let pre_empty = raw
+                .precpu_stats
+                .as_ref()
+                .and_then(|c| c.system_cpu_usage)
+                .unwrap_or(0)
+                == 0;
+            if pre_empty {
+                raw.precpu_stats = last_cpu.take();
+            }
+            last_cpu = raw.cpu_stats.clone();
+            if n.is_multiple_of(10) {
+                let store = self.store.clone();
+                let uuid = server.uuid;
+                disk = tokio::task::spawn_blocking(move || store.disk_usage(uuid))
+                    .await
+                    .unwrap_or(disk);
+            }
+            n += 1;
+            let mut sample = stats::from_docker(&raw);
+            sample.disk_bytes = disk;
+            server.set_stats(sample);
+        }
+    }
+
+    async fn stop(&self, server: &Arc<Server>) -> Result<()> {
+        let _power = server.power.lock().await;
+        if !server.state().is_up() {
+            return Ok(());
+        }
+        let spec = server.spec();
+        let name = spec.container_name();
+        server.set_state(ServerState::Stopping);
+        match &spec.stop.method {
+            StopMethod::Command(command) => {
+                if server.write_stdin(command).await.is_err() {
+                    self.runtime.signal(&name, "SIGTERM").await?;
+                }
+            }
+            StopMethod::Signal(signal) => self.runtime.signal(&name, signal).await?,
+        }
+        let mut state = server.watch_state();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(spec.stop.timeout_secs.max(1)),
+            state.wait_for(|s| !s.is_up()),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+        if !stopped {
+            server.console.emit(Event::Daemon(format!(
+                "the server didn't stop within {}s, so it was killed",
+                spec.stop.timeout_secs
+            )));
+            self.runtime.signal(&name, "SIGKILL").await?;
+            self.wait_down(server).await?;
+        }
+        Ok(())
+    }
+
+    async fn kill(&self, server: &Arc<Server>) -> Result<()> {
+        let _power = server.power.lock().await;
+        if !server.state().is_up() {
+            return Ok(());
+        }
+        server.set_state(ServerState::Stopping);
+        self.runtime
+            .signal(&server.spec().container_name(), "SIGKILL")
+            .await?;
+        self.wait_down(server).await
+    }
+
+    async fn wait_down(&self, server: &Arc<Server>) -> Result<()> {
+        let mut state = server.watch_state();
+        tokio::time::timeout(KILL_WAIT, state.wait_for(|s| !s.is_up()))
+            .await
+            .map_err(|_| Error::Runtime("the server is still running after being killed".into()))?
+            .map_err(|_| Error::Runtime("lost track of the server".into()))?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        for server in self.list() {
+            server.set_stdin(None).await;
+        }
+    }
+}
