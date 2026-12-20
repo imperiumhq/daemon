@@ -859,9 +859,9 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let binary = exe
             .ancestors()
-            .map(|a| a.join("serverosd"))
+            .map(|a| a.join("imperiumd"))
             .find(|c| c.is_file())
-            .expect("build serverosd first");
+            .expect("build imperiumd first");
         let target = binary.parent().unwrap().to_path_buf();
         let jobs_dir = target.join("agent-run-test-jobs");
         std::fs::create_dir_all(&jobs_dir).unwrap();

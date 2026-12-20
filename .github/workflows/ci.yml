@@ -39,8 +39,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --no-run
-      # The agent run test starts the serverosd built next to it.
-      - run: cargo build -p serverosd
+      # The agent run test starts the imperiumd built next to it.
+      - run: cargo build -p imperiumd
       - run: sudo -E env "PATH=$PATH" cargo test --workspace -- --include-ignored
 
   # A scaled app's site, in every mode, loaded in real nginx, Apache,
@@ -80,11 +80,11 @@ jobs:
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-zigbuild
-      - run: cargo "$CARGO_COMMAND" --release --target "$TARGET" -p serverosd
+      - run: cargo "$CARGO_COMMAND" --release --target "$TARGET" -p imperiumd
         env:
           CARGO_COMMAND: ${{ matrix.target == 'aarch64-unknown-linux-musl' && 'zigbuild' || 'build' }}
           TARGET: ${{ matrix.target }}
-      - run: file "target/$TARGET/release/serverosd" | grep -qE 'statically linked|static-pie linked'
+      - run: file "target/$TARGET/release/imperiumd" | grep -qE 'statically linked|static-pie linked'
         env:
           TARGET: ${{ matrix.target }}
 

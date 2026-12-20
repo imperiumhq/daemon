@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/serverosd",
+    "crates/imperiumd",
     "crates/daemon-core",
     "crates/daemon-protocol",
     "crates/daemon-audit",

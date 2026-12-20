@@ -56,11 +56,11 @@ release:
 	@mkdir -p dist
 	@for t in $(TARGETS); do \
 		echo "building $$t"; \
-		SERVEROS_TARGET=$$t cargo zigbuild --release --target $$t -p serverosd || exit 1; \
+		SERVEROS_TARGET=$$t cargo zigbuild --release --target $$t -p imperiumd || exit 1; \
 		arch=$$(echo $$t | sed -e 's/x86_64.*/amd64/' -e 's/aarch64.*/arm64/'); \
-		cp target/$$t/release/serverosd dist/serverosd-$(VERSION)-linux-$$arch; \
+		cp target/$$t/release/imperiumd dist/imperiumd-$(VERSION)-linux-$$arch; \
 	done
-	@cd dist && sha256sum serverosd-$(VERSION)-linux-* > SHA256SUMS && cat SHA256SUMS
+	@cd dist && sha256sum imperiumd-$(VERSION)-linux-* > SHA256SUMS && cat SHA256SUMS
 
 ## The gateway binary for the current host (release profile).
 gateway:

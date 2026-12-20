@@ -11,7 +11,7 @@ use daemon_core::error_reports;
 use daemon_core::{BuildInfo, Paths};
 
 #[derive(Parser)]
-#[command(name = "serverosd", version = BuildInfo::current().version, about = "The ServerOS daemon")]
+#[command(name = "imperiumd", version = BuildInfo::current().version, about = "The ImperiumHQ daemon")]
 struct Cli {
     #[arg(long, global = true, hide = true)]
     root: Option<PathBuf>,
@@ -91,7 +91,7 @@ fn main() {
     // read and no reports to send.
     if let Command::EgressProxy { listen, allow } = &cli.command {
         if let Err(e) = egress::run(listen, allow) {
-            eprintln!("serverosd egress-proxy: {e:#}");
+            eprintln!("imperiumd egress-proxy: {e:#}");
             std::process::exit(1);
         }
         return;
@@ -105,7 +105,7 @@ fn main() {
     // Started even when daemon.toml has reports off, so the panel can
     // switch them on later; nothing leaves until then.
     let reports =
-        error_reports::init_switchable("serverosd", BuildInfo::current().version, &file, &tags);
+        error_reports::init_switchable("imperiumd", BuildInfo::current().version, &file, &tags);
     let is_run = matches!(cli.command, Command::Run);
 
     let result = match cli.command {
@@ -136,9 +136,9 @@ fn main() {
         // The daemon stopping on an error is worth a report; a CLI command
         // refusing (not root, not enrolled) is not.
         if is_run {
-            error_reports::capture_error(&format!("serverosd run stopped: {e:#}"));
+            error_reports::capture_error(&format!("imperiumd run stopped: {e:#}"));
         }
-        eprintln!("serverosd: {e:#}");
+        eprintln!("imperiumd: {e:#}");
         error_reports::flush(std::time::Duration::from_secs(2));
         std::process::exit(1);
     }
@@ -158,7 +158,7 @@ fn sentry_test(decision: &error_reports::Decision, on: bool) -> anyhow::Result<(
         error_reports::Decision::On { .. } => {}
     }
 
-    let id = error_reports::capture_error("serverosd debug sentry-test: this is a test error");
+    let id = error_reports::capture_error("imperiumd debug sentry-test: this is a test error");
     let flushed = error_reports::flush(std::time::Duration::from_secs(10));
     let outcome = error_reports::last_delivery().unwrap_or_else(|| "nothing sent".into());
 

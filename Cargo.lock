@@ -1190,6 +1190,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperiumd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "daemon-audit",
+ "daemon-backup",
+ "daemon-capability",
+ "daemon-core",
+ "daemon-deploy",
+ "daemon-files",
+ "daemon-http",
+ "daemon-identity",
+ "daemon-import",
+ "daemon-inventory",
+ "daemon-jobs",
+ "daemon-machine-clone",
+ "daemon-network",
+ "daemon-protocol",
+ "daemon-selfupdate",
+ "daemon-services",
+ "daemon-state",
+ "daemon-streams",
+ "daemon-supervisor",
+ "daemon-telemetry",
+ "daemon-transport",
+ "daemon-uninstall",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2078,46 +2118,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "serverosd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "daemon-audit",
- "daemon-backup",
- "daemon-capability",
- "daemon-core",
- "daemon-deploy",
- "daemon-files",
- "daemon-http",
- "daemon-identity",
- "daemon-import",
- "daemon-inventory",
- "daemon-jobs",
- "daemon-machine-clone",
- "daemon-network",
- "daemon-protocol",
- "daemon-selfupdate",
- "daemon-services",
- "daemon-state",
- "daemon-streams",
- "daemon-supervisor",
- "daemon-telemetry",
- "daemon-transport",
- "daemon-uninstall",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
