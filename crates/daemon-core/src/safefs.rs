@@ -501,7 +501,7 @@ impl Dir {
         single(name)?;
         let mut temp = OsString::from(".");
         temp.push(name);
-        temp.push(".serveros-tmp");
+        temp.push(".imperium-tmp");
 
         match self.remove_file(&temp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

@@ -1,4 +1,4 @@
-//! Crash and error reports, sent to ServerOS's Sentry so we hear about
+//! Crash and error reports, sent to Imperium's Sentry so we hear about
 //! bugs before customers have to tell us.
 //!
 //! - The address (DSN) is baked in at build time from `IMPERIUM_SENTRY_DSN`,
@@ -200,7 +200,7 @@ impl Guard {
     }
 }
 
-/// Starts reporting for `program` (`serverosd`, `serveros-gateway`) when
+/// Starts reporting for `program` (`imperiumd`, `imperium-gateway`) when
 /// the decision is on; does nothing at all otherwise.
 pub fn init(program: &str, version: &str, decision: &Decision, tags: &[(&str, &str)]) -> Guard {
     let Decision::On { dsn } = decision else {
@@ -306,7 +306,7 @@ where
         .and_then(BreadcrumbLayer::new().with_filter(LevelFilter::WARN))
 }
 
-/// How the last report went, for `serverosd debug sentry-test`.
+/// How the last report went, for `imperiumd debug sentry-test`.
 pub fn last_delivery() -> Option<String> {
     LAST_DELIVERY
         .lock()

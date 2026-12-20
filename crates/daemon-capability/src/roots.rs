@@ -59,7 +59,7 @@ const SYSTEM_ROOTS: &[&str] = &[
     "/var/lib/docker/containers",
 ];
 
-/// Whether a folder a container mounts may become a place ServerOS opens:
+/// Whether a folder a container mounts may become a place Imperium opens:
 /// not the root, not a system location or anything inside one, and not a
 /// parent of one (mounting /var would otherwise open /var/run).
 pub fn mountable_root(path: &Path) -> bool {
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn container_mounts_can_be_opened_but_never_system_locations() {
-        assert!(mountable_root(Path::new("/var/lib/serveros/volumes/8f2c")));
+        assert!(mountable_root(Path::new("/var/lib/imperium/volumes/8f2c")));
         assert!(mountable_root(Path::new(
             "/var/lib/docker/volumes/shop_data/_data"
         )));

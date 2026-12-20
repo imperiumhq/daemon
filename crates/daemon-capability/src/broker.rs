@@ -257,14 +257,14 @@ mod tests {
         let audit = Arc::new(AuditLog::open(&dir.join("actions.log")).unwrap());
         let mut state = BrokerState::default();
         state.roots.add(PathBuf::from("/srv/app"));
-        state.created.services.push("serveros-app".into());
+        state.created.services.push("imperium-app".into());
 
         Broker::new(audit, state)
     }
 
     fn request(op: Operation, confirmed: bool) -> Request {
         Request {
-            actor: Actor::user("dylan@serveros.com"),
+            actor: Actor::user("admin@example.com"),
             operation: op,
             confirmed,
         }
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_serveros_created_are_readable_by_serveros() {
+    fn keys_imperium_created_are_readable_by_imperium() {
         let dir = tempfile::tempdir().unwrap();
         let broker = broker(dir.path());
         broker.add_root(PathBuf::from("/etc/letsencrypt"));
@@ -456,7 +456,7 @@ mod tests {
         let broker = broker(dir.path());
 
         assert!(broker
-            .authorize(request(remove("serveros-app"), true))
+            .authorize(request(remove("imperium-app"), true))
             .is_ok());
     }
 
@@ -552,12 +552,12 @@ mod tests {
     fn ssh_keys_only_for_managed_users() {
         let dir = tempfile::tempdir().unwrap();
         let broker = broker(dir.path());
-        broker.record_created_user("serveros".into());
+        broker.record_created_user("imperium".into());
 
         assert!(broker
             .authorize(request(
                 Operation::Machine(MachineOp::ManageSshKeys {
-                    user: "serveros".into()
+                    user: "imperium".into()
                 }),
                 true
             ))
