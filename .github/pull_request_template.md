@@ -12,6 +12,5 @@
 
 - [ ] It's one focused change, ideally under 500 lines.
 - [ ] I added or updated tests.
-- [ ] I've read every line, including anything an AI tool wrote, and I can explain it ([AI_POLICY.md](https://github.com/serveroshq/panel/blob/main/AI_POLICY.md)).
-- [ ] If AI wrote a large part of this, I've said so above.
+- [ ] I've read every line and I can explain it.
 - [ ] No secrets, keys or private data are in the diff.
