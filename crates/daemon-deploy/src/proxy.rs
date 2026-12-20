@@ -10,15 +10,15 @@ use crate::site_options::{self, SiteOptions, MAINTENANCE_PORT, SITES_DIR};
 use crate::traffic::{self, APACHE_LOG_FORMAT, TRAEFIK_LOG, TRAFFIC_LOG_DIR};
 
 pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
-pub const INCLUDE_DIR: &str = "/etc/caddy/serveros.d";
-const CADDY_IMPORT_LINE: &str = "import /etc/caddy/serveros.d/*.caddy";
+pub const INCLUDE_DIR: &str = "/etc/caddy/imperium.d";
+const CADDY_IMPORT_LINE: &str = "import /etc/caddy/imperium.d/*.caddy";
 
 /// Marks the include dir as behind a tunnel (Cloudflare's, say): the edge
 /// does HTTPS, so sites are served over plain HTTP. A dotfile without the
 /// `.caddy` extension, so the import never picks it up.
 const PLAIN_HTTP_MARKER: &str = ".plain-http";
 
-const MANAGED_HEADER: &str = "# Managed by ServerOS.";
+const MANAGED_HEADER: &str = "# Managed by Imperium.";
 
 /// Marks traffic as on for every site here, beside the site switches.
 const TRAFFIC_MARKER: &str = ".traffic";
@@ -52,21 +52,21 @@ systemctl enable --now caddy
 
 fn fresh_caddyfile() -> String {
     format!(
-        "# Installed by ServerOS. Per-service sites live in serveros.d; Caddy\n# gets and renews their certificates on its own.\n{CADDY_IMPORT_LINE}\n"
+        "# Installed by Imperium. Per-service sites live in imperium.d; Caddy\n# gets and renews their certificates on its own.\n{CADDY_IMPORT_LINE}\n"
     )
 }
 
 pub const NGINX_CONF: &str = "/etc/nginx/nginx.conf";
-pub const NGINX_INCLUDE_DIR: &str = "/etc/nginx/serveros.d";
-const NGINX_INCLUDE_LINE: &str = "include /etc/nginx/serveros.d/*.conf;";
+pub const NGINX_INCLUDE_DIR: &str = "/etc/nginx/imperium.d";
+const NGINX_INCLUDE_LINE: &str = "include /etc/nginx/imperium.d/*.conf;";
 /// Settings every nginx site of ours shares. Sorts before any site file,
 /// since nginx wants a variable defined before a server block uses it.
-const NGINX_SHARED_FILE: &str = "00-serveros.conf";
-const NGINX_SHARED: &str = "# Written by ServerOS: settings the sites in serveros.d share.\nmap $http_upgrade $serveros_connection_upgrade {\n    default upgrade;\n    ''      close;\n}\n\n# The access log sites write when traffic is on (unused until then).\nlog_format serveros_traffic escape=json '{\"t\":$msec,\"host\":\"$host\",\"ip\":\"$remote_addr\",\"uri\":\"$request_uri\",\"status\":$status,\"bytes\":$body_bytes_sent,\"time\":$request_time,\"referer\":\"$http_referer\",\"ua\":\"$http_user_agent\"}';\n";
+const NGINX_SHARED_FILE: &str = "00-imperium.conf";
+const NGINX_SHARED: &str = "# Written by Imperium: settings the sites in imperium.d share.\nmap $http_upgrade $imperium_connection_upgrade {\n    default upgrade;\n    ''      close;\n}\n\n# The access log sites write when traffic is on (unused until then).\nlog_format imperium_traffic escape=json '{\"t\":$msec,\"host\":\"$host\",\"ip\":\"$remote_addr\",\"uri\":\"$request_uri\",\"status\":$status,\"bytes\":$body_bytes_sent,\"time\":$request_time,\"referer\":\"$http_referer\",\"ua\":\"$http_user_agent\"}';\n";
 
 pub const APACHE_CONF: &str = "/etc/apache2/apache2.conf";
-pub const APACHE_INCLUDE_DIR: &str = "/etc/apache2/serveros.d";
-const APACHE_INCLUDE_LINE: &str = "IncludeOptional /etc/apache2/serveros.d/*.conf";
+pub const APACHE_INCLUDE_DIR: &str = "/etc/apache2/imperium.d";
+const APACHE_INCLUDE_LINE: &str = "IncludeOptional /etc/apache2/imperium.d/*.conf";
 const APACHE_MODULES: [&str; 6] = [
     "proxy",
     "proxy_http",
@@ -79,21 +79,21 @@ const APACHE_MODULES: [&str; 6] = [
 const APACHE_BALANCER_MODULES: [&str; 3] = ["proxy_balancer", "lbmethod_byrequests", "slotmem_shm"];
 
 pub const TRAEFIK_CONF: &str = "/etc/traefik/traefik.toml";
-pub const TRAEFIK_INCLUDE_DIR: &str = "/etc/traefik/serveros.d";
+pub const TRAEFIK_INCLUDE_DIR: &str = "/etc/traefik/imperium.d";
 /// The certificate resolver Traefik sites of ours ask for certificates.
-const TRAEFIK_RESOLVER: &str = "serveros";
+const TRAEFIK_RESOLVER: &str = "imperium";
 const TRAEFIK_OTHER_CONFIGS: [&str; 2] = ["/etc/traefik/traefik.yml", "/etc/traefik/traefik.yaml"];
 
 /// Where certbot answers Let's Encrypt's HTTP challenge for nginx and
 /// Apache sites, and where their certificates end up.
-/// Outside /var/lib/serveros, which only root may enter: nginx and Apache
+/// Outside /var/lib/imperium, which only root may enter: nginx and Apache
 /// run as www-data and have to read the challenge files.
-pub const ACME_WEBROOT: &str = "/var/lib/serveros-acme";
+pub const ACME_WEBROOT: &str = "/var/lib/imperium-acme";
 pub const LETSENCRYPT_LIVE: &str = "/etc/letsencrypt/live";
 
 /// A line in every site file we write, so any proxy can read the site back
 /// (to move it to another proxy, or switch it to plain HTTP).
-const SITE_META: &str = "# ServerOS site:";
+const SITE_META: &str = "# Imperium site:";
 
 /// How long a proxy has to stay up after a switch before the old one is
 /// let go.
@@ -134,7 +134,7 @@ systemctl reload apache2
 /// Traefik isn't in Debian's or Ubuntu's archives: the latest v3 release
 /// from GitHub, checked against its published checksums, run as its own
 /// user with only the right to bind ports 80 and 443. Started once
-/// ServerOS has written its config.
+/// Imperium has written its config.
 const TRAEFIK_INSTALL_SCRIPT: &str = r#"set -eu
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -158,10 +158,10 @@ tar -xzf "$tmp/$file" -C "$tmp" traefik
 install -m 0755 "$tmp/traefik" /usr/local/bin/traefik
 id traefik >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin traefik
 install -d -o traefik -g traefik -m 0750 /var/lib/traefik
-install -d -m 0755 /etc/traefik /etc/traefik/serveros.d
+install -d -m 0755 /etc/traefik /etc/traefik/imperium.d
 cat > /etc/systemd/system/traefik.service <<'UNIT'
 [Unit]
-Description=Traefik (installed by ServerOS)
+Description=Traefik (installed by Imperium)
 After=network-online.target
 Wants=network-online.target
 
@@ -184,7 +184,7 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
 fi
 "#;
 
-/// The Traefik config ServerOS writes when it installs Traefik: listening
+/// The Traefik config Imperium writes when it installs Traefik: listening
 /// on every address, or only on `address` (proxy_address) when one is set.
 fn fresh_traefik_config(address: Option<IpAddr>) -> String {
     let [web, websecure] = [80, 443].map(|port| match address {
@@ -192,12 +192,12 @@ fn fresh_traefik_config(address: Option<IpAddr>) -> String {
         None => format!(":{port}"),
     });
     format!(
-        "# Installed by ServerOS. Per-service sites live in serveros.d; Traefik\n# gets and renews their certificates on its own.\n[entryPoints.web]\n  address = \"{web}\"\n\n[entryPoints.websecure]\n  address = \"{websecure}\"\n\n[certificatesResolvers.{TRAEFIK_RESOLVER}.acme]\n  storage = \"/var/lib/traefik/acme.json\"\n  [certificatesResolvers.{TRAEFIK_RESOLVER}.acme.httpChallenge]\n    entryPoint = \"web\"\n\n[providers.file]\n  directory = \"{TRAEFIK_INCLUDE_DIR}\"\n  watch = true\n"
+        "# Installed by Imperium. Per-service sites live in imperium.d; Traefik\n# gets and renews their certificates on its own.\n[entryPoints.web]\n  address = \"{web}\"\n\n[entryPoints.websecure]\n  address = \"{websecure}\"\n\n[certificatesResolvers.{TRAEFIK_RESOLVER}.acme]\n  storage = \"/var/lib/traefik/acme.json\"\n  [certificatesResolvers.{TRAEFIK_RESOLVER}.acme.httpChallenge]\n    entryPoint = \"web\"\n\n[providers.file]\n  directory = \"{TRAEFIK_INCLUDE_DIR}\"\n  watch = true\n"
     )
 }
 
 /// Whether a Traefik config's entry points listen on `address`, ports 80
-/// and 443, as the one ServerOS writes with proxy_address does.
+/// and 443, as the one Imperium writes with proxy_address does.
 fn traefik_listens_on(config: &str, address: IpAddr) -> bool {
     [80, 443]
         .iter()
@@ -361,7 +361,7 @@ impl Switches {
     fn with_copies(mut self, stem: &str, copies: &[u16], remote: &[String]) -> Self {
         self.copies = copies.to_vec();
         self.remote = remote.to_vec();
-        self.upstream = format!("serveros-{stem}");
+        self.upstream = format!("imperium-{stem}");
         self
     }
 
@@ -763,7 +763,7 @@ fn caddy_body(switches: &Switches, upstream_port: u16, forwarded_https: bool) ->
     out
 }
 
-/// The first line of every Caddy site block ServerOS writes when sites
+/// The first line of every Caddy site block Imperium writes when sites
 /// listen on one address: Caddy then listens there only, and so does the
 /// HTTP to HTTPS redirect it adds. Nothing for every address.
 fn caddy_bind(switches: &Switches) -> String {
@@ -924,7 +924,7 @@ fn nginx_upstream(switches: &Switches, upstream_port: u16) -> String {
 
 fn nginx_proxy_to(target: &str, proto: &str) -> String {
     format!(
-        "        proxy_pass http://{target};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $serveros_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto {proto};\n        proxy_read_timeout 300s;\n"
+        "        proxy_pass http://{target};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $imperium_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto {proto};\n        proxy_read_timeout 300s;\n"
     )
 }
 
@@ -949,7 +949,7 @@ fn nginx_locations(switches: &Switches, upstream_port: u16, proto: &str, scheme:
     let mut out = String::new();
     if let Some(file) = &switches.access_log {
         out.push_str(&format!(
-            "    access_log {} serveros_traffic;\n",
+            "    access_log {} imperium_traffic;\n",
             file.display()
         ));
     }
@@ -978,7 +978,7 @@ fn nginx_locations(switches: &Switches, upstream_port: u16, proto: &str, scheme:
     out
 }
 
-const NGINX_ACME: &str = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/serveros-acme;\n        default_type text/plain;\n    }\n";
+const NGINX_ACME: &str = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/imperium-acme;\n        default_type text/plain;\n    }\n";
 
 /// The listen lines of an nginx server block: on every IPv4 and IPv6
 /// address, or on the one address sites are kept to (`[…]` around IPv6).
@@ -1098,7 +1098,7 @@ fn apache_proxy(upstream_port: u16, proto: &str) -> String {
     )
 }
 
-const APACHE_ACME: &str = "    Alias /.well-known/acme-challenge/ /var/lib/serveros-acme/.well-known/acme-challenge/\n    <Directory /var/lib/serveros-acme>\n        Require all granted\n    </Directory>\n    ProxyPass /.well-known/acme-challenge/ !\n";
+const APACHE_ACME: &str = "    Alias /.well-known/acme-challenge/ /var/lib/imperium-acme/.well-known/acme-challenge/\n    <Directory /var/lib/imperium-acme>\n        Require all granted\n    </Directory>\n    ProxyPass /.well-known/acme-challenge/ !\n";
 
 /// The first name a virtual host answers to and the rest. A host with only
 /// wildcards gets a name no one visits, since ServerName can't be one.
@@ -1114,7 +1114,7 @@ fn apache_names(stem: &str, names: &[&String]) -> String {
                 .collect::<Vec<_>>(),
         ),
         None => (
-            format!("{stem}.serveros.invalid"),
+            format!("{stem}.imperium.invalid"),
             names.iter().map(|n| n.as_str()).collect(),
         ),
     };
@@ -1307,7 +1307,7 @@ fn traefik_middleware_line(names: &[String]) -> String {
 }
 
 /// A Traefik dynamic config (TOML) for one app. Traefik gets and renews
-/// certificates for the plain names itself, through the `serveros`
+/// certificates for the plain names itself, through the `imperium`
 /// resolver, and redirects HTTP to HTTPS. Wildcards are plain HTTP, like
 /// with nginx and Apache. Rules are TOML literal strings, so a regex's
 /// backslashes stay as they are.
@@ -1335,7 +1335,7 @@ fn render_traefik_with(
 ) -> Result<String, Failure> {
     validate_domains(domains)?;
 
-    let id = format!("serveros-{stem}");
+    let id = format!("imperium-{stem}");
     let mut out = format!("{MANAGED_HEADER} Edits here are overwritten on the next deploy.\n");
     out.push_str(&meta_line(domains, upstream_port, switches));
     let all: Vec<&String> = domains.iter().collect();
@@ -1465,7 +1465,7 @@ fn render_http_only_with(
             ));
         }
         ProxyBackend::Traefik => {
-            let id = format!("serveros-{stem}");
+            let id = format!("imperium-{stem}");
             let (middlewares, defs) = traefik_middlewares(switches, &id, "http");
             out.push_str(&format!(
                 "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n{chain}  service = \"{id}\"\n{defs}\n[http.services.{id}.loadBalancer]\n{servers}",
@@ -1579,7 +1579,7 @@ impl Proxy {
     /// What proxy_address can't do for Apache and Traefik, which listen
     /// where their own config says, and where to set it instead. None
     /// when it applies (Caddy and nginx), when it isn't set, and for a
-    /// Traefik config ServerOS wrote with it.
+    /// Traefik config Imperium wrote with it.
     pub fn address_note(&self) -> Option<String> {
         let address = self.address?;
         let [web, websecure] = [80, 443].map(|port| SocketAddr::new(address, port));
@@ -1650,7 +1650,7 @@ impl Proxy {
         }
     }
 
-    /// The line ServerOS adds to the proxy's own config so it reads our
+    /// The line Imperium adds to the proxy's own config so it reads our
     /// sites, for the uninstaller to take out again. Traefik's config is
     /// ours whole, or the operator's.
     pub fn include_line(&self) -> Option<&'static str> {
@@ -1669,7 +1669,7 @@ impl Proxy {
     }
 
     fn cert_dir(&self, stem: &str) -> PathBuf {
-        self.cert_root.join(format!("serveros-{stem}"))
+        self.cert_root.join(format!("imperium-{stem}"))
     }
 
     fn has_cert(&self, stem: &str) -> bool {
@@ -1679,15 +1679,15 @@ impl Proxy {
     fn none_configured() -> Failure {
         Failure::new(
             "proxy",
-            "this machine uses an external proxy, so ServerOS does not change one",
+            "this machine uses an external proxy, so Imperium does not change one",
         )
         .with_next_step(
-            "Point your tunnel or proxy at the app's port. Pick Caddy, nginx, Apache or Traefik to have ServerOS serve the domain.",
+            "Point your tunnel or proxy at the app's port. Pick Caddy, nginx, Apache or Traefik to have Imperium serve the domain.",
         )
     }
 
     /// Ports 80 and 443 already taken by something that is not `backend`
-    /// and not `also` (the proxy a switch is moving off). ServerOS does
+    /// and not `also` (the proxy a switch is moving off). Imperium does
     /// not stop that program. No listener, or one whose process we cannot
     /// name, is not a conflict. With `address` (proxy_address), only a
     /// listener on that address or on every address is: another program
@@ -1726,7 +1726,7 @@ impl Proxy {
         }
 
         Some(format!(
-            "{}. ServerOS will not stop it",
+            "{}. Imperium will not stop it",
             held.join(", and ")
         ))
     }
@@ -1821,16 +1821,16 @@ impl Proxy {
         Ok(())
     }
 
-    /// Adds ServerOS's access log section to a Traefik config it wrote, or
+    /// Adds Imperium's access log section to a Traefik config it wrote, or
     /// takes it out. Returns the config as it was when that changed it.
     /// Traefik reads this config only when it starts.
     fn set_traefik_access_log(&self, on: bool) -> Result<Option<String>, Failure> {
         let before = std::fs::read_to_string(&self.main_config).unwrap_or_default();
-        if on && !before.starts_with("# Installed by ServerOS.") {
+        if on && !before.starts_with("# Installed by Imperium.") {
             return Err(Failure::new(
                 "traffic",
                 format!(
-                    "Traefik's config ({}) isn't one ServerOS wrote, so it can't add an access log to it",
+                    "Traefik's config ({}) isn't one Imperium wrote, so it can't add an access log to it",
                     self.main_config.display()
                 ),
             )
@@ -1853,7 +1853,7 @@ impl Proxy {
         Ok(Some(before))
     }
 
-    /// Turns traffic on or off for every site ServerOS runs here, rewriting
+    /// Turns traffic on or off for every site Imperium runs here, rewriting
     /// their site files at once (no redeploy). A site with traffic off is
     /// written exactly as before. Traefik keeps its access log in its own
     /// config, so it restarts (a second or so). If the proxy won't take
@@ -1883,7 +1883,7 @@ impl Proxy {
                 std::fs::create_dir_all(&self.sites_dir)?;
                 std::fs::write(
                     &marker,
-                    "Written by ServerOS: sites here write access logs for their traffic.\n",
+                    "Written by Imperium: sites here write access logs for their traffic.\n",
                 )
             } else {
                 match std::fs::remove_file(&marker) {
@@ -2072,7 +2072,7 @@ impl Proxy {
         switches.with_alias(&plain).into_iter().cloned().collect()
     }
 
-    /// Every site ServerOS wrote for this proxy, by file stem (the
+    /// Every site Imperium wrote for this proxy, by file stem (the
     /// service's name as it goes in a file name).
     pub fn our_sites(&self) -> Vec<(String, Site)> {
         let Ok(entries) = std::fs::read_dir(&self.include_dir) else {
@@ -2253,7 +2253,7 @@ impl Proxy {
 
         if self.backend == ProxyBackend::Traefik {
             let provider = self.ensure_traefik_provider()?;
-            // A Traefik ServerOS just installed or moved to gets its access
+            // A Traefik Imperium just installed or moved to gets its access
             // log before it first starts, when traffic is on.
             let logged =
                 self.traffic_on() && matches!(self.set_traefik_access_log(true), Ok(Some(_)));
@@ -2293,8 +2293,8 @@ impl Proxy {
         Ok(true)
     }
 
-    /// Traefik reads our sites through a file provider on serveros.d. A
-    /// Traefik ServerOS installed has that from the start; one set up by
+    /// Traefik reads our sites through a file provider on imperium.d. A
+    /// Traefik Imperium installed has that from the start; one set up by
     /// hand has to have it added, since Traefik allows only one file
     /// provider and its config isn't ours to rewrite.
     fn ensure_traefik_provider(&self) -> Result<bool, Failure> {
@@ -2313,10 +2313,10 @@ impl Proxy {
             }
             return Err(Failure::new(
                 "proxy",
-                format!("Traefik's config ({}) doesn't read ServerOS's sites", config.display()),
+                format!("Traefik's config ({}) doesn't read Imperium's sites", config.display()),
             )
             .with_next_step(format!(
-                "Point its file provider at {dir} (with watch on) and add a Let's Encrypt certificate resolver called {TRAEFIK_RESOLVER} on the web entry point, then deploy again. Or remove the config so ServerOS can write its own."
+                "Point its file provider at {dir} (with watch on) and add a Let's Encrypt certificate resolver called {TRAEFIK_RESOLVER} on the web entry point, then deploy again. Or remove the config so Imperium can write its own."
             )));
         }
 
@@ -2428,7 +2428,7 @@ impl Proxy {
         }
         if let Some(problem) = self.address_problem() {
             return Err(Failure::new("proxy", problem).with_next_step(
-                "Set proxy_address in /etc/serveros/daemon.toml to one of the machine's addresses (`ip -brief address` lists them), or take it out to listen on every address, then `systemctl restart serverosd`.",
+                "Set proxy_address in /etc/imperium/daemon.toml to one of the machine's addresses (`ip -brief address` lists them), or take it out to listen on every address, then `systemctl restart imperiumd`.",
             ));
         }
         let plain_http = self.plain_http();
@@ -2478,7 +2478,7 @@ impl Proxy {
                     .await;
             } else if !has_our_ask(&existing) {
                 progress
-                    .line("The Caddyfile already sets on_demand_tls: subdomain certificates follow its rules, not ServerOS's".to_string())
+                    .line("The Caddyfile already sets on_demand_tls: subdomain certificates follow its rules, not Imperium's".to_string())
                     .await;
             }
         }
@@ -2595,7 +2595,7 @@ impl Proxy {
         if !outcome.success() {
             progress
                 .line(format!(
-                    "{label} couldn't get a certificate for {} yet, usually because the domain doesn't point at this machine. It's on plain HTTP for now, and ServerOS tries again every 15 minutes.",
+                    "{label} couldn't get a certificate for {} yet, usually because the domain doesn't point at this machine. It's on plain HTTP for now, and Imperium tries again every 15 minutes.",
                     plain.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
                 ))
                 .await;
@@ -2630,7 +2630,7 @@ impl Proxy {
             .into_iter()
             .map(str::to_string)
             .collect();
-        args.push(format!("serveros-{stem}"));
+        args.push(format!("imperium-{stem}"));
         for name in names {
             args.push("-d".into());
             args.push(name.to_string());
@@ -2676,7 +2676,7 @@ impl Proxy {
         Ok(true)
     }
 
-    /// Rewrites the site files ServerOS wrote that this daemon would now
+    /// Rewrites the site files Imperium wrote that this daemon would now
     /// write differently (after an update changed how sites look, or
     /// proxy_address changed), and reloads the proxy. Puts them back if
     /// the proxy won't take them, and says why. A proxy that isn't running
@@ -2790,7 +2790,7 @@ impl Proxy {
     }
 
     /// Switches every site to plain HTTP (a tunnel in front does HTTPS) or
-    /// back to the proxy's own HTTPS, rewriting the site files ServerOS
+    /// back to the proxy's own HTTPS, rewriting the site files Imperium
     /// wrote and reloading the proxy. If the new config doesn't validate,
     /// the files and the mode are put back as they were.
     pub async fn set_plain_http(
@@ -2815,7 +2815,7 @@ impl Proxy {
             if on {
                 std::fs::write(
                     &marker,
-                    "Written by ServerOS: a tunnel in front of this machine does HTTPS, so sites here are plain HTTP.\n",
+                    "Written by Imperium: a tunnel in front of this machine does HTTPS, so sites here are plain HTTP.\n",
                 )
             } else {
                 match std::fs::remove_file(&marker) {
@@ -2872,7 +2872,7 @@ impl Proxy {
         self.reload(cancel, progress).await
     }
 
-    /// Every site file ServerOS wrote, as it reads now and as it would in
+    /// Every site file Imperium wrote, as it reads now and as it would in
     /// the given mode, for the ones that would change.
     fn rerendered(&self, plain_http: bool) -> Vec<(PathBuf, String, String)> {
         self.our_sites()
@@ -2888,7 +2888,7 @@ impl Proxy {
             .collect()
     }
 
-    /// Moves every site ServerOS serves on this machine to another proxy:
+    /// Moves every site Imperium serves on this machine to another proxy:
     /// stops this one (only one can have ports 80 and 443), installs the
     /// other if it needs to, writes each site for it and starts it. If
     /// anything fails on the way, this proxy is put back as it was.
@@ -2904,7 +2904,7 @@ impl Proxy {
         }
         if to == ProxyBackend::None {
             progress
-                .line("ServerOS will not install, configure or start a reverse proxy, and will not stop what is already serving ports 80 and 443.".to_string())
+                .line("Imperium will not install, configure or start a reverse proxy, and will not stop what is already serving ports 80 and 443.".to_string())
                 .await;
             let mut next = self.clone();
             next.backend = ProxyBackend::None;
@@ -2952,7 +2952,7 @@ impl Proxy {
             if self.plain_http() {
                 std::fs::write(
                     next.include_dir.join(PLAIN_HTTP_MARKER),
-                    "Written by ServerOS: a tunnel in front of this machine does HTTPS, so sites here are plain HTTP.\n",
+                    "Written by Imperium: a tunnel in front of this machine does HTTPS, so sites here are plain HTTP.\n",
                 )
                 .map_err(|e| Failure::new("proxy", format!("could not mark {} as behind a tunnel: {e}", next.include_dir.display())))?;
             }
@@ -3833,7 +3833,7 @@ fn add_on_demand_ask(existing: &str) -> Option<String> {
         return None;
     }
     let ours = format!(
-        "\t# Added by ServerOS: the daemon says which subdomains may get a certificate.\n\ton_demand_tls {{\n\t\t{}\n\t}}\n",
+        "\t# Added by Imperium: the daemon says which subdomains may get a certificate.\n\ton_demand_tls {{\n\t\t{}\n\t}}\n",
         ask_line()
     );
 
@@ -3872,7 +3872,7 @@ fn add_caddy_import(existing: &str) -> Option<String> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str("\n# Added by ServerOS: per-service sites live in serveros.d.\n");
+    updated.push_str("\n# Added by Imperium: per-service sites live in imperium.d.\n");
     updated.push_str(CADDY_IMPORT_LINE);
     updated.push('\n');
 
@@ -3888,7 +3888,7 @@ fn add_apache_include(existing: &str) -> Option<String> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str("\n# Added by ServerOS: per-service sites live in serveros.d.\n");
+    updated.push_str("\n# Added by Imperium: per-service sites live in imperium.d.\n");
     updated.push_str(APACHE_INCLUDE_LINE);
     updated.push('\n');
 
@@ -3905,7 +3905,7 @@ fn add_nginx_include(existing: &str) -> Option<String> {
 
     let mut updated = String::with_capacity(existing.len() + 80);
     updated.push_str(&existing[..close]);
-    updated.push_str("    # Added by ServerOS: per-service sites live in serveros.d.\n    ");
+    updated.push_str("    # Added by Imperium: per-service sites live in imperium.d.\n    ");
     updated.push_str(NGINX_INCLUDE_LINE);
     updated.push('\n');
     updated.push_str(&existing[close..]);
@@ -4144,7 +4144,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caddy_serveros_installs_imports_only_our_sites() {
+    fn a_caddy_imperium_installs_imports_only_our_sites() {
         let caddyfile = fresh_caddyfile();
 
         assert!(caddyfile.lines().any(|l| l == CADDY_IMPORT_LINE));
@@ -4204,7 +4204,7 @@ mod tests {
         let with_globals = "# mine\n{\n\temail ops@acme.io\n}\n\nacme.io {\n}\n";
         let updated = add_on_demand_ask(with_globals).unwrap();
 
-        assert!(updated.starts_with("# mine\n{\n\t# Added by ServerOS"));
+        assert!(updated.starts_with("# mine\n{\n\t# Added by Imperium"));
         assert!(updated.contains(&ask_line()));
         assert!(updated.contains("\temail ops@acme.io\n}"));
         assert_eq!(
@@ -4218,7 +4218,7 @@ mod tests {
     fn the_ask_opens_a_global_block_when_there_is_none() {
         let updated = add_on_demand_ask(&fresh_caddyfile()).unwrap();
 
-        assert!(updated.starts_with("{\n\t# Added by ServerOS"));
+        assert!(updated.starts_with("{\n\t# Added by Imperium"));
         assert!(updated.contains(CADDY_IMPORT_LINE));
         assert!(has_our_ask(&updated));
         assert!(add_on_demand_ask("{\n\ton_demand_tls {\n\t\task http://x\n\t}\n}\n").is_none());
@@ -4226,7 +4226,7 @@ mod tests {
 
     #[test]
     fn caddy_may_only_ask_for_one_label_under_a_wildcard_we_serve() {
-        let dir = std::env::temp_dir().join(format!("serveros-ask-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("imperium-ask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("shop.caddy"),
@@ -4297,7 +4297,7 @@ mod tests {
 
     #[test]
     fn switching_modes_rewrites_only_our_sites() {
-        let dir = std::env::temp_dir().join(format!("serveros-plain-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("imperium-plain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ours = render(&["acme.io".into(), "*.acme.io".into()], 3000, false).unwrap();
@@ -4334,7 +4334,7 @@ mod tests {
 
     #[tokio::test]
     async fn nginx_and_no_proxy_only_keep_the_mode() {
-        let dir = std::env::temp_dir().join(format!("serveros-plain-nginx-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("imperium-plain-nginx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let proxy = Proxy {
             backend: ProxyBackend::Nginx,
@@ -4389,11 +4389,11 @@ mod tests {
 
         assert_eq!(
             caddy.site_file("shop"),
-            PathBuf::from("/etc/caddy/serveros.d/shop.caddy")
+            PathBuf::from("/etc/caddy/imperium.d/shop.caddy")
         );
         assert_eq!(
             nginx.site_file("shop"),
-            PathBuf::from("/etc/nginx/serveros.d/shop.conf")
+            PathBuf::from("/etc/nginx/imperium.d/shop.conf")
         );
         assert!(Proxy::for_backend(ProxyBackend::None)
             .ensure_import()
@@ -4429,7 +4429,7 @@ mod tests {
         let thread = format!("{:?}", std::thread::current().id());
         let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
         let dir =
-            std::env::temp_dir().join(format!("serveros-{name}-{}-{thread}", std::process::id()));
+            std::env::temp_dir().join(format!("imperium-{name}-{}-{thread}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -4439,7 +4439,7 @@ mod tests {
         Proxy {
             backend,
             main_config: dir.join("main.conf"),
-            include_dir: dir.join("serveros.d"),
+            include_dir: dir.join("imperium.d"),
             cert_root: dir.join("live"),
             sites_dir: dir.join("sites"),
             traffic_dir: dir.join("traffic"),
@@ -4450,7 +4450,7 @@ mod tests {
     #[test]
     fn every_proxy_reads_its_own_sites_back() {
         let domains: Vec<String> = vec!["acme.io".into(), "www.acme.io".into(), "*.acme.io".into()];
-        let tls = PathBuf::from("/etc/letsencrypt/live/serveros-shop");
+        let tls = PathBuf::from("/etc/letsencrypt/live/imperium-shop");
         let texts = [
             (ProxyBackend::Caddy, render(&domains, 4123, false).unwrap()),
             (ProxyBackend::Caddy, render(&domains, 4123, true).unwrap()),
@@ -4509,7 +4509,7 @@ mod tests {
 
     #[test]
     fn nginx_sites_written_before_the_site_line_still_read_back() {
-        let old = "# Managed by ServerOS. Edits here are overwritten on the next deploy.\nserver {\n    listen 80;\n    listen [::]:80;\n    server_name shop.example www.shop.example;\n\n    location / {\n        proxy_pass http://127.0.0.1:3000;\n    }\n}\n";
+        let old = "# Managed by Imperium. Edits here are overwritten on the next deploy.\nserver {\n    listen 80;\n    listen [::]:80;\n    server_name shop.example www.shop.example;\n\n    location / {\n        proxy_pass http://127.0.0.1:3000;\n    }\n}\n";
 
         assert_eq!(
             read_site(ProxyBackend::Nginx, old),
@@ -4526,30 +4526,30 @@ mod tests {
 
     #[test]
     fn nginx_answers_the_challenge_and_redirects_once_it_has_a_certificate() {
-        let tls = PathBuf::from("/etc/letsencrypt/live/serveros-shop");
+        let tls = PathBuf::from("/etc/letsencrypt/live/imperium-shop");
         let before = render_nginx(&["shop.example".into()], 3000, None, false).unwrap();
         let after = render_nginx(&["shop.example".into()], 3000, Some(&tls), false).unwrap();
 
         assert!(before.contains("location ^~ /.well-known/acme-challenge/"));
         assert!(before.contains("proxy_pass http://127.0.0.1:3000;"));
         assert!(!before.contains("443"));
-        assert!(before.contains("$serveros_connection_upgrade"));
+        assert!(before.contains("$imperium_connection_upgrade"));
 
         assert!(after.contains("location ^~ /.well-known/acme-challenge/"));
         assert!(after.contains("return 301 https://$host$request_uri;"));
         assert!(after.contains("listen 443 ssl;"));
         assert!(
-            after.contains("ssl_certificate /etc/letsencrypt/live/serveros-shop/fullchain.pem;")
+            after.contains("ssl_certificate /etc/letsencrypt/live/imperium-shop/fullchain.pem;")
         );
         assert!(
-            after.contains("ssl_certificate_key /etc/letsencrypt/live/serveros-shop/privkey.pem;")
+            after.contains("ssl_certificate_key /etc/letsencrypt/live/imperium-shop/privkey.pem;")
         );
         assert_eq!(after.matches("proxy_pass").count(), 1);
     }
 
     #[test]
     fn wildcards_stay_plain_http_on_nginx_apache_and_traefik() {
-        let tls = PathBuf::from("/live/serveros-shop");
+        let tls = PathBuf::from("/live/imperium-shop");
         let domains: Vec<String> = vec!["acme.io".into(), "*.acme.io".into()];
 
         let nginx = render_nginx(&domains, 3000, Some(&tls), false).unwrap();
@@ -4564,18 +4564,18 @@ mod tests {
         assert!(secure.contains("ServerName acme.io\n"));
         assert!(!secure.contains("ServerAlias *.acme.io"));
         assert!(
-            wild.contains("ServerName shop-wildcard.serveros.invalid\n    ServerAlias *.acme.io\n")
+            wild.contains("ServerName shop-wildcard.imperium.invalid\n    ServerAlias *.acme.io\n")
         );
         assert!(!wild.contains("SSLEngine"));
 
         let traefik = render_traefik("shop", &domains, 3000, false).unwrap();
         assert!(traefik.contains("rule = 'Host(`acme.io`)'"));
-        assert!(traefik.contains("[http.routers.serveros-shop-wildcard]\n  rule = 'HostRegexp(`^[a-z0-9-]+\\.acme\\.io$`)'\n  entryPoints = [\"web\"]"));
+        assert!(traefik.contains("[http.routers.imperium-shop-wildcard]\n  rule = 'HostRegexp(`^[a-z0-9-]+\\.acme\\.io$`)'\n  entryPoints = [\"web\"]"));
     }
 
     #[test]
     fn apache_redirects_to_https_and_proxies_websockets() {
-        let tls = PathBuf::from("/live/serveros-shop");
+        let tls = PathBuf::from("/live/imperium-shop");
         let site = render_apache(
             "shop",
             &["shop.example".into(), "www.shop.example".into()],
@@ -4591,14 +4591,14 @@ mod tests {
         assert!(site.contains("ProxyPass /.well-known/acme-challenge/ !"));
         assert!(site.contains("RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]"));
         assert!(site.contains("<VirtualHost *:443>"));
-        assert!(site.contains("SSLCertificateFile /live/serveros-shop/fullchain.pem"));
+        assert!(site.contains("SSLCertificateFile /live/imperium-shop/fullchain.pem"));
         assert!(site.contains("ProxyPass / http://127.0.0.1:3000/ upgrade=websocket"));
         assert!(site.contains("RequestHeader set X-Forwarded-Proto \"https\""));
         assert!(render_apache("shop", &["a b".into()], 3000, None, false).is_err());
     }
 
     #[test]
-    fn traefik_sites_get_certificates_from_the_serveros_resolver() {
+    fn traefik_sites_get_certificates_from_the_imperium_resolver() {
         let site = render_traefik(
             "shop",
             &["shop.example".into(), "www.shop.example".into()],
@@ -4608,8 +4608,8 @@ mod tests {
         .unwrap();
 
         assert!(site.contains("rule = 'Host(`shop.example`) || Host(`www.shop.example`)'"));
-        assert!(site.contains("[http.routers.serveros-shop.tls]\n    certResolver = \"serveros\""));
-        assert!(site.contains("[http.middlewares.serveros-shop-https.redirectScheme]"));
+        assert!(site.contains("[http.routers.imperium-shop.tls]\n    certResolver = \"imperium\""));
+        assert!(site.contains("[http.middlewares.imperium-shop-https.redirectScheme]"));
         assert!(site.contains("url = \"http://127.0.0.1:3000\""));
 
         let tunnel = render_traefik("shop", &["shop.example".into()], 3000, true).unwrap();
@@ -4619,7 +4619,7 @@ mod tests {
             fresh_traefik_config(None).contains(&format!("directory = \"{TRAEFIK_INCLUDE_DIR}\""))
         );
         assert!(fresh_traefik_config(None)
-            .contains("[certificatesResolvers.serveros.acme.httpChallenge]"));
+            .contains("[certificatesResolvers.imperium.acme.httpChallenge]"));
     }
 
     #[test]
@@ -4629,7 +4629,7 @@ mod tests {
         let names: Vec<String> = vec!["acme.io".into(), "www.acme.io".into()];
 
         let args = nginx.certbot_args("shop", &names).join(" ");
-        assert!(args.starts_with("certonly --webroot -w /var/lib/serveros-acme --cert-name serveros-shop -d acme.io -d www.acme.io"));
+        assert!(args.starts_with("certonly --webroot -w /var/lib/imperium-acme --cert-name imperium-shop -d acme.io -d www.acme.io"));
         assert!(args.contains("--non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring --expand"));
         assert!(args.ends_with("--deploy-hook systemctl reload nginx"));
 
@@ -4756,7 +4756,7 @@ mod tests {
         assert!(
             refused
                 .to_string()
-                .contains("doesn't read ServerOS's sites"),
+                .contains("doesn't read Imperium's sites"),
             "{refused}"
         );
         assert_eq!(
@@ -4772,22 +4772,22 @@ mod tests {
         for (backend, file, unit) in [
             (
                 ProxyBackend::Caddy,
-                "/etc/caddy/serveros.d/shop.caddy",
+                "/etc/caddy/imperium.d/shop.caddy",
                 "caddy",
             ),
             (
                 ProxyBackend::Nginx,
-                "/etc/nginx/serveros.d/shop.conf",
+                "/etc/nginx/imperium.d/shop.conf",
                 "nginx",
             ),
             (
                 ProxyBackend::Apache,
-                "/etc/apache2/serveros.d/shop.conf",
+                "/etc/apache2/imperium.d/shop.conf",
                 "apache2",
             ),
             (
                 ProxyBackend::Traefik,
-                "/etc/traefik/serveros.d/shop.toml",
+                "/etc/traefik/imperium.d/shop.toml",
                 "traefik",
             ),
         ] {
@@ -4845,7 +4845,7 @@ mod tests {
 
     #[test]
     fn the_challenge_folder_is_outside_the_private_state_folder() {
-        assert!(!ACME_WEBROOT.starts_with("/var/lib/serveros/"));
+        assert!(!ACME_WEBROOT.starts_with("/var/lib/imperium/"));
         assert!(NGINX_ACME.contains(&format!("root {ACME_WEBROOT};")));
         assert!(APACHE_ACME.contains(&format!("<Directory {ACME_WEBROOT}>")));
     }
@@ -5069,23 +5069,23 @@ mod tests {
                     ProxyBackend::Nginx => {
                         // One upstream for the file, before any server.
                         assert_eq!(
-                            text.matches("upstream serveros-shop {").count(),
+                            text.matches("upstream imperium-shop {").count(),
                             1,
                             "{label}\n{text}"
                         );
                         assert!(
-                            text.find("upstream serveros-shop").unwrap()
+                            text.find("upstream imperium-shop").unwrap()
                                 < text.find("server {").unwrap(),
                             "{label}"
                         );
                         assert!(
                             text.contains(
-                                "upstream serveros-shop {\n    zone serveros-shop 64k;\n"
+                                "upstream imperium-shop {\n    zone imperium-shop 64k;\n"
                             ),
                             "{label}\n{text}"
                         );
                         assert!(
-                            text.contains("proxy_pass http://serveros-shop;"),
+                            text.contains("proxy_pass http://imperium-shop;"),
                             "{label}\n{text}"
                         );
                         assert!(
@@ -5102,12 +5102,12 @@ mod tests {
                     }
                     ProxyBackend::Apache => {
                         assert!(
-                            text.contains("<Proxy \"balancer://serveros-shop\">"),
+                            text.contains("<Proxy \"balancer://imperium-shop\">"),
                             "{label}\n{text}"
                         );
                         assert!(text.contains("BalancerMember \"http://127.0.0.1:4125\" retry=30 connectiontimeout=2 upgrade=websocket"), "{label}");
                         assert!(
-                            text.contains("ProxyPass / balancer://serveros-shop/"),
+                            text.contains("ProxyPass / balancer://imperium-shop/"),
                             "{label}"
                         );
                         assert!(!text.contains("failonstatus"), "{label}\n{text}");
@@ -5118,7 +5118,7 @@ mod tests {
                     }
                     ProxyBackend::Traefik => {
                         assert_eq!(
-                            text.matches("[[http.services.serveros-shop.loadBalancer.servers]]")
+                            text.matches("[[http.services.imperium-shop.loadBalancer.servers]]")
                                 .count(),
                             3,
                             "{label}\n{text}"
@@ -5149,13 +5149,13 @@ mod tests {
     }
 
     /// Writes sites with copies, in every mode, for each proxy under
-    /// `$SERVEROS_SCALED_SITES/<proxy>`, for tests/e2e/proxy-configs/run.sh
+    /// `$IMPERIUM_SCALED_SITES/<proxy>`, for tests/e2e/proxy-configs/run.sh
     /// to load in the real proxies. Run on its own with `--ignored`; CI
     /// runs ignored tests as root too, and without the folder it's skipped.
     #[test]
     #[ignore]
     fn scaled_sites_for_the_real_proxies() {
-        let Ok(root) = std::env::var("SERVEROS_SCALED_SITES") else {
+        let Ok(root) = std::env::var("IMPERIUM_SCALED_SITES") else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5345,7 +5345,7 @@ mod tests {
             ..Default::default()
         };
 
-        // With no proxy of ServerOS's there is nothing to reload: the file
+        // With no proxy of Imperium's there is nothing to reload: the file
         // just goes, and the switches stay for when it has a domain again.
         let none = proxy_in(ProxyBackend::None, &dir);
         std::fs::create_dir_all(&none.include_dir).unwrap();
@@ -5761,7 +5761,7 @@ mod tests {
             let proxy = proxy_in(backend, &dir);
             let text = proxy.render_site("shop", &one, false).unwrap();
             assert!(!text.contains("copies="), "{text}");
-            assert!(!text.contains("upstream serveros-shop"), "{text}");
+            assert!(!text.contains("upstream imperium-shop"), "{text}");
             assert!(!text.contains("balancer://"), "{text}");
             assert!(!text.contains("lb_policy"), "{text}");
             assert_eq!(read_site(backend, &text), Some(one.clone()));
@@ -5863,14 +5863,14 @@ mod tests {
     fn traefik_chains_the_switches_on_each_router() {
         let text = rendered_with_switches(ProxyBackend::Traefik, true, false, false);
         assert!(text.contains("rule = 'Host(`acme.io`) || Host(`www.acme.io`)'"));
-        assert!(text.contains("  middlewares = [\"serveros-shop-www\", \"serveros-shop-redirect-0\", \"serveros-shop-redirect-1\", \"serveros-shop-auth\"]\n"));
+        assert!(text.contains("  middlewares = [\"imperium-shop-www\", \"imperium-shop-redirect-0\", \"imperium-shop-redirect-1\", \"imperium-shop-auth\"]\n"));
         assert!(text.contains("  regex = '^https?://www\\.acme\\.io(:[0-9]+)?/(.*)'\n  replacement = 'https://acme.io/${2}'\n"));
         assert!(text.contains("  regex = '^(https?://[^/]+)/old-pricing(\\?.*)?$'\n  replacement = '${1}/pricing'\n  permanent = true\n"));
         assert!(text.contains(&format!("  users = ['staff:{TEST_HASH}']\n")));
 
         let tunnel = rendered_with_switches(ProxyBackend::Traefik, true, true, false);
         assert!(
-            tunnel.contains("  middlewares = [\"serveros-shop-forwarded\", \"serveros-shop-www\"")
+            tunnel.contains("  middlewares = [\"imperium-shop-forwarded\", \"imperium-shop-www\"")
         );
     }
 
@@ -6038,7 +6038,7 @@ mod tests {
                 }
                 continue;
             }
-            if line.contains("serveros_traffic;") || line.trim_start().starts_with("CustomLog ") {
+            if line.contains("imperium_traffic;") || line.trim_start().starts_with("CustomLog ") {
                 continue;
             }
             out.push_str(line);
@@ -6060,7 +6060,7 @@ mod tests {
                     let off = rendered_with_traffic(backend, mode, false, switches);
                     let on = rendered_with_traffic(backend, mode, true, switches);
                     assert_eq!(without_traffic_lines(&on), off, "{label}");
-                    let log = "/var/log/serveros-traffic/shop.log";
+                    let log = "/var/log/imperium-traffic/shop.log";
                     match backend {
                         // Traefik's log is in its own config, for every site.
                         ProxyBackend::Traefik => assert_eq!(on, off, "{label}"),
@@ -6099,7 +6099,7 @@ mod tests {
         let apache = rendered_with_traffic(ProxyBackend::Apache, MODES[1], true, false);
         assert_eq!(apache.matches("CustomLog ").count(), 2, "{apache}");
         assert!(apache.contains(&format!(
-            "CustomLog /var/log/serveros-traffic/shop.log {APACHE_LOG_FORMAT}\n"
+            "CustomLog /var/log/imperium-traffic/shop.log {APACHE_LOG_FORMAT}\n"
         )));
 
         // Caddy: the site and its wildcard, never the www alias's redirect.
@@ -6107,13 +6107,13 @@ mod tests {
         assert_eq!(caddy.matches("\tlog {").count(), 2, "{caddy}");
         let alias = caddy.split("\nwww.acme.io {").nth(1).unwrap();
         assert!(!alias.contains("log {"));
-        assert!(caddy.contains("output file /var/log/serveros-traffic/shop.log {"));
+        assert!(caddy.contains("output file /var/log/imperium-traffic/shop.log {"));
         assert!(caddy.contains("roll_size 50MiB"));
     }
 
     #[test]
     fn the_nginx_log_format_matches_what_the_reader_reads() {
-        assert!(NGINX_SHARED.contains("log_format serveros_traffic escape=json"));
+        assert!(NGINX_SHARED.contains("log_format imperium_traffic escape=json"));
         // A line as nginx writes it with this format.
         let line = NGINX_SHARED
             .split('\'')
@@ -6200,7 +6200,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            refused.message.contains("isn't one ServerOS wrote"),
+            refused.message.contains("isn't one Imperium wrote"),
             "{}",
             refused.message
         );
@@ -6215,11 +6215,11 @@ mod tests {
     }
 
     /// Writes every proxy's site with all switches on to
-    /// $SERVEROS_DUMP_SITES, for checking them against the real proxies.
+    /// $IMPERIUM_DUMP_SITES, for checking them against the real proxies.
     #[test]
     #[ignore]
     fn dump_sites_with_switches() {
-        let Ok(out) = std::env::var("SERVEROS_DUMP_SITES") else {
+        let Ok(out) = std::env::var("IMPERIUM_DUMP_SITES") else {
             return;
         };
         let out = PathBuf::from(out);
@@ -6574,31 +6574,31 @@ mod tests {
 
     /// The shared proxy lines of an nginx location, as sites have always
     /// had them, to 127.0.0.1:3000.
-    const NGINX_PASS_3000: &str = "        proxy_pass http://127.0.0.1:3000;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $serveros_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 300s;\n";
+    const NGINX_PASS_3000: &str = "        proxy_pass http://127.0.0.1:3000;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $imperium_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 300s;\n";
 
     #[test]
     fn without_an_address_sites_are_written_byte_for_byte_as_before() {
         let domains: Vec<String> = vec!["acme.io".into(), "*.acme.io".into()];
-        let header = "# Managed by ServerOS. Edits here are overwritten on the next deploy.\n";
+        let header = "# Managed by Imperium. Edits here are overwritten on the next deploy.\n";
 
         assert_eq!(
             render(&domains, 3000, false).unwrap(),
-            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\nacme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n\n*.acme.io {{\n\ttls {{\n\t\ton_demand\n\t}}\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n")
+            format!("{header}# Imperium site: port=3000 domains=acme.io,*.acme.io\nacme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n\n*.acme.io {{\n\ttls {{\n\t\ton_demand\n\t}}\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n")
         );
         assert_eq!(
             render(&domains, 3000, true).unwrap(),
-            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\n# Behind a tunnel: plain HTTP here, the tunnel's edge does HTTPS.\nhttp://acme.io, http://*.acme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000 {{\n\t\theader_up X-Forwarded-Proto https\n\t}}\n}}\n")
+            format!("{header}# Imperium site: port=3000 domains=acme.io,*.acme.io\n# Behind a tunnel: plain HTTP here, the tunnel's edge does HTTPS.\nhttp://acme.io, http://*.acme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000 {{\n\t\theader_up X-Forwarded-Proto https\n\t}}\n}}\n")
         );
 
-        let tls = PathBuf::from("/live/serveros-shop");
-        let acme = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/serveros-acme;\n        default_type text/plain;\n    }\n";
+        let tls = PathBuf::from("/live/imperium-shop");
+        let acme = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/imperium-acme;\n        default_type text/plain;\n    }\n";
         assert_eq!(
             render_nginx(&domains, 3000, Some(&tls), false).unwrap(),
-            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n\n{acme}    location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\nserver {{\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    server_name acme.io;\n    ssl_certificate /live/serveros-shop/fullchain.pem;\n    ssl_certificate_key /live/serveros-shop/privkey.pem;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n\n# Wildcard subdomains: plain HTTP, certificates for them need Caddy.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name *.acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
+            format!("{header}# Imperium site: port=3000 domains=acme.io,*.acme.io\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n\n{acme}    location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\nserver {{\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    server_name acme.io;\n    ssl_certificate /live/imperium-shop/fullchain.pem;\n    ssl_certificate_key /live/imperium-shop/privkey.pem;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n\n# Wildcard subdomains: plain HTTP, certificates for them need Caddy.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name *.acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
         );
         assert_eq!(
             render_http_only(ProxyBackend::Nginx, "shop", &domains[..1], 3000).unwrap(),
-            format!("{header}# ServerOS site: port=3000 domains=acme.io https=off\n# Plain HTTP by choice: HTTPS is off for this site.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
+            format!("{header}# Imperium site: port=3000 domains=acme.io https=off\n# Plain HTTP by choice: HTTPS is off for this site.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
         );
 
         // And a proxy with no address writes what those always wrote.
@@ -6792,7 +6792,7 @@ mod tests {
             .unwrap()
             .contains("Listen [2001:db8::11]:80"));
 
-        // Traefik: told, unless its config is the one ServerOS wrote with
+        // Traefik: told, unless its config is the one Imperium wrote with
         // the address.
         let traefik = Proxy {
             main_config: dir.join("traefik.toml"),
@@ -6854,7 +6854,7 @@ mod tests {
     }
 
     #[test]
-    fn a_traefik_serveros_installs_listens_on_the_address() {
+    fn a_traefik_imperium_installs_listens_on_the_address() {
         let v4 = fresh_traefik_config(Some(ip(V4)));
         assert!(
             v4.contains("[entryPoints.web]\n  address = \"203.0.113.11:80\"\n"),

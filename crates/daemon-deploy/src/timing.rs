@@ -1,12 +1,12 @@
 //! Response times for a site the machine's own nginx or Apache serves,
 //! only when asked: its log formats (`combined` and the like) don't record
 //! how long a request took. The fix gives each of the site's server blocks
-//! (or VirtualHosts) a second access log, in ServerOS's format, which the
+//! (or VirtualHosts) a second access log, in Imperium's format, which the
 //! daemon reads in place of the first. Nothing else in the user's config
 //! changes: the lines are added before each block's closing brace, the log
 //! the block wrote before keeps being written (when it was inherited, it's
 //! named in the block so it still is), and for nginx the format itself
-//! goes in a file of ServerOS's own in conf.d.
+//! goes in a file of Imperium's own in conf.d.
 //!
 //! Without `apply`, nothing changes and the result says exactly which
 //! lines would be added where. With it, each file is backed up first, the
@@ -23,22 +23,22 @@ use tokio::sync::watch;
 use crate::existing::{Block, Site, COPY_DIR};
 use crate::traffic::APACHE_LOG_FORMAT;
 
-/// The name of ServerOS's nginx log format for these copies. Its own name,
-/// so it can't clash with the one ServerOS's own sites use.
-pub const NGINX_FORMAT: &str = "serveros_timed";
+/// The name of Imperium's nginx log format for these copies. Its own name,
+/// so it can't clash with the one Imperium's own sites use.
+pub const NGINX_FORMAT: &str = "imperium_timed";
 /// In conf.d, named to be read before the other files there: nginx needs
 /// a log format defined before an access_log names it.
-pub const NGINX_FORMAT_FILE: &str = "/etc/nginx/conf.d/00-serveros-timing.conf";
-const FORMAT_FILE_TEXT: &str = "# Written by ServerOS: the format of the copies of access logs it reads\n# for response times. Used by lines it added to your server blocks, each\n# marked \"Added by ServerOS\".\nlog_format serveros_timed escape=json '{\"t\":$msec,\"host\":\"$host\",\"ip\":\"$remote_addr\",\"uri\":\"$request_uri\",\"status\":$status,\"bytes\":$body_bytes_sent,\"time\":$request_time,\"referer\":\"$http_referer\",\"ua\":\"$http_user_agent\"}';\n";
+pub const NGINX_FORMAT_FILE: &str = "/etc/nginx/conf.d/00-imperium-timing.conf";
+const FORMAT_FILE_TEXT: &str = "# Written by Imperium: the format of the copies of access logs it reads\n# for response times. Used by lines it added to your server blocks, each\n# marked \"Added by Imperium\".\nlog_format imperium_timed escape=json '{\"t\":$msec,\"host\":\"$host\",\"ip\":\"$remote_addr\",\"uri\":\"$request_uri\",\"status\":$status,\"bytes\":$body_bytes_sent,\"time\":$request_time,\"referer\":\"$http_referer\",\"ua\":\"$http_user_agent\"}';\n";
 pub(crate) const COPY_COMMENT: &str =
-    "# Added by ServerOS: a copy of this site's access log with response times.";
+    "# Added by Imperium: a copy of this site's access log with response times.";
 pub(crate) const KEPT_COMMENT: &str =
-    "# Added by ServerOS: the access log this block already wrote, so it still does.";
+    "# Added by Imperium: the access log this block already wrote, so it still does.";
 /// Put above a block's own `access_log off;`, which is commented out while
-/// ServerOS logs the site (nginx writes no log at all on that level while
+/// Imperium logs the site (nginx writes no log at all on that level while
 /// it's there), and put back when it stops.
 pub(crate) const OFF_COMMENT: &str =
-    "# Added by ServerOS: the next line was access_log off; it comes back when ServerOS stops logging this site.";
+    "# Added by Imperium: the next line was access_log off; it comes back when Imperium stops logging this site.";
 
 /// Where things are. The real paths in production; folders in tests.
 #[derive(Debug, Clone)]
@@ -82,7 +82,7 @@ pub struct TimingFix {
     pub verify: Vec<String>,
     /// The user the server writes its logs as, when that isn't root.
     pub owner: Option<String>,
-    /// Takes ServerOS's lines out rather than adding them.
+    /// Takes Imperium's lines out rather than adding them.
     pub remove: bool,
 }
 
@@ -270,7 +270,7 @@ fn lines_for(server: &str, block: &Block, copy: &Path) -> Result<Vec<String>, Fa
                 ("nginx", Some(name)) => format!("access_log {path} {name};"),
                 ("nginx", None) => {
                     return Err(refuse(format!(
-                        "couldn't tell which log format {path} uses, so ServerOS won't touch the config"
+                        "couldn't tell which log format {path} uses, so Imperium won't touch the config"
                     )))
                 }
                 (_, Some(name)) => format!("CustomLog {path} {name}"),
@@ -300,12 +300,12 @@ pub fn plan_fix(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
     }
     if site.info.unlogged.as_deref() == Some("elsewhere") {
         return Err(refuse(
-            "this site's log goes to syslog or a pipe, and a log of ServerOS's own here would stop that, so ServerOS won't change it",
+            "this site's log goes to syslog or a pipe, and a log of Imperium's own here would stop that, so Imperium won't change it",
         ));
     }
     if !site.info.editable {
         return Err(refuse(
-            "this site's config is inside a container, so ServerOS won't change it",
+            "this site's config is inside a container, so Imperium won't change it",
         ));
     }
     let mut edits: Vec<Edit> = Vec::new();
@@ -319,16 +319,16 @@ pub fn plan_fix(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
         });
         if !includes_conf_d {
             return Err(refuse(format!(
-                "{} doesn't include conf.d/*.conf, so there's nowhere for ServerOS's log format without editing it",
+                "{} doesn't include conf.d/*.conf, so there's nowhere for Imperium's log format without editing it",
                 places.nginx_conf.display()
             ))
             .with_next_step("Add `include /etc/nginx/conf.d/*.conf;` to its http block, then try again."));
         }
         let current = std::fs::read_to_string(&places.nginx_format_file).ok();
         if current.as_deref() != Some(FORMAT_FILE_TEXT) {
-            if current.is_some_and(|text| !text.starts_with("# Written by ServerOS")) {
+            if current.is_some_and(|text| !text.starts_with("# Written by Imperium")) {
                 return Err(refuse(format!(
-                    "{} is there and isn't ServerOS's, so it won't be overwritten",
+                    "{} is there and isn't Imperium's, so it won't be overwritten",
                     places.nginx_format_file.display()
                 )));
             }
@@ -337,7 +337,7 @@ pub fn plan_fix(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
                 before: std::fs::read_to_string(&places.nginx_format_file).ok(),
                 after: FORMAT_FILE_TEXT.to_string(),
                 inserts: vec![Insert {
-                    at: "a new file of ServerOS's own".into(),
+                    at: "a new file of Imperium's own".into(),
                     lines: FORMAT_FILE_TEXT.lines().map(str::to_string).collect(),
                 }],
             });
@@ -380,7 +380,7 @@ pub fn plan_fix(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
                 }
                 let mut lines = lines;
                 // Its own `access_log off;` would stop every log on its
-                // level, ServerOS's too: commented out, and noted.
+                // level, Imperium's too: commented out, and noted.
                 let offs = block_level_off(&after, open, close);
                 if !offs.is_empty() {
                     lines.retain(|l| l != KEPT_COMMENT);
@@ -480,7 +480,7 @@ fn block_level_off(text: &str, open: usize, close: usize) -> Vec<usize> {
     found
 }
 
-/// The `access_log off;` line at `at` commented out, with ServerOS's note
+/// The `access_log off;` line at `at` commented out, with Imperium's note
 /// above it.
 fn comment_out_off(text: &str, at: usize) -> String {
     let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
@@ -677,7 +677,7 @@ pub async fn apply_fix(
     }
     progress
         .line(if fix.remove {
-            "ServerOS's lines are out, and the server is back to its own config".to_string()
+            "Imperium's lines are out, and the server is back to its own config".to_string()
         } else {
             "New requests show up within a couple of minutes".to_string()
         })
@@ -723,7 +723,7 @@ mod tests {
             Places {
                 traffic_dir: dir.join("traffic"),
                 nginx_conf: nginx.join("nginx.conf"),
-                nginx_format_file: nginx.join("conf.d/00-serveros-timing.conf"),
+                nginx_format_file: nginx.join("conf.d/00-imperium-timing.conf"),
                 backups: dir.join("backups"),
             },
             Paths {
@@ -751,7 +751,7 @@ mod tests {
 
         let after = &fix.edits[1].after;
         let expected = format!(
-            "# My shop. Hands off {{ please }}\nserver {{\n    listen 80;\n    server_name shop.test;\n    return 301 https://$host$request_uri;\n    {KEPT_COMMENT}\n    access_log /var/log/nginx/access.log;\n    {COPY_COMMENT}\n    access_log {c} serveros_timed;\n}}\n\nserver {{\n    listen 443 ssl;\n    server_name shop.test;\n    access_log /var/log/nginx/shop.log;\n    location / {{\n        try_files $uri /index.php?$query_string;\n    }}\n    {COPY_COMMENT}\n    access_log {c} serveros_timed;\n}}\n",
+            "# My shop. Hands off {{ please }}\nserver {{\n    listen 80;\n    server_name shop.test;\n    return 301 https://$host$request_uri;\n    {KEPT_COMMENT}\n    access_log /var/log/nginx/access.log;\n    {COPY_COMMENT}\n    access_log {c} imperium_timed;\n}}\n\nserver {{\n    listen 443 ssl;\n    server_name shop.test;\n    access_log /var/log/nginx/shop.log;\n    location / {{\n        try_files $uri /index.php?$query_string;\n    }}\n    {COPY_COMMENT}\n    access_log {c} imperium_timed;\n}}\n",
             c = copy.display()
         );
         assert_eq!(after, &expected);
@@ -800,7 +800,7 @@ mod tests {
         assert_eq!(
             fix.edits[1].after,
             format!(
-                "server {{ server_name blog.test; root /srv/blog;\n    {KEPT_COMMENT}\n    access_log /var/log/nginx/access.log;\n    {COPY_COMMENT}\n    access_log {} serveros_timed;\n}}\n",
+                "server {{ server_name blog.test; root /srv/blog;\n    {KEPT_COMMENT}\n    access_log /var/log/nginx/access.log;\n    {COPY_COMMENT}\n    access_log {} imperium_timed;\n}}\n",
                 places.traffic_dir.join("existing/nginx.blog.test.log").display()
             )
         );

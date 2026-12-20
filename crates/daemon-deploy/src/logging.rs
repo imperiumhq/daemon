@@ -1,14 +1,14 @@
-//! Starting and stopping ServerOS's own access log for a site the machine's
+//! Starting and stopping Imperium's own access log for a site the machine's
 //! own web server serves, only when asked (`TrafficLogging`). Caddy logs
 //! nothing for a site without a `log` directive, which is its default;
 //! nginx and Apache sites can have logging off; Traefik writes no access
 //! log unless its static config says so.
 //!
 //! Adding never touches the user's own logging: Caddy gets a named log of
-//! ServerOS's own in the site's block, nginx and Apache the same copy as
+//! Imperium's own in the site's block, nginx and Apache the same copy as
 //! the response times fix (`timing`), Traefik on the machine an
-//! `accessLog` section into a file ServerOS reads and empties. Every line
-//! added is marked "Added by ServerOS", and removing takes out exactly
+//! `accessLog` section into a file Imperium reads and empties. Every line
+//! added is marked "Added by Imperium", and removing takes out exactly
 //! those lines (and puts back an `access_log off;` that adding commented
 //! out). Both go through `timing::apply_fix`: backed up first, checked
 //! (`caddy validate`, `nginx -t`, `apache2ctl configtest`; Traefik has no
@@ -26,39 +26,39 @@ use crate::timing::{
 };
 
 pub const BEGIN: &str =
-    "# Added by ServerOS: an access log of its own for traffic, which the daemon reads and empties.";
-pub const END: &str = "# End of what ServerOS added.";
-/// The one access log Traefik gets, in ServerOS's folder.
+    "# Added by Imperium: an access log of its own for traffic, which the daemon reads and empties.";
+pub const END: &str = "# End of what Imperium added.";
+/// The one access log Traefik gets, in Imperium's folder.
 pub const TRAEFIK_FILE: &str = "traefik.access.log";
 
 fn refuse(message: impl Into<String>) -> Failure {
     Failure::new("traffic", message.into())
 }
 
-/// The change that starts ServerOS's log for a site.
+/// The change that starts Imperium's log for a site.
 pub fn plan_add(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
     if !site.info.editable {
         return Err(refuse(match site.info.container.as_deref() {
-            Some(name) => format!("this site's server runs in the container {name}, so ServerOS won't change its config; turn on its access log in the container's config instead"),
-            None => "this site's config isn't a file ServerOS can change".to_string(),
+            Some(name) => format!("this site's server runs in the container {name}, so Imperium won't change its config; turn on its access log in the container's config instead"),
+            None => "this site's config isn't a file Imperium can change".to_string(),
         }));
     }
     if site.info.copy {
-        return Err(refuse("ServerOS already logs this site"));
+        return Err(refuse("Imperium already logs this site"));
     }
     match site.info.server.as_str() {
         "nginx" | "apache" => timing::plan_fix(site, places),
         "caddy" => caddy_add(site, places),
         "traefik" => traefik_add(site, places),
-        other => Err(refuse(format!("ServerOS can't change {other}'s config"))),
+        other => Err(refuse(format!("Imperium can't change {other}'s config"))),
     }
 }
 
-/// The change that takes ServerOS's lines out again.
+/// The change that takes Imperium's lines out again.
 pub fn plan_remove(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
     if !site.info.copy {
         return Err(refuse(
-            "ServerOS hasn't added anything to this site's config",
+            "Imperium hasn't added anything to this site's config",
         ));
     }
     let server = site.info.server.as_str();
@@ -96,7 +96,7 @@ pub fn plan_remove(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
     }
     if edits.is_empty() {
         return Err(refuse(
-            "ServerOS's lines aren't in this site's config any more",
+            "Imperium's lines aren't in this site's config any more",
         ));
     }
     let (check, reload, verify, owner) = server_commands(server, site);
@@ -181,7 +181,7 @@ fn server_commands(
     }
 }
 
-/// `text` without the lines ServerOS added, and what came out, where.
+/// `text` without the lines Imperium added, and what came out, where.
 fn without_ours(text: &str, server: &str, copies: &Path, key: &str) -> (String, Vec<Insert>) {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out = String::with_capacity(text.len());
@@ -273,7 +273,7 @@ fn without_ours(text: &str, server: &str, copies: &Path, key: &str) -> (String, 
 }
 
 /// The Caddyfile and the files its top-level `import`s name (not
-/// snippets, and never ServerOS's own serveros.d).
+/// snippets, and never Imperium's own imperium.d).
 fn caddy_files(caddyfile: &Path) -> Vec<PathBuf> {
     let mut files = vec![caddyfile.to_path_buf()];
     let Ok(text) = std::fs::read_to_string(caddyfile) else {
@@ -289,7 +289,7 @@ fn caddy_files(caddyfile: &Path) -> Vec<PathBuf> {
             continue;
         };
         let arg = arg.split_whitespace().next().unwrap_or("");
-        if arg.contains("/serveros.d/")
+        if arg.contains("/imperium.d/")
             || !(arg.contains('/') || arg.contains('*') || arg.contains('.'))
         {
             continue;
@@ -449,7 +449,7 @@ fn find_caddy_block(
     }
     best.map(|(f, t, b, _)| (f, t, b)).ok_or_else(|| {
         refuse(format!(
-            "couldn't find {} in {} or the files it imports, so ServerOS won't change it",
+            "couldn't find {} in {} or the files it imports, so Imperium won't change it",
             if catch_all {
                 "the catch-all site".to_string()
             } else {
@@ -466,10 +466,10 @@ fn caddy_log_name(key: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .take(60)
         .collect();
-    format!("serveros_{name}")
+    format!("imperium_{name}")
 }
 
-/// The lines a Caddy site gets: a named log of ServerOS's own.
+/// The lines a Caddy site gets: a named log of Imperium's own.
 pub fn caddy_lines(key: &str, file: &Path) -> Vec<String> {
     vec![
         BEGIN.to_string(),
@@ -493,7 +493,7 @@ fn caddy_add(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
             .filter(|c| c.starts_with('/'))
             .ok_or_else(|| {
                 refuse(
-                    "this Caddy doesn't run from a Caddyfile, so ServerOS won't change its config",
+                    "this Caddy doesn't run from a Caddyfile, so Imperium won't change its config",
                 )
             })?,
     );
@@ -503,7 +503,7 @@ fn caddy_add(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
         .join(COPY_DIR)
         .join(format!("{}.log", site.info.site));
     if before[block.open..block.close].contains(&copy.display().to_string()) {
-        return Err(refuse("ServerOS already logs this site"));
+        return Err(refuse("Imperium already logs this site"));
     }
     let lines = caddy_lines(&site.info.site, &copy);
     let after = insert_lines_before_brace(&before, block.close, &lines);
@@ -563,14 +563,14 @@ fn traefik_add(site: &Site, places: &Places) -> Result<TimingFix, Failure> {
     let file = PathBuf::from(site.info.configs.first().cloned().unwrap_or_default());
     if !file.is_absolute() {
         return Err(refuse(
-            "Traefik's static config isn't a file, so ServerOS won't change it",
+            "Traefik's static config isn't a file, so Imperium won't change it",
         ));
     }
     let before = std::fs::read_to_string(&file)
         .map_err(|e| refuse(format!("could not read {}: {e}", file.display())))?;
-    if before.starts_with("# Installed by ServerOS.") {
+    if before.starts_with("# Installed by Imperium.") {
         return Err(refuse(
-            "this is ServerOS's own Traefik; turn Traefik on in the machine's settings instead",
+            "this is Imperium's own Traefik; turn Traefik on in the machine's settings instead",
         ));
     }
     let lower = before.to_ascii_lowercase();
@@ -658,7 +658,7 @@ mod tests {
         Places {
             traffic_dir: dir.join("traffic"),
             nginx_conf: dir.join("nginx/nginx.conf"),
-            nginx_format_file: dir.join("nginx/conf.d/00-serveros-timing.conf"),
+            nginx_format_file: dir.join("nginx/conf.d/00-imperium-timing.conf"),
             backups: dir.join("backups"),
         }
     }
@@ -673,7 +673,7 @@ mod tests {
             unlogged: Some("off".into()),
             ..Default::default()
         };
-        let plan = plan_with(&[vhost], Path::new("/var/log/serveros-traffic"), &[], &[]);
+        let plan = plan_with(&[vhost], Path::new("/var/log/imperium-traffic"), &[], &[]);
         plan.sites[0].clone()
     }
 
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(fix.owner.as_deref(), Some("caddy"));
         let after = &fix.edits[0].after;
         let expected_block = format!(
-            "quiet.test, www.quiet.test {{\n\troot * /srv/quiet\n\tfile_server\n\t{BEGIN}\n\tlog serveros_caddy_quiet_test {{\n\t\toutput file {} {{\n\t\t\troll_size 50MiB\n\t\t\troll_keep 1\n\t\t\troll_uncompressed\n\t\t}}\n\t\tformat json\n\t}}\n\t{END}\n}}\n",
+            "quiet.test, www.quiet.test {{\n\troot * /srv/quiet\n\tfile_server\n\t{BEGIN}\n\tlog imperium_caddy_quiet_test {{\n\t\toutput file {} {{\n\t\t\troll_size 50MiB\n\t\t\troll_keep 1\n\t\t\troll_uncompressed\n\t\t}}\n\t\tformat json\n\t}}\n\t{END}\n}}\n",
             copy.display()
         );
         assert!(after.contains(&expected_block), "{after}");
@@ -741,7 +741,7 @@ mod tests {
         let fix_any = plan_add(&any, &places).unwrap();
         assert!(fix_any.edits[0]
             .after
-            .contains("\trespond \"hi\" 200\n\t# Added by ServerOS"));
+            .contains("\trespond \"hi\" 200\n\t# Added by Imperium"));
 
         // Once it's there, removing takes out exactly those lines.
         std::fs::write(&caddyfile, after).unwrap();
@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(
             after,
             &format!(
-                "server {{\n    server_name quiet.test;\n    {OFF_COMMENT}\n    # access_log off;\n    location /x {{\n        access_log off;\n    }}\n    {COPY_COMMENT}\n    access_log {} serveros_timed;\n}}\n",
+                "server {{\n    server_name quiet.test;\n    {OFF_COMMENT}\n    # access_log off;\n    location /x {{\n        access_log off;\n    }}\n    {COPY_COMMENT}\n    access_log {} imperium_timed;\n}}\n",
                 copy.display()
             )
         );
@@ -831,7 +831,7 @@ mod tests {
         assert!(after.starts_with(original));
         assert!(after.contains("accessLog:\n  filePath: \""));
 
-        // Once it's there, the site is counted from ServerOS's file, which
+        // Once it's there, the site is counted from Imperium's file, which
         // it empties as it reads, and can be taken out again.
         std::fs::write(&file, &after).unwrap();
         let logged = VhostLogs {

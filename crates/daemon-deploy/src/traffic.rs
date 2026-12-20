@@ -1,4 +1,4 @@
-//! Traffic for the sites ServerOS runs: the proxy writes a JSON access log,
+//! Traffic for the sites Imperium runs: the proxy writes a JSON access log,
 //! the daemon reads it every few seconds, empties it and rolls each site's
 //! requests up per minute. Only the rollups leave the machine: counts,
 //! timings, the top paths (without query strings) and the hosts of the top
@@ -26,7 +26,7 @@ use time::format_description::well_known::Rfc3339;
 
 /// Where proxies write the access logs the daemon reads. Root-only (or the
 /// proxy's own user's), and emptied every few seconds.
-pub const TRAFFIC_LOG_DIR: &str = "/var/log/serveros-traffic";
+pub const TRAFFIC_LOG_DIR: &str = "/var/log/imperium-traffic";
 
 /// Traefik writes one access log for every router. The dot keeps it from
 /// ever being taken for a site's (site names have none).
@@ -72,12 +72,12 @@ pub struct Hit {
     pub router: Option<String>,
 }
 
-/// The log formats ServerOS has the proxies write.
+/// The log formats Imperium has the proxies write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     /// Caddy's own JSON access log.
     Caddy,
-    /// The JSON line ServerOS gives nginx and Apache: the same keys for
+    /// The JSON line Imperium gives nginx and Apache: the same keys for
     /// both, with Apache's time in microseconds.
     Line,
     /// Traefik's JSON access log.
@@ -100,7 +100,7 @@ impl Format {
 /// reader turns back into JSON.
 pub const APACHE_LOG_FORMAT: &str = "\"{\\\"t\\\":%{end:msec}t,\\\"host\\\":\\\"%{Host}i\\\",\\\"ip\\\":\\\"%a\\\",\\\"uri\\\":\\\"%U\\\",\\\"status\\\":%>s,\\\"bytes\\\":%B,\\\"time_us\\\":%D,\\\"referer\\\":\\\"%{Referer}i\\\",\\\"ua\\\":\\\"%{User-Agent}i\\\"}\"";
 
-/// The access log section ServerOS adds to a Traefik config it wrote, for
+/// The access log section Imperium adds to a Traefik config it wrote, for
 /// `file` (Traefik's one log). Headers are dropped except the two the
 /// rollups need.
 pub fn traefik_access_log(file: &Path) -> String {
@@ -111,10 +111,10 @@ pub fn traefik_access_log(file: &Path) -> String {
 }
 
 pub const TRAEFIK_BEGIN: &str =
-    "# ServerOS traffic: an access log the daemon reads, rolls up and empties.";
-pub const TRAEFIK_END: &str = "# End of ServerOS traffic.";
+    "# Imperium traffic: an access log the daemon reads, rolls up and empties.";
+pub const TRAEFIK_END: &str = "# End of Imperium traffic.";
 
-/// A Traefik config with ServerOS's access log section added (`on`) or
+/// A Traefik config with Imperium's access log section added (`on`) or
 /// taken out. None when it's already that way.
 pub fn with_traefik_access_log(config: &str, file: &Path, on: bool) -> Option<String> {
     let without = match (config.find(TRAEFIK_BEGIN), config.find(TRAEFIK_END)) {
@@ -461,11 +461,11 @@ pub fn referrer_host(referrer: &str, own_host: &str) -> Option<String> {
     (plain && host != own).then_some(host)
 }
 
-/// Which of our sites a Traefik router belongs to: `serveros-<site>` and
-/// `serveros-<site>-wildcard` serve it; `serveros-<site>-http` only sends
+/// Which of our sites a Traefik router belongs to: `imperium-<site>` and
+/// `imperium-<site>-wildcard` serve it; `imperium-<site>-http` only sends
 /// visitors on to HTTPS and isn't counted.
 pub fn traefik_site<'a>(router: &str, sites: &'a [String]) -> Option<&'a str> {
-    let name = router.split('@').next()?.strip_prefix("serveros-")?;
+    let name = router.split('@').next()?.strip_prefix("imperium-")?;
     if let Some(site) = sites.iter().find(|s| s.as_str() == name) {
         return Some(site);
     }
@@ -717,7 +717,7 @@ fn is_site(name: &str) -> bool {
 }
 
 /// Reads every log in `dir` into `rollups`, for the given sites (the ones
-/// ServerOS serves now), and empties them. Logs of sites that are gone are
+/// Imperium serves now), and empties them. Logs of sites that are gone are
 /// deleted. Returns how many requests were counted.
 pub fn collect(dir: &Path, format: Format, sites: &[String], rollups: &mut Rollups) -> usize {
     let mut counted = 0;
@@ -859,21 +859,21 @@ mod tests {
 
     #[test]
     fn traefik_lines_are_counted_by_router() {
-        let line = r#"{"ClientHost":"192.0.2.1","DownstreamContentSize":42,"DownstreamStatus":502,"Duration":3000000,"RequestHost":"acme.io","RequestPath":"/x?y","RouterName":"serveros-shop@file","StartUTC":"2026-11-20T12:00:01.5Z","request_Referer":"https://news.ycombinator.com/item?id=1","request_User-Agent":"curl/8","time":"2026-11-20T12:00:02Z"}"#;
+        let line = r#"{"ClientHost":"192.0.2.1","DownstreamContentSize":42,"DownstreamStatus":502,"Duration":3000000,"RequestHost":"acme.io","RequestPath":"/x?y","RouterName":"imperium-shop@file","StartUTC":"2026-11-20T12:00:01.5Z","request_Referer":"https://news.ycombinator.com/item?id=1","request_User-Agent":"curl/8","time":"2026-11-20T12:00:02Z"}"#;
         let hit = parse_line(Format::Traefik, line).unwrap();
         assert_eq!(hit.status, 502);
         assert_eq!(hit.ms, Some(3.0));
         assert_eq!(hit.path, "/x");
         assert_eq!(hit.referrer.as_deref(), Some("news.ycombinator.com"));
-        assert_eq!(hit.router.as_deref(), Some("serveros-shop@file"));
+        assert_eq!(hit.router.as_deref(), Some("imperium-shop@file"));
 
         let sites = vec!["shop".to_string(), "shop-http".to_string(), "blog".into()];
-        assert_eq!(traefik_site("serveros-shop@file", &sites), Some("shop"));
+        assert_eq!(traefik_site("imperium-shop@file", &sites), Some("shop"));
         assert_eq!(
-            traefik_site("serveros-blog-wildcard@file", &sites),
+            traefik_site("imperium-blog-wildcard@file", &sites),
             Some("blog")
         );
-        assert_eq!(traefik_site("serveros-blog-http@file", &sites), None);
+        assert_eq!(traefik_site("imperium-blog-http@file", &sites), None);
         assert_eq!(traefik_site("dashboard@internal", &sites), None);
         assert!(parse_line(Format::Traefik, r#"{"DownstreamStatus":404}"#).is_none());
     }
@@ -1051,12 +1051,12 @@ mod tests {
     }
 
     /// Reads access logs the real proxies wrote (caddy.log, nginx.log,
-    /// apache.log, traefik.access.log in $SERVEROS_TRAFFIC_LOGS), each from
+    /// apache.log, traefik.access.log in $IMPERIUM_TRAFFIC_LOGS), each from
     /// the same five requests to site "shop", and checks every line counts.
     #[test]
     #[ignore]
     fn reads_what_the_real_proxies_write() {
-        let Ok(dir) = std::env::var("SERVEROS_TRAFFIC_LOGS") else {
+        let Ok(dir) = std::env::var("IMPERIUM_TRAFFIC_LOGS") else {
             return;
         };
         let dir = PathBuf::from(dir);
@@ -1114,10 +1114,10 @@ mod tests {
 
     #[test]
     fn traefik_gets_one_access_log_section() {
-        let file = Path::new("/var/log/serveros-traffic/traefik.access.log");
+        let file = Path::new("/var/log/imperium-traffic/traefik.access.log");
         let config = "[entryPoints.web]\n  address = \":80\"\n";
         let on = with_traefik_access_log(config, file, true).unwrap();
-        assert!(on.contains("[accessLog]\n  filePath = \"/var/log/serveros-traffic/traefik.access.log\"\n  format = \"json\""));
+        assert!(on.contains("[accessLog]\n  filePath = \"/var/log/imperium-traffic/traefik.access.log\"\n  format = \"json\""));
         assert!(on.contains("\"User-Agent\" = \"keep\""));
         assert!(with_traefik_access_log(&on, file, true).is_none());
         assert_eq!(with_traefik_access_log(&on, file, false).unwrap(), config);
