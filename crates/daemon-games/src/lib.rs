@@ -1,4 +1,5 @@
 pub mod model;
+pub mod runtime;
 pub mod store;
 
 pub use model::{PowerAction, ServerSpec, ServerState};
@@ -10,6 +11,8 @@ pub enum Error {
     NotFound(uuid::Uuid),
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Runtime(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
