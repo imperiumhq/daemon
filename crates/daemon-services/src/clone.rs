@@ -1,6 +1,6 @@
 //! Planning a copy of a running container from its `docker inspect`: what
 //! each of its mounts becomes, which port it's published on, and the create
-//! request. Pure, so it can be tested; the work happens in serverosd.
+//! request. Pure, so it can be tested; the work happens in imperiumd.
 
 use serde_json::{json, Value};
 
@@ -177,8 +177,8 @@ pub fn create_body(
         .cloned()
         .unwrap_or_default();
     labels.retain(|k, _| !k.starts_with("com.docker.compose."));
-    labels.insert("com.serveros.managed".into(), json!("true"));
-    labels.insert("com.serveros.clone-of".into(), json!(source_name));
+    labels.insert("com.imperium.managed".into(), json!("true"));
+    labels.insert("com.imperium.clone-of".into(), json!(source_name));
     config.insert("Labels".into(), Value::Object(labels));
     config.insert(
         "ExposedPorts".into(),
@@ -342,7 +342,7 @@ mod tests {
         );
         assert_eq!(
             body["Labels"],
-            json!({"team": "web", "com.serveros.managed": "true", "com.serveros.clone-of": "shop-db-1"})
+            json!({"team": "web", "com.imperium.managed": "true", "com.imperium.clone-of": "shop-db-1"})
         );
         assert_eq!(
             body["HostConfig"]["PortBindings"],
@@ -375,12 +375,12 @@ mod tests {
         );
         assert_eq!(
             bind_target(
-                "/var/lib/serverosd/clones",
+                "/var/lib/imperiumd/clones",
                 "shop-test",
                 1,
                 "/srv/shop/uploads"
             ),
-            "/var/lib/serverosd/clones/shop-test/1-uploads"
+            "/var/lib/imperiumd/clones/shop-test/1-uploads"
         );
     }
 }

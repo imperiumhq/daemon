@@ -41,8 +41,8 @@ pub fn action_args(action: ServiceAction, unit: &str) -> [&str; 2] {
     [verb, unit]
 }
 
-/// Units ServerOS will never remove: the machine needs them to boot, stay
-/// reachable or run containers, or they are ServerOS itself.
+/// Units Imperium will never remove: the machine needs them to boot, stay
+/// reachable or run containers, or they are Imperium itself.
 pub fn protected_unit(unit: &str) -> bool {
     let base = unit.split('@').next().unwrap_or(unit);
     let base = base.strip_suffix(".service").unwrap_or(base);
@@ -66,7 +66,7 @@ pub fn protected_unit(unit: &str) -> bool {
         "user",
         "multipathd",
     ];
-    const PREFIXES: &[&str] = &["systemd-", "imperium", "serveros", "cloud-", "ifup", "wpa_supplicant"];
+    const PREFIXES: &[&str] = &["systemd-", "imperium", "imperium", "cloud-", "ifup", "wpa_supplicant"];
 
     EXACT.contains(&base) || PREFIXES.iter().any(|p| base.starts_with(p))
 }
@@ -99,7 +99,7 @@ impl SystemdAdapter {
         }
         if protected_unit(unit) {
             return Err(ServiceError::Command(format!(
-                "{unit} keeps the machine running, so ServerOS won't remove it"
+                "{unit} keeps the machine running, so Imperium won't remove it"
             )));
         }
 
@@ -316,7 +316,7 @@ mod tests {
             "docker.service",
             "containerd.service",
             "imperiumd.service",
-            "serveros-gateway.service",
+            "imperium-gateway.service",
             "getty@tty1.service",
             "cloud-init.service",
         ] {

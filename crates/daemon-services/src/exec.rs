@@ -115,10 +115,10 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 /// The panel's coding agent script reads its settings under these names.
-/// The daemon's own `SERVEROS_` names are refused, but docker never reads
+/// The daemon's own `IMPERIUM_` names are refused, but docker never reads
 /// these, so they're safe in its environment.
 fn coding_agent_setting(name: &str) -> bool {
-    name.starts_with("SERVEROS_AGENT_") || name == "SERVEROS_GH_TOKEN"
+    name.starts_with("IMPERIUM_AGENT_") || name == "IMPERIUM_GH_TOKEN"
 }
 
 #[cfg(test)]
@@ -155,8 +155,8 @@ mod tests {
         assert!(!valid_env_name("IMPERIUM_ROOT"));
         assert!(!valid_env_name("imperium_agent_x"));
         // The coding agent step's own settings.
-        assert!(valid_env_name("SERVEROS_AGENT_SCRIPT"));
-        assert!(valid_env_name("SERVEROS_GH_TOKEN"));
+        assert!(valid_env_name("IMPERIUM_AGENT_SCRIPT"));
+        assert!(valid_env_name("IMPERIUM_GH_TOKEN"));
         assert!(!valid_env_name(""));
     }
 
@@ -199,8 +199,8 @@ mod tests {
 
     // ---- through the job runner, with a stand-in for docker
 
-    /// Calls `exec_with` with the stand-in, as serverosd's handler calls
-    /// `exec`, and scrubs the job's settings as serverosd does.
+    /// Calls `exec_with` with the stand-in, as imperiumd's handler calls
+    /// `exec`, and scrubs the job's settings as imperiumd does.
     struct ExecHandler {
         docker: String,
     }
@@ -444,7 +444,7 @@ exec "$@"
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn real_docker_exec_hands_settings_in_by_name() {
-        let name = format!("serveros-exec-test-{}", std::process::id());
+        let name = format!("imperium-exec-test-{}", std::process::id());
         let started = std::process::Command::new("docker")
             .args([
                 "run", "-d", "--rm", "--name", &name, "alpine:3", "sleep", "60",

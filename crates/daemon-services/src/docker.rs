@@ -727,7 +727,7 @@ mod tests {
             "HostConfig": {
                 "Binds": ["/run/wings/machine-id/10279aa4:/etc/machine-id:ro"],
                 "Mounts": [
-                    {"Type": "bind", "Source": "/var/lib/serveros/volumes/10279aa4", "Target": "/home/container"},
+                    {"Type": "bind", "Source": "/var/lib/imperium/volumes/10279aa4", "Target": "/home/container"},
                     {"Type": "bind", "Source": "/run/wings/passwd/10279aa4", "Target": "/etc/passwd"}
                 ],
                 "PortBindings": {"25567/tcp": [{"HostIp": "0.0.0.0", "HostPort": "25567"}]},
@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(body["HostConfig"]["Binds"], serde_json::json!([]));
         assert_eq!(
             body["HostConfig"]["Mounts"],
-            serde_json::json!([{"Type": "bind", "Source": "/var/lib/serveros/volumes/10279aa4", "Target": "/home/container"}])
+            serde_json::json!([{"Type": "bind", "Source": "/var/lib/imperium/volumes/10279aa4", "Target": "/home/container"}])
         );
         assert_eq!(
             body["HostConfig"]["PortBindings"]["25567/tcp"][0]["HostPort"],

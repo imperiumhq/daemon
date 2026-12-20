@@ -949,8 +949,8 @@ impl DockerAdapter {
                         "/containers/create",
                         Some(&json!({
                             "Image": image,
-                            "Entrypoint": ["/serveros-never-runs"],
-                            "Labels": {"com.serveros.scan": "1"},
+                            "Entrypoint": ["/imperium-never-runs"],
+                            "Labels": {"com.imperium.scan": "1"},
                             "NetworkDisabled": true,
                         })),
                         &[201],
@@ -1213,8 +1213,8 @@ mod tests {
             Some(("registry.example.com:5000/team/app".into(), "latest".into()))
         );
         assert_eq!(
-            split_reference("ghcr.io/serveroshq/panel:1.4"),
-            Some(("ghcr.io/serveroshq/panel".into(), "1.4".into()))
+            split_reference("ghcr.io/imperiumhq/panel:1.4"),
+            Some(("ghcr.io/imperiumhq/panel".into(), "1.4".into()))
         );
         assert_eq!(split_reference("redis@sha256:abc"), None);
         assert_eq!(split_reference("sha256:abc"), None);

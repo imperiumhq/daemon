@@ -16,7 +16,7 @@ use thiserror::Error;
 pub enum ServiceError {
     #[error("{0} is not a managed service; adopt it first")]
     NotManaged(String),
-    #[error("{service} cannot be {action:?}ed: it is run by {manager}, which ServerOS can observe but not control")]
+    #[error("{service} cannot be {action:?}ed: it is run by {manager}, which Imperium can observe but not control")]
     Unsupported {
         service: String,
         action: ServiceAction,

@@ -44,7 +44,7 @@ pub fn preview(service: &DiscoveredService) -> AdoptionPreview {
                 AdoptedCapability::Lifecycle | AdoptedCapability::Logs,
                 RunBy::Observed { manager },
             ) => {
-                format!("run by {manager}; ServerOS does not know how to bring it back if it stopped it")
+                format!("run by {manager}; Imperium does not know how to bring it back if it stopped it")
             }
             (AdoptedCapability::Deploy | AdoptedCapability::Rollback, _) => {
                 "no source or build definition was found for it".into()

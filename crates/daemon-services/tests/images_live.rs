@@ -1,4 +1,4 @@
-//! Against a real Docker: `SERVEROS_LIVE_DOCKER=1 cargo test -p daemon-services
+//! Against a real Docker: `IMPERIUM_LIVE_DOCKER=1 cargo test -p daemon-services
 //! --test images_live -- --ignored --nocapture`. Needs a container named
 //! `sos-upd-app` running an image whose tag the registry has moved on from.
 
@@ -7,7 +7,7 @@ use daemon_services::docker::DockerAdapter;
 #[tokio::test]
 #[ignore]
 async fn lists_reads_packages_and_updates_a_real_container() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     let docker = DockerAdapter::default();
@@ -31,7 +31,7 @@ async fn lists_reads_packages_and_updates_a_real_container() {
     let packages = docker.image_packages(&image).await.unwrap();
     println!("os {} manager {}", packages["os"], packages["manager"]);
 
-    if let Ok(debian) = std::env::var("SERVEROS_LIVE_DEBIAN_IMAGE") {
+    if let Ok(debian) = std::env::var("IMPERIUM_LIVE_DEBIAN_IMAGE") {
         let packages = docker.image_packages(&debian).await.unwrap();
         println!(
             "debian os {} manager {} packages {} first {}",
@@ -72,7 +72,7 @@ async fn lists_reads_packages_and_updates_a_real_container() {
 #[tokio::test]
 #[ignore]
 async fn a_new_image_that_wont_start_puts_the_old_container_back() {
-    if std::env::var("SERVEROS_LIVE_ROLLBACK").is_err() {
+    if std::env::var("IMPERIUM_LIVE_ROLLBACK").is_err() {
         return;
     }
     let docker = DockerAdapter::default();
@@ -91,11 +91,11 @@ async fn a_new_image_that_wont_start_puts_the_old_container_back() {
 #[tokio::test]
 #[ignore]
 async fn removes_only_what_nothing_uses() {
-    if std::env::var("SERVEROS_LIVE_PRUNE").is_err() {
+    if std::env::var("IMPERIUM_LIVE_PRUNE").is_err() {
         return;
     }
     let docker = DockerAdapter::default();
-    let image = std::env::var("SERVEROS_LIVE_PRUNE_IMAGE").unwrap();
+    let image = std::env::var("IMPERIUM_LIVE_PRUNE_IMAGE").unwrap();
     let done = docker
         .prune(
             std::slice::from_ref(&image),
