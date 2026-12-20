@@ -330,16 +330,6 @@ fn machine_id(app: &App) -> String {
         .clone()
 }
 
-/// This machine, as the machine copy jobs see it.
-fn clone_machine(app: &App) -> daemon_machine_clone::Machine<'_> {
-    daemon_machine_clone::Machine {
-        root: std::path::PathBuf::from("/"),
-        paths: app.paths.clone(),
-        state: &app.state,
-        machine_id: machine_id(app),
-    }
-}
-
 /// For the actions log: how many backups of the service the machine keeps,
 /// when the panel said.
 fn kept_note(app: &App, keep: Option<usize>) -> String {
@@ -1934,117 +1924,15 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::CloneReceiver { public_key } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneReceive { open: true }))?;
-            let mut cancel = ctx.cancel.clone();
-            let result = daemon_machine_clone::receiver::set_up(
-                &clone_machine(&app),
-                &public_key,
-                &mut cancel,
-                &ctx.progress,
-            )
-            .await;
-            grant.finish(&result.as_ref().map(|_| ()), Some("machine copy receiver"));
-            result
-        }
-
-        Job::CloneSend {
-            host,
-            port,
-            user: _,
-            private_key,
-            host_key,
-            final_round,
-        } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneSend {
-                host: host.clone(),
-                stop_writers: final_round,
-            }))?;
-            let mut cancel = ctx.cancel.clone();
-            let target = daemon_machine_clone::send::Target {
-                host: &host,
-                port,
-                private_key: &private_key,
-                host_key: &host_key,
-            };
-            let result = daemon_machine_clone::send::send(
-                &clone_machine(&app),
-                target,
-                final_round,
-                &ctx.id.to_string(),
-                &mut cancel,
-                &ctx.progress,
-            )
-            .await;
-            grant.finish(
-                &result.as_ref().map(|_| ()),
-                Some(if final_round { "final copy" } else { "copy" }),
-            );
-            result
-        }
-
-        Job::CloneApply { reboot } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneApply))?;
-            let mut cancel = ctx.cancel.clone();
-            let result = daemon_machine_clone::apply::apply(
-                &clone_machine(&app),
-                reboot,
-                &mut cancel,
-                &ctx.progress,
-            )
-            .await;
-            grant.finish(
-                &result.as_ref().map(|_| ()),
-                Some(if reboot {
-                    "restarting after"
-                } else {
-                    "no restart"
-                }),
-            );
-            result
-        }
-
-        Job::CloneStop { disable } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneUnits {
-                units: Vec::new(),
-                start: false,
-            }))?;
-            let mut cancel = ctx.cancel.clone();
-            let result = daemon_machine_clone::writers::stop(&mut cancel, &ctx.progress).await;
-            if let (true, Ok(units)) = (disable, &result) {
-                daemon_machine_clone::writers::disable(units, &mut cancel, &ctx.progress).await;
-            }
-            grant.finish(
-                &result.as_ref().map(|_| ()),
-                result.as_ref().ok().map(|u| u.join(",")).as_deref(),
-            );
-            Ok(json!({ "stopped": result? }))
-        }
-
-        Job::CloneStart { units } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneUnits {
-                units: units.clone(),
-                start: true,
-            }))?;
-            let mut cancel = ctx.cancel.clone();
-            let (started, failed) =
-                daemon_machine_clone::writers::start(&units, true, &mut cancel, &ctx.progress)
-                    .await;
-            grant.finish::<String>(&Ok(()), Some(&format!("{} didn't start", failed.len())));
-            Ok(json!({ "started": started, "failed": failed }))
-        }
-
-        Job::CloneCleanup { public_key } => {
-            let grant = authorize(Operation::Machine(MachineOp::CloneReceive { open: false }))?;
-            let result = daemon_machine_clone::receiver::clean_up(
-                &clone_machine(&app),
-                &public_key,
-                &ctx.progress,
-            )
-            .await;
-            grant.finish(&result.as_ref().map(|_| ()), None);
-            result
-        }
+        Job::CloneReceiver { .. }
+        | Job::CloneSend { .. }
+        | Job::CloneApply { .. }
+        | Job::CloneStop { .. }
+        | Job::CloneStart { .. }
+        | Job::CloneCleanup { .. } => Err(Failure::new(
+            "unsupported",
+            "copying a whole machine isn't part of this daemon",
+        )),
 
         Job::Reboot => {
             let grant = authorize(Operation::Machine(MachineOp::Reboot))?;
