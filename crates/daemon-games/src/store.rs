@@ -1,0 +1,191 @@
+use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::model::ServerSpec;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        for dir in [
+            root.join("servers"),
+            root.join("volumes"),
+            root.join("backups"),
+        ] {
+            std::fs::create_dir_all(&dir)?;
+        }
+        restrict(&root.join("servers"));
+        Ok(Store { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn volume(&self, uuid: Uuid) -> PathBuf {
+        self.root.join("volumes").join(uuid.to_string())
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    fn spec_path(&self, uuid: Uuid) -> PathBuf {
+        self.root.join("servers").join(format!("{uuid}.json"))
+    }
+
+    pub fn save(&self, spec: &ServerSpec) -> Result<()> {
+        use std::io::Write;
+
+        let path = self.spec_path(spec.uuid);
+        let partial = path.with_extension("json.partial");
+        let json = serde_json::to_vec_pretty(spec)?;
+        let mut file = std::fs::File::create(&partial)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        std::fs::rename(&partial, &path)?;
+
+        let volume = self.volume(spec.uuid);
+        std::fs::create_dir_all(&volume)?;
+        Ok(())
+    }
+
+    pub fn load(&self, uuid: Uuid) -> Result<ServerSpec> {
+        let json = std::fs::read(self.spec_path(uuid)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::NotFound(uuid),
+            _ => Error::Io(e),
+        })?;
+        Ok(serde_json::from_slice(&json)?)
+    }
+
+    pub fn all(&self) -> Result<Vec<ServerSpec>> {
+        let mut specs = Vec::new();
+        for entry in std::fs::read_dir(self.root.join("servers"))?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(json) = std::fs::read(&path) else {
+                continue;
+            };
+            match serde_json::from_slice::<ServerSpec>(&json) {
+                Ok(spec) => specs.push(spec),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "skipping unreadable server")
+                }
+            }
+        }
+        specs.sort_by_key(|s| s.uuid);
+        Ok(specs)
+    }
+
+    pub fn remove(&self, uuid: Uuid, with_files: bool) -> Result<()> {
+        match std::fs::remove_file(self.spec_path(uuid)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(uuid))
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if with_files {
+            let volume = self.volume(uuid);
+            if volume.exists() {
+                std::fs::remove_dir_all(volume)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn disk_usage(&self, uuid: Uuid) -> u64 {
+        fn walk(path: &Path) -> u64 {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return 0;
+            };
+            if meta.is_dir() {
+                std::fs::read_dir(path)
+                    .map(|entries| entries.flatten().map(|e| walk(&e.path())).sum())
+                    .unwrap_or(0)
+            } else {
+                meta.len()
+            }
+        }
+        walk(&self.volume(uuid))
+    }
+}
+
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(uuid: Uuid) -> ServerSpec {
+        serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "image": "alpine:3",
+            "startup": "sh -c 'echo hi'",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn saves_loads_and_lists_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        store.save(&spec(a)).unwrap();
+        store.save(&spec(b)).unwrap();
+
+        assert_eq!(store.load(a).unwrap().uuid, a);
+        assert!(store.volume(a).is_dir());
+        assert_eq!(store.all().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_server_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let uuid = Uuid::new_v4();
+        assert!(matches!(store.load(uuid), Err(Error::NotFound(u)) if u == uuid));
+        assert!(matches!(store.remove(uuid, true), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn removing_can_keep_or_drop_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let keep = Uuid::new_v4();
+        let drop = Uuid::new_v4();
+        for uuid in [keep, drop] {
+            store.save(&spec(uuid)).unwrap();
+            std::fs::write(store.volume(uuid).join("world.dat"), b"12345").unwrap();
+        }
+        assert_eq!(store.disk_usage(keep), 5);
+
+        store.remove(keep, false).unwrap();
+        store.remove(drop, true).unwrap();
+        assert!(store.volume(keep).join("world.dat").is_file());
+        assert!(!store.volume(drop).exists());
+        assert!(store.all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn skips_files_that_are_not_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("servers/junk.json"), b"{").unwrap();
+        std::fs::write(dir.path().join("servers/notes.txt"), b"x").unwrap();
+        store.save(&spec(Uuid::new_v4())).unwrap();
+        assert_eq!(store.all().unwrap().len(), 1);
+    }
+}
