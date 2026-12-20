@@ -26,15 +26,15 @@ pub fn disconnect(paths: Paths, yes: bool) -> anyhow::Result<()> {
     require_root("disconnect")?;
 
     if !yes {
-        println!("This stops ServerOS managing this machine and deletes its credentials.");
-        println!("Every service keeps running exactly as it is. The daemon binary stays for `serverosd enrol`.");
+        println!("This stops the panel managing this machine and deletes its credentials.");
+        println!("Every service keeps running exactly as it is. The daemon binary stays for `imperiumd enrol`.");
         println!("Re-run with --yes to proceed.");
         return Ok(());
     }
 
     if let Ok(audit) = AuditLog::open(&paths.actions_log()) {
         let _ = audit.record(Entry {
-            actor: &Actor::local("serverosd disconnect"),
+            actor: &Actor::local("imperiumd disconnect"),
             action: "daemon.disconnect",
             target: "this machine",
             outcome: Outcome::Ok,
@@ -55,7 +55,7 @@ pub fn disconnect(paths: Paths, yes: bool) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(file);
     }
 
-    println!("Disconnected. Services are untouched. Revoke the machine in the panel to finish, and run `serverosd uninstall --yes` to remove the daemon entirely.");
+    println!("Disconnected. Services are untouched. Revoke the machine in the panel to finish, and run `imperiumd uninstall --yes` to remove the daemon entirely.");
 
     Ok(())
 }
@@ -84,7 +84,7 @@ pub fn run(paths: Paths, yes: bool, plan_only: bool) -> anyhow::Result<()> {
 
     if let Ok(audit) = AuditLog::open(&paths.actions_log()) {
         let _ = audit.record(Entry {
-            actor: &Actor::local("serverosd uninstall"),
+            actor: &Actor::local("imperiumd uninstall"),
             action: "daemon.uninstall",
             target: "this machine",
             outcome: Outcome::Started,

@@ -32,7 +32,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             name: "config",
             ok: false,
             detail: e.to_string(),
-            fix: Some("Run `serverosd enrol --token …` to enrol this machine.".into()),
+            fix: Some("Run `imperiumd enrol --token …` to enrol this machine.".into()),
         },
     });
 
@@ -47,7 +47,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             Ok(_) => Check { name: "credentials", ok: false, detail: "client certificate has expired".into(), fix: Some("Re-enrol the machine from the panel.".into()) },
             Err(e) => Check { name: "credentials", ok: false, detail: e.to_string(), fix: Some("Re-enrol the machine.".into()) },
         },
-        Err(e) => Check { name: "credentials", ok: false, detail: e.to_string(), fix: Some("Run `serverosd enrol`.".into()) },
+        Err(e) => Check { name: "credentials", ok: false, detail: e.to_string(), fix: Some("Run `imperiumd enrol`.".into()) },
     });
 
     let key_mode = std::fs::metadata(paths.private_key())
@@ -156,7 +156,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             "not running".into()
         },
         fix: (!running)
-            .then(|| "systemctl start serverosd; then `journalctl -u serverosd -n 50`".into()),
+            .then(|| "systemctl start imperiumd; then `journalctl -u imperiumd -n 50`".into()),
     });
 
     let mut failures = 0;

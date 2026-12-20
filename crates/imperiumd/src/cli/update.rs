@@ -18,7 +18,7 @@ pub fn run(paths: Paths, to: Option<String>, check_only: bool) -> anyhow::Result
     );
     let client = Client::new(
         daemon_identity::panel_trust(&paths)?,
-        format!("serverosd/{current} (update-check)"),
+        format!("imperiumd/{current} (update-check)"),
     );
     let response = rt.block_on(client.get(&url))?;
 
@@ -56,7 +56,7 @@ pub fn run(paths: Paths, to: Option<String>, check_only: bool) -> anyhow::Result
         Decision::NeedsApproval(reason) => {
             println!("decision:  needs approval: {reason}");
             println!(
-                "           run `serverosd update --to {}` to install it explicitly",
+                "           run `imperiumd update --to {}` to install it explicitly",
                 candidate.version
             );
             return Ok(());
@@ -87,7 +87,7 @@ pub fn run(paths: Paths, to: Option<String>, check_only: bool) -> anyhow::Result
         installed.to,
         installed.previous_binary.display()
     );
-    println!("restart to apply: systemctl restart serverosd");
+    println!("restart to apply: systemctl restart imperiumd");
 
     Ok(())
 }

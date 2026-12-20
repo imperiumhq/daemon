@@ -248,7 +248,7 @@ async fn self_health(app: Arc<App>) {
                 app.raise(Event {
                     kind: EventKind::DaemonRestarted,
                     severity: Severity::Warning,
-                    summary: "serverosd restarted itself".into(),
+                    summary: "imperiumd restarted itself".into(),
                     detail: Some(reason),
                     service: None,
                     data: Default::default(),
@@ -348,7 +348,7 @@ async fn updates(app: Arc<App>) {
                 app.raise(Event {
                     kind: EventKind::UpdateRolledBack,
                     severity: Severity::Warning,
-                    summary: format!("serverosd {} was not installed", candidate.version),
+                    summary: format!("imperiumd {} was not installed", candidate.version),
                     detail: Some(note),
                     service: None,
                     data: Default::default(),
@@ -400,7 +400,7 @@ async fn update_checks(app: Arc<App>) {
 async fn check_once(app: &App, url: &str) -> anyhow::Result<Option<daemon_selfupdate::Candidate>> {
     let client = daemon_http::Client::new(
         daemon_identity::panel_trust(&app.paths)?,
-        format!("serverosd/{} (update-check)", app.build.version),
+        format!("imperiumd/{} (update-check)", app.build.version),
     );
     let response = client.get(url).await?;
     match response.status {

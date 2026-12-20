@@ -124,7 +124,7 @@ impl Supervisor {
                 kind: EventKind::DaemonRestarted,
                 severity: Severity::Warning,
                 summary: format!(
-                    "serverosd is using {} MB of memory, above its {} MB budget",
+                    "imperiumd is using {} MB of memory, above its {} MB budget",
                     rss / (1024 * 1024),
                     RSS_WARN_BYTES / (1024 * 1024)
                 ),

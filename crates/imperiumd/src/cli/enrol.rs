@@ -41,7 +41,7 @@ pub fn run(
         })
         .transpose()?;
 
-    println!("ServerOS daemon {} enrolment", BuildInfo::current().version);
+    println!("Imperium daemon {} enrolment", BuildInfo::current().version);
     println!();
     println!("This will:");
     println!("  1. check this machine can run the daemon");
@@ -71,7 +71,7 @@ pub fn run(
     }
 
     if Identity::exists(&paths) {
-        anyhow::bail!("this machine is already enrolled ({}). Run `serverosd disconnect` first to enrol it somewhere else.", paths.config_file().display());
+        anyhow::bail!("this machine is already enrolled ({}). Run `imperiumd disconnect` first to enrol it somewhere else.", paths.config_file().display());
     }
 
     if let Some(free) = free_bytes(paths.state_dir.parent().unwrap_or(Path::new("/"))) {
@@ -168,9 +168,9 @@ pub fn run(
         println!("Discovery is off for this machine, so nothing is scanned until it's turned on.");
     }
     println!();
-    println!("  status:    serverosd status");
+    println!("  status:    imperiumd status");
     println!("  audit log: {}", paths.actions_log().display());
-    println!("  remove:    serverosd uninstall --yes");
+    println!("  remove:    imperiumd uninstall --yes");
 
     Ok(())
 }

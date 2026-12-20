@@ -69,10 +69,10 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
     };
 
     let config = Config::load(&paths.config_file()).map_err(|e| {
-        anyhow::anyhow!("{e}. Run `serverosd enrol --token …` to enrol this machine.")
+        anyhow::anyhow!("{e}. Run `imperiumd enrol --token …` to enrol this machine.")
     })?;
     let identity = Identity::load(&paths)
-        .map_err(|e| anyhow::anyhow!("{e}. Run `serverosd enrol` to (re-)enrol this machine."))?;
+        .map_err(|e| anyhow::anyhow!("{e}. Run `imperiumd enrol` to (re-)enrol this machine."))?;
 
     if let Err(e) = identity.check_validity(time::OffsetDateTime::now_utc().unix_timestamp()) {
         warn!(error = %e, "client certificate is not currently valid; the panel will refuse the connection until it is rotated");
@@ -157,8 +157,8 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             app.raise(daemon_protocol::Event {
                 kind: daemon_protocol::EventKind::DaemonRestarted,
                 severity: daemon_protocol::Severity::Critical,
-                summary: format!("serverosd has started {recent_starts} times in ten minutes"),
-                detail: Some("Something is crashing it on start. Customer services are unaffected; check `journalctl -u serverosd`.".into()),
+                summary: format!("imperiumd has started {recent_starts} times in ten minutes"),
+                detail: Some("Something is crashing it on start. Customer services are unaffected; check `journalctl -u imperiumd`.".into()),
                 service: None,
                 data: Default::default(),
                 suggested_action: None,
@@ -192,7 +192,7 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
             }
         }
 
-        info!("serverosd stopped");
+        info!("imperiumd stopped");
         let _ = std::fs::remove_file(paths.control_socket());
     });
 

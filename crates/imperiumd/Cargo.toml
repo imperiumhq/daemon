@@ -3,7 +3,7 @@ name = "imperiumd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The ImperiumHQ daemon: one static binary that connects a machine to the panel and hosts its game servers"
+description = "The Imperium daemon: one static binary that connects a machine to the panel and hosts its game servers"
 
 [[bin]]
 name = "imperiumd"

@@ -13,7 +13,7 @@ pub fn serve(app: Arc<App>) {
     let listener = match UnixListener::bind(&path) {
         Ok(l) => l,
         Err(e) => {
-            warn!(error = %e, path = %path.display(), "local control socket unavailable; `serverosd status` will not work");
+            warn!(error = %e, path = %path.display(), "local control socket unavailable; `imperiumd status` will not work");
             return;
         }
     };
