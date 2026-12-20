@@ -25,6 +25,7 @@ pub mod schedule;
 pub mod search;
 pub mod serve;
 pub mod server;
+pub mod settings;
 pub mod sftp;
 pub mod sftp_limit;
 pub mod sftp_users;
