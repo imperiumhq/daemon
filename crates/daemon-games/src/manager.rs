@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use bollard::models::{ContainerCreateBody, HostConfig};
 use daemon_protocol::StreamFrame;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -90,7 +91,18 @@ impl Manager {
             )));
         }
         self.store.save(&spec)?;
-        Ok(self.insert(spec))
+        let server = self.insert(spec);
+        if server.spec().install.is_some() {
+            server.set_state(ServerState::Installing);
+            let manager = Arc::clone(self);
+            let target = Arc::clone(&server);
+            tokio::spawn(async move {
+                if let Err(e) = manager.install(&target).await {
+                    warn!(server = %target.uuid, error = %e, "install failed");
+                }
+            });
+        }
+        Ok(server)
     }
 
     pub async fn update(&self, spec: ServerSpec) -> Result<Arc<Server>> {
@@ -107,6 +119,7 @@ impl Manager {
         server.set_state(ServerState::Stopping);
         let spec = server.spec();
         self.runtime.remove(&spec.container_name()).await?;
+        self.runtime.remove(&installer_name(&spec)).await?;
         self.store.remove(uuid, true)?;
         self.servers
             .write()
@@ -142,6 +155,9 @@ impl Manager {
         let state = server.state();
         if state.is_up() {
             return Err(Error::Conflict("the server is already running".into()));
+        }
+        if state == ServerState::Installing {
+            return Err(Error::Conflict("the server is still installing".into()));
         }
         server.set_state(ServerState::Starting);
         if let Err(e) = self.boot(server).await {
@@ -321,9 +337,119 @@ impl Manager {
         Ok(())
     }
 
+    pub async fn reinstall(self: &Arc<Self>, uuid: Uuid) -> Result<()> {
+        let server = self.get(uuid)?;
+        if server.spec().install.is_none() {
+            return Err(Error::Invalid("the server has no install script".into()));
+        }
+        if server.state().is_up() || server.state() == ServerState::Installing {
+            return Err(Error::Conflict(
+                "stop the server before reinstalling it".into(),
+            ));
+        }
+        server.set_state(ServerState::Installing);
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = manager.install(&server).await {
+                warn!(server = %server.uuid, error = %e, "install failed");
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn install(&self, server: &Arc<Server>) -> Result<()> {
+        let _power = server.power.lock().await;
+        server.set_state(ServerState::Installing);
+        server.set_install_error(None);
+        let result = self.run_installer(server).await;
+        if let Err(e) = &result {
+            server.set_install_error(Some(e.to_string()));
+            server
+                .console
+                .emit(Event::Install(format!("install failed: {e}")));
+        } else {
+            server
+                .console
+                .emit(Event::Install("install finished".into()));
+        }
+        server.set_state(ServerState::Offline);
+        result
+    }
+
+    async fn run_installer(&self, server: &Arc<Server>) -> Result<()> {
+        let spec = server.spec();
+        let Some(install) = spec.install.clone() else {
+            return Ok(());
+        };
+        server
+            .console
+            .emit(Event::Install(format!("installing with {}", install.image)));
+        self.runtime.ensure_image(&install.image).await?;
+
+        let volume = self.store.volume(spec.uuid);
+        std::fs::create_dir_all(&volume)?;
+        let scripts = self
+            .store
+            .root()
+            .join("install")
+            .join(spec.uuid.to_string());
+        std::fs::create_dir_all(&scripts)?;
+        std::fs::write(
+            scripts.join("install.sh"),
+            install.script.replace("\r\n", "\n"),
+        )?;
+
+        let name = installer_name(&spec);
+        let body = ContainerCreateBody {
+            image: Some(install.image.clone()),
+            cmd: Some(vec![
+                install.entrypoint.clone(),
+                "/mnt/install/install.sh".into(),
+            ]),
+            env: Some(spec.environment()),
+            working_dir: Some("/mnt/server".into()),
+            tty: Some(false),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            host_config: Some(HostConfig {
+                binds: Some(vec![
+                    format!("{}:/mnt/server:z", volume.display()),
+                    format!("{}:/mnt/install:ro,z", scripts.display()),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.runtime.create(&name, body).await?;
+        let attached = self.runtime.attach(&name, true).await?;
+        let mut output = attached.output;
+        let log_target = Arc::clone(server);
+        let pump = tokio::spawn(async move {
+            while let Some(Ok(chunk)) = output.next().await {
+                log_target.console.push_bytes(&chunk.into_bytes());
+            }
+            log_target.console.flush();
+        });
+        self.runtime.start(&name).await?;
+        let code = self.runtime.wait(&name).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
+        self.runtime.remove(&name).await?;
+        let _ = std::fs::remove_dir_all(&scripts);
+        match code? {
+            0 => Ok(()),
+            code => Err(Error::Runtime(format!(
+                "the install script exited with code {code}"
+            ))),
+        }
+    }
+
     pub async fn shutdown(&self) {
         for server in self.list() {
             server.set_stdin(None).await;
         }
     }
+}
+
+pub fn installer_name(spec: &ServerSpec) -> String {
+    format!("{}-installer", spec.container_name())
 }
