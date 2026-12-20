@@ -86,7 +86,7 @@ pub async fn enrol(
 ) -> Result<(EnrolResponse, Identity), EnrolError> {
     let csr = key.certificate_request("pending", hostname)?;
     let pinned = matches!(trust, Trust::Pinned(_));
-    let client = Client::new(trust, format!("serverosd/{daemon_version} (enrol)"));
+    let client = Client::new(trust, format!("imperiumd/{daemon_version} (enrol)"));
     let request = EnrolRequest {
         token,
         csr: &csr,

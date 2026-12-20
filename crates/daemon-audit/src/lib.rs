@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn a_line_says_which_job_and_which_mcp_call_asked() {
-        let actor = Actor::user("dylan@serveros.com")
+        let actor = Actor::user("admin@example.com")
             .with("job", "4093bc88-f7f3-43cf-84f6-de582c53ece2")
             .with("via", "mcp")
             .with("client", "Claude Desktop")
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn lines_read_like_prose_not_json() {
-        let actor = Actor::user("dylan@serveros.com");
+        let actor = Actor::user("admin@example.com");
         let line = format_line(
             &Entry {
                 actor: &actor,
@@ -289,7 +289,7 @@ mod tests {
             OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
         );
 
-        assert!(line.starts_with("2027-01-15T08:00:00Z  user dylan@serveros.com"));
+        assert!(line.starts_with("2027-01-15T08:00:00Z  user admin@example.com"));
         assert!(line.contains("service.restart"));
         assert!(line.contains("nginx.service"));
         assert!(line.contains("ok  (1.2s)"));
@@ -319,7 +319,7 @@ mod tests {
     fn around_writes_start_and_outcome() {
         let dir = tempfile::tempdir().unwrap();
         let log = AuditLog::open(&dir.path().join("actions.log")).unwrap();
-        let actor = Actor::local("serverosd uninstall");
+        let actor = Actor::local("imperiumd uninstall");
 
         let result: Result<u8, String> = log.around(&actor, "service.stop", "app.service", || {
             Err("unit not found".into())

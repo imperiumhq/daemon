@@ -527,7 +527,7 @@ mod tests {
         Command {
             actor: Actor {
                 kind: ActorKind::User,
-                name: "dylan@serveros.com".into(),
+                name: "admin@example.com".into(),
                 id: None,
                 via: None,
                 client: None,

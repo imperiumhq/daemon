@@ -360,7 +360,7 @@ const NEXT_ATTEMPT_AFTER: Duration = Duration::from_millis(250);
 
 /// Connects to whichever address answers first, IPv6 and IPv4 taken in
 /// turn and each new attempt started 250ms after the last (Happy
-/// Eyeballs, RFC 8305). serveros.com is behind Cloudflare, which has IPv6
+/// Eyeballs, RFC 8305). imperiumpanel.com is behind Cloudflare, which has IPv6
 /// addresses; on a machine whose IPv6 looks set up but goes nowhere, one
 /// attempt at a time hung on the first address until the request timed
 /// out, while curl on the same machine was fine.
