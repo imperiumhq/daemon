@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Got a rough idea rather than a clear request? [Discussions](https://github.com/serveroshq/panel/discussions) is a better place to start.
+        Got a rough idea rather than a clear request? [Discussions](https://github.com/imperiumhq/daemon/discussions) is a better place to start.
   - type: textarea
     id: problem
     attributes:
