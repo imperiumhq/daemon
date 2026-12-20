@@ -74,8 +74,40 @@ the container runtime.
 | `daemon-selfupdate` | Signed, policy-gated updates with automatic rollback |
 | `daemon-uninstall` | The manifest of what the daemon created, and its removal |
 | `daemon-network` | Project networks: WireGuard interfaces, their firewall rules, forwarders |
+| `daemon-games` | Game servers in containers: power, console, stats, installs, files, backups |
 | `imperiumd` | The binary: CLI, control loop, job handler, workers |
 | `release-tool` | Key generation, signing, and manifests for CI |
+
+## Game servers
+
+`imperiumd games serve` runs the game server API on its own, next to (or
+instead of) the panel connection. It talks to Docker or Podman over the
+socket you give it and keeps each server's files in a volume under
+`/var/lib/imperium/games`.
+
+```sh
+export IMPERIUM_GAMES_TOKEN=$(openssl rand -hex 24)
+imperiumd games serve --listen 127.0.0.1:8090 --socket /var/run/docker.sock
+```
+
+Every request carries `Authorization: Bearer $IMPERIUM_GAMES_TOKEN` (the
+websocket also takes `?token=`). The routes follow the Wings shape:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/system` | Version and whether the container runtime answers |
+| `GET, POST /api/servers` | List servers, create one from a spec |
+| `GET, PUT, DELETE /api/servers/{uuid}` | Read, change or remove a server |
+| `POST /api/servers/{uuid}/power` | `{"action": "start" \| "stop" \| "restart" \| "kill"}` |
+| `POST /api/servers/{uuid}/commands` | `{"commands": ["say hi"]}` |
+| `GET /api/servers/{uuid}/logs?size=100` | The last console lines |
+| `POST /api/servers/{uuid}/reinstall` | Run the install script again |
+| `GET /api/servers/{uuid}/ws` | Console, status and stats as they happen |
+| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory` |
+| `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
+
+Stopping sends the server's stop command (or signal), waits, then kills it.
+A server that exits on its own is marked crashed.
 
 ## Building
 
