@@ -584,23 +584,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "daemon-machine-clone"
-version = "0.1.0"
-dependencies = [
- "daemon-core",
- "daemon-jobs",
- "daemon-state",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "toml",
- "uuid",
-]
-
-[[package]]
 name = "daemon-network"
 version = "0.1.0"
 dependencies = [
@@ -1207,7 +1190,6 @@ dependencies = [
  "daemon-import",
  "daemon-inventory",
  "daemon-jobs",
- "daemon-machine-clone",
  "daemon-network",
  "daemon-protocol",
  "daemon-selfupdate",
