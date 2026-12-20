@@ -636,7 +636,7 @@ mod tests {
 
     /// The shape of production's config: three named loggers into one
     /// file, a catch-all, a loopback-only server, an HTTP redirect server,
-    /// a skipped host, and ServerOS's own site with a file of its own.
+    /// a skipped host, and Imperium's own site with a file of its own.
     fn production() -> Value {
         json!({
             "logging": {"logs": {
@@ -644,19 +644,19 @@ mod tests {
                 "log0": {"encoder": {"format": "json"}, "include": ["http.log.access.log0"], "writer": {"filename": "/var/log/caddy/access.log", "output": "file"}},
                 "log1": {"encoder": {"format": "json"}, "include": ["http.log.access.log1"], "writer": {"filename": "/var/log/caddy/access.log", "output": "file"}},
                 "log2": {"encoder": {"format": "json"}, "include": ["http.log.access.log2"], "writer": {"filename": "/var/log/caddy/access.log", "output": "file"}},
-                "log3": {"encoder": {"format": "json"}, "include": ["http.log.access.log3"], "writer": {"filename": "/var/log/serveros-traffic/grafana.log", "output": "file"}}
+                "log3": {"encoder": {"format": "json"}, "include": ["http.log.access.log3"], "writer": {"filename": "/var/log/imperium-traffic/grafana.log", "output": "file"}}
             }},
             "apps": {"http": {"servers": {
                 "srv0": {"listen": ["127.0.0.1:9123"], "routes": [{"match": [{"host": ["127.0.0.1"]}], "handle": []}]},
                 "srv1": {
                     "listen": [":443"],
-                    "logs": {"default_logger_name": "log2", "logger_names": {"gateway.serveros.com": ["log1"], "graf.serveros.com": ["log3"], "releases.serveros.com": ["log0"]}, "skip_hosts": ["origin-cert.localhost"]},
+                    "logs": {"default_logger_name": "log2", "logger_names": {"gateway.imperiumpanel.com": ["log1"], "graf.imperiumpanel.com": ["log3"], "releases.imperiumpanel.com": ["log0"]}, "skip_hosts": ["origin-cert.localhost"]},
                     "routes": [
-                        {"match": [{"host": ["releases.serveros.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/serveros-releases/shared/public/releases/daemon"}]}, {"handle": [{"handler": "file_server"}]}]}], "terminal": true},
+                        {"match": [{"host": ["releases.imperiumpanel.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/imperium-releases/shared/public/releases/daemon"}]}, {"handle": [{"handler": "file_server"}]}]}], "terminal": true},
                         {"match": [{"host": ["origin-cert.localhost"]}], "handle": [{"handler": "static_response", "status_code": 404}]},
-                        {"match": [{"host": ["gateway.serveros.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/serveros/public"}]}, {"handle": [{"handler": "reverse_proxy", "transport": {"protocol": "fastcgi"}, "upstreams": [{"dial": "unix//run/php/php8.4-fpm.sock"}]}]}]}]},
-                        {"match": [{"host": ["graf.serveros.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:3000"}]}]}]}]},
-                        {"handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/serveros/public"}]}, {"handle": [{"handler": "reverse_proxy", "transport": {"protocol": "fastcgi"}, "upstreams": [{"dial": "unix//run/php/php8.4-fpm.sock"}]}]}]}], "terminal": true}
+                        {"match": [{"host": ["gateway.imperiumpanel.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/imperium/public"}]}, {"handle": [{"handler": "reverse_proxy", "transport": {"protocol": "fastcgi"}, "upstreams": [{"dial": "unix//run/php/php8.4-fpm.sock"}]}]}]}]},
+                        {"match": [{"host": ["graf.imperiumpanel.com"]}], "handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:3000"}]}]}]}]},
+                        {"handle": [{"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "root": "/var/www/imperium/public"}]}, {"handle": [{"handler": "reverse_proxy", "transport": {"protocol": "fastcgi"}, "upstreams": [{"dial": "unix//run/php/php8.4-fpm.sock"}]}]}]}], "terminal": true}
                     ]
                 },
                 "srv2": {"listen": [":80"], "routes": [{"handle": [{"handler": "static_response", "headers": {"Location": ["https://{http.request.host}{http.request.uri}"]}, "status_code": 301}]}]},
@@ -688,9 +688,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                (vec!["releases.serveros.com".to_string()], false),
-                (vec!["gateway.serveros.com".to_string()], false),
-                (vec!["graf.serveros.com".to_string()], false),
+                (vec!["releases.imperiumpanel.com".to_string()], false),
+                (vec!["gateway.imperiumpanel.com".to_string()], false),
+                (vec!["graf.imperiumpanel.com".to_string()], false),
                 (vec![], true),
                 (vec!["quiet.test".to_string()], false),
                 (vec!["plain.test".to_string()], false),
@@ -707,13 +707,13 @@ mod tests {
         assert_eq!(found[3].logs, vec![access]);
         assert_eq!(
             found[2].logs[0].path,
-            PathBuf::from("/var/log/serveros-traffic/grafana.log")
+            PathBuf::from("/var/log/imperium-traffic/grafana.log")
         );
         assert_eq!(
             found[0].roots,
-            vec!["/var/www/serveros-releases/shared/public/releases/daemon"]
+            vec!["/var/www/imperium-releases/shared/public/releases/daemon"]
         );
-        assert_eq!(found[3].roots, vec!["/var/www/serveros/public"]);
+        assert_eq!(found[3].roots, vec!["/var/www/imperium/public"]);
         assert_eq!(found[3].sockets, vec!["/run/php/php8.4-fpm.sock"]);
         assert_eq!(found[2].upstream_ports, vec![3000]);
         assert_eq!(found[3].listen, vec![443]);

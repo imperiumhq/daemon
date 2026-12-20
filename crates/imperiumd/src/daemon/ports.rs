@@ -27,7 +27,7 @@ pub enum Step {
         args: Vec<String>,
         first: bool,
     },
-    /// A rule in ServerOS's nftables chain, by handle.
+    /// A rule in Imperium's nftables chain, by handle.
     NftDelete(u64),
     NftAdd(String),
     /// `iptables -D INPUT …`.
@@ -36,7 +36,7 @@ pub enum Step {
     IptInsert(Vec<String>),
 }
 
-/// The changes that open or close `port/proto`, or why ServerOS won't.
+/// The changes that open or close `port/proto`, or why Imperium won't.
 pub fn plan(ruleset: &Ruleset, port: u16, proto: &str, open: bool) -> Result<Vec<Step>, String> {
     let (exposure, because) = ruleset.exposure(port, proto);
     let done = if open {
@@ -51,7 +51,7 @@ pub fn plan(ruleset: &Ruleset, port: u16, proto: &str, open: bool) -> Result<Vec
     let name = firewall::backend_name(ruleset.backend);
     if !ruleset.readable {
         return Err(format!(
-            "Couldn't read {name}'s rules, so ServerOS won't change them. Check `{name}` works on the machine."
+            "Couldn't read {name}'s rules, so Imperium won't change them. Check `{name}` works on the machine."
         ));
     }
     if !open {
@@ -93,7 +93,7 @@ pub fn plan(ruleset: &Ruleset, port: u16, proto: &str, open: bool) -> Result<Vec
                 });
                 Some(("allow", blocked_by_rule))
             } else if !open && !matches!(now, Exposure::Blocked | Exposure::Restricted) {
-                // Open, or a rule ServerOS can't read may let it in: a deny
+                // Open, or a rule Imperium can't read may let it in: a deny
                 // ahead of everything settles it either way.
                 Some(("deny", !left.chains[0].rules.is_empty()))
             } else {
@@ -126,17 +126,17 @@ pub fn plan(ruleset: &Ruleset, port: u16, proto: &str, open: bool) -> Result<Vec
             if open {
                 // An accept here can't undo a drop in another table: every
                 // input chain has to let it through. When other tables let
-                // it in over IPv4 or IPv6, ServerOS's own drops still go,
+                // it in over IPv4 or IPv6, Imperium's own drops still go,
                 // and the check afterwards says what's still blocked.
                 let mut others = ruleset.clone();
                 others.chains.retain(|c| !c.managed);
                 match others.exposure(port, proto) {
                     (Exposure::Open | Exposure::Docker, _) => {}
                     (Exposure::Restricted, why) => {
-                        return Err(format!("{spec} is allowed only from some addresses by nftables rules outside ServerOS's own ({why}). Change it where those are set up, usually /etc/nftables.conf."));
+                        return Err(format!("{spec} is allowed only from some addresses by nftables rules outside Imperium's own ({why}). Change it where those are set up, usually /etc/nftables.conf."));
                     }
                     (_, why) => {
-                        return Err(format!("{spec} is blocked by nftables rules outside ServerOS's own ({why}). Change it where those are set up, usually /etc/nftables.conf."));
+                        return Err(format!("{spec} is blocked by nftables rules outside Imperium's own ({why}). Change it where those are set up, usually /etc/nftables.conf."));
                     }
                 }
             } else {
@@ -213,7 +213,7 @@ fn words(words: &[&str]) -> Vec<String> {
 /// Why closing this port is refused, if it is.
 pub fn refuse_close(port: u16, ssh_ports: &[u16], docker_ports: &[u16]) -> Option<String> {
     if ssh_ports.contains(&port) {
-        return Some(format!("Port {port} is SSH. Closing it could lock everyone out of this machine, so ServerOS won't. To limit who can reach it, allow only your own addresses on the machine."));
+        return Some(format!("Port {port} is SSH. Closing it could lock everyone out of this machine, so Imperium won't. To limit who can reach it, allow only your own addresses on the machine."));
     }
     if docker_ports.contains(&port) {
         return Some(format!("Port {port} is published by a Docker container. Docker's rules come before the firewall's, so a firewall rule wouldn't close it. Publish it on 127.0.0.1 instead (\"127.0.0.1:{port}:\" and the container's port, in the compose file's ports) and redeploy."));
@@ -417,7 +417,7 @@ async fn apply(ctx: &JobContext, step: &Step) -> Result<(), Failure> {
     }
 }
 
-/// Where ServerOS keeps its nftables table between restarts.
+/// Where Imperium keeps its nftables table between restarts.
 pub fn nft_saved(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join("firewall.nft")
 }
@@ -444,7 +444,7 @@ pub async fn persist(ctx: &JobContext, backend: FirewallBackend, state_dir: &Pat
     }
 }
 
-/// Put ServerOS's nftables table back after a reboot, when it isn't there.
+/// Put Imperium's nftables table back after a reboot, when it isn't there.
 pub async fn restore(backend: FirewallBackend, state_dir: &Path) {
     let saved = nft_saved(state_dir);
     if backend != FirewallBackend::Nftables || !saved.exists() {
@@ -462,8 +462,8 @@ pub async fn restore(backend: FirewallBackend, state_dir: &Path) {
     }
     let path = saved.to_string_lossy().into_owned();
     match exec::output("nft", &["-f", &path], Duration::from_secs(15)).await {
-        Some(_) => tracing::info!("restored ServerOS's nftables rules"),
-        None => tracing::warn!(path, "could not restore ServerOS's nftables rules"),
+        Some(_) => tracing::info!("restored Imperium's nftables rules"),
+        None => tracing::warn!(path, "could not restore Imperium's nftables rules"),
     }
 }
 
@@ -481,7 +481,7 @@ To                         Action      From
 22/tcp                     ALLOW IN    Anywhere
 5432/tcp                   ALLOW IN    Anywhere
 6000:6010/tcp              ALLOW IN    Anywhere
-6379/tcp                   DENY IN     Anywhere                   # ServerOS
+6379/tcp                   DENY IN     Anywhere                   # Imperium
 ";
 
     fn ufw_add(args: &[&str], first: bool) -> Step {
@@ -507,7 +507,7 @@ To                         Action      From
 
         assert_eq!(
             plan(&ruleset, 6005, "tcp", false).unwrap(),
-            [ufw_add(&["deny", "6005/tcp", "comment", "ServerOS"], true)]
+            [ufw_add(&["deny", "6005/tcp", "comment", "Imperium"], true)]
         );
     }
 
@@ -525,7 +525,7 @@ To                         Action      From
 
         assert_eq!(
             plan(&ruleset, 6004, "tcp", false).unwrap(),
-            [ufw_add(&["deny", "6004/tcp", "comment", "ServerOS"], true)]
+            [ufw_add(&["deny", "6004/tcp", "comment", "Imperium"], true)]
         );
     }
 
@@ -537,7 +537,7 @@ To                         Action      From
             plan(&ruleset, 6379, "tcp", true).unwrap(),
             [
                 Step::UfwDelete(words(&["deny", "6379/tcp"])),
-                ufw_add(&["allow", "6379/tcp", "comment", "ServerOS"], false),
+                ufw_add(&["allow", "6379/tcp", "comment", "Imperium"], false),
             ]
         );
         assert_eq!(plan(&ruleset, 22, "tcp", true).unwrap(), [], "already open");
@@ -563,11 +563,11 @@ To                         Action      From
 
         assert_eq!(
             plan(&ruleset, 53, "tcp", false).unwrap(),
-            [ufw_add(&["deny", "53/tcp", "comment", "ServerOS"], true)]
+            [ufw_add(&["deny", "53/tcp", "comment", "Imperium"], true)]
         );
         assert_eq!(
             plan(&ruleset, 8001, "tcp", true).unwrap(),
-            [ufw_add(&["allow", "8001/tcp", "comment", "ServerOS"], true)]
+            [ufw_add(&["allow", "8001/tcp", "comment", "Imperium"], true)]
         );
     }
 
@@ -586,12 +586,12 @@ To                         Action      From
 
         assert_eq!(
             plan(&ruleset, 8050, "tcp", true).unwrap(),
-            [ufw_add(&["allow", "8050/tcp", "comment", "ServerOS"], true)]
+            [ufw_add(&["allow", "8050/tcp", "comment", "Imperium"], true)]
         );
         assert_eq!(
             plan(&ruleset, 8070, "tcp", true).unwrap(),
             [ufw_add(
-                &["allow", "8070/tcp", "comment", "ServerOS"],
+                &["allow", "8070/tcp", "comment", "Imperium"],
                 false
             )],
             "a deny for some addresses doesn't stop an allow for everyone"
@@ -621,7 +621,7 @@ To                         Action      From
             plan(&ruleset, 8030, "tcp", true).unwrap(),
             [
                 Step::UfwDelete(words(&["deny", "8030/tcp"])),
-                ufw_add(&["allow", "8030/tcp", "comment", "ServerOS"], false)
+                ufw_add(&["allow", "8030/tcp", "comment", "Imperium"], false)
             ],
             "open over IPv4 isn't open until IPv6 is too"
         );
@@ -659,7 +659,7 @@ To                         Action      From
             plan(&ruleset, 8000, "tcp", true).unwrap(),
             [
                 Step::UfwDelete(words(&["allow", "8000/tcp"])),
-                ufw_add(&["allow", "8000/tcp", "comment", "ServerOS"], true)
+                ufw_add(&["allow", "8000/tcp", "comment", "Imperium"], true)
             ]
         );
     }
@@ -675,10 +675,10 @@ To                         Action      From
     }
 
     #[test]
-    fn closing_on_nftables_adds_a_drop_to_serveros_chain() {
+    fn closing_on_nftables_adds_a_drop_to_imperium_chain() {
         let json: Value = serde_json::from_str(r#"{"nftables":[
-            {"chain":{"family":"inet","table":"serveros","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},
-            {"rule":{"family":"inet","table":"serveros","chain":"input","handle":7,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":5432}},{"accept":null}]}}
+            {"chain":{"family":"inet","table":"imperium","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"imperium","chain":"input","handle":7,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":5432}},{"accept":null}]}}
         ]}"#).unwrap();
         let ruleset = parse_nft(&json);
 
@@ -728,10 +728,10 @@ To                         Action      From
     }
 
     #[test]
-    fn reopening_on_nftables_removes_serveros_drop_even_if_ipv6_stays_blocked() {
+    fn reopening_on_nftables_removes_imperium_drop_even_if_ipv6_stays_blocked() {
         let json: Value = serde_json::from_str(r#"{"nftables":[
-            {"chain":{"family":"inet","table":"serveros","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},
-            {"rule":{"family":"inet","table":"serveros","chain":"input","handle":9,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8003}},{"drop":null}]}},
+            {"chain":{"family":"inet","table":"imperium","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"imperium","chain":"input","handle":9,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8003}},{"drop":null}]}},
             {"chain":{"family":"ip6","table":"v6only","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},
             {"rule":{"family":"ip6","table":"v6only","chain":"input","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8003}},{"drop":null}]}}
         ]}"#).unwrap();
@@ -745,10 +745,10 @@ To                         Action      From
     }
 
     #[test]
-    fn closing_on_iptables_only_removes_serveros_accept_when_that_is_enough() {
+    fn closing_on_iptables_only_removes_imperium_accept_when_that_is_enough() {
         let ruleset = parse_iptables(
             "-P INPUT ACCEPT
--A INPUT -p tcp -m tcp --dport 8005 -m comment --comment ServerOS -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 8005 -m comment --comment Imperium -j ACCEPT
 -A INPUT -p tcp -m multiport --dports 8005,8006 -j DROP
 ",
         );
@@ -765,7 +765,7 @@ To                         Action      From
                 "-m",
                 "comment",
                 "--comment",
-                "ServerOS",
+                "Imperium",
                 "-j",
                 "ACCEPT"
             ]))]
@@ -792,7 +792,7 @@ To                         Action      From
                 "-m",
                 "comment",
                 "--comment",
-                "ServerOS",
+                "Imperium",
                 "-j",
                 "DROP"
             ]))]

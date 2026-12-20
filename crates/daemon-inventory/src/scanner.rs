@@ -21,7 +21,7 @@ pub struct Scanner {
     /// There when systemd runs the machine: tells "no systemd here" apart
     /// from "systemd didn't answer".
     pub systemd_booted: std::path::PathBuf,
-    /// The firewall ServerOS changes rules with, read the same way.
+    /// The firewall Imperium changes rules with, read the same way.
     pub firewall: FirewallBackend,
     /// What Docker and systemd last listed in full, to stand in when they
     /// don't answer.
@@ -295,7 +295,7 @@ pub fn diff(previous: Option<&InventoryReport>, current: &InventoryReport) -> Ve
                         kind: EventKind::PreExisting,
                         severity: Severity::Warning,
                         summary: format!(
-                            "{} was already failed when ServerOS first looked",
+                            "{} was already failed when Imperium first looked",
                             service.name
                         ),
                         detail: service.details.get("pre_existing_failure").cloned(),

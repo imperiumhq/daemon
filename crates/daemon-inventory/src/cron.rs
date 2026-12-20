@@ -248,7 +248,7 @@ pub async fn discover(timeout: Duration) -> Vec<ScheduledTask> {
 }
 
 pub fn is_ours(task: &ScheduledTask) -> bool {
-    task.command.contains("serverosd") || task.source.contains("serveros")
+    task.command.contains("imperiumd") || task.source.contains("imperium")
 }
 
 #[allow(dead_code)]

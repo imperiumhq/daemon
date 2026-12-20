@@ -416,7 +416,7 @@ pub fn sites(loaded: &Loaded, context: &Context) -> Vec<VhostLogs> {
     let mut sites: Vec<VhostLogs> = Vec::new();
     for router in &loaded.routers {
         let (short, provider) = router.name.split_once('@').unwrap_or((&router.name, ""));
-        if provider == "internal" || short.starts_with("serveros-") || short.starts_with("acme-") {
+        if provider == "internal" || short.starts_with("imperium-") || short.starts_with("acme-") {
             continue;
         }
         let names = if router.hosts.is_empty() {
@@ -599,7 +599,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             etc.join("dynamic/sites.toml"),
-            "[http.routers.blog]\n  rule = \"Host(`blog.test`)\"\n  service = \"blog\"\n[http.routers.serveros-shop]\n  rule = \"Host(`shop.test`)\"\n  service = \"shop\"\n",
+            "[http.routers.blog]\n  rule = \"Host(`blog.test`)\"\n  service = \"blog\"\n[http.routers.imperium-shop]\n  rule = \"Host(`shop.test`)\"\n  service = \"shop\"\n",
         )
         .unwrap();
         let p = process(&["traefik"], dir.path());
@@ -621,7 +621,7 @@ mod tests {
                 editable: true,
             },
         );
-        assert_eq!(found.len(), 1, "ServerOS's own router is left out");
+        assert_eq!(found.len(), 1, "Imperium's own router is left out");
         assert_eq!(found[0].names, vec!["blog.test"]);
         assert_eq!(found[0].unlogged.as_deref(), Some("off"));
         assert!(found[0].editable);

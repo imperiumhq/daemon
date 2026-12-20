@@ -88,7 +88,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     max: usize,
 ) -> Option<Body> {
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nUser-Agent: serverosd\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nUser-Agent: imperiumd\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await.ok()?;
     // Headers are small; a little over the cap leaves room for them.

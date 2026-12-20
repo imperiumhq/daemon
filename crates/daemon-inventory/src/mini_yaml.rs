@@ -1,7 +1,7 @@
 //! Just enough YAML to read Traefik's config files: nested maps, lists of
 //! scalars or maps, quoted and plain scalars, `[a, b]` lists and comments.
 //! Anchors, multi-line strings and the rest of YAML read as nothing, which
-//! is fine for the few keys ServerOS looks at.
+//! is fine for the few keys Imperium looks at.
 
 use serde_json::{Map, Value};
 

@@ -1,4 +1,4 @@
-//! What the machine's firewall lets in, read from the backend ServerOS
+//! What the machine's firewall lets in, read from the backend Imperium
 //! changes rules with: ufw's status, the nftables ruleset, or iptables'
 //! INPUT chain. Read-only, like the rest of discovery.
 //!
@@ -18,10 +18,10 @@ use serde_json::Value;
 
 use crate::exec;
 
-/// The comment ServerOS puts on the ufw and iptables rules it adds.
-pub const MARK: &str = "ServerOS";
-/// ServerOS's own nftables table (family inet) and its input chain.
-pub const NFT_TABLE: &str = "serveros";
+/// The comment Imperium puts on the ufw and iptables rules it adds.
+pub const MARK: &str = "Imperium";
+/// Imperium's own nftables table (family inet) and its input chain.
+pub const NFT_TABLE: &str = "imperium";
 pub const NFT_CHAIN: &str = "input";
 
 /// Why a port Docker publishes is reachable whatever the firewall says.
@@ -66,7 +66,7 @@ impl Rule {
 pub struct Chain {
     pub name: String,
     pub policy: FirewallVerdict,
-    /// ServerOS's own nftables chain.
+    /// Imperium's own nftables chain.
     pub managed: bool,
     pub rules: Vec<Rule>,
 }
@@ -115,7 +115,7 @@ impl Chain {
     /// IPv6, and why.
     ///
     /// Rules are checked in order and the first that matches decides. A rule
-    /// ServerOS can't read only matters when it comes first and may let the
+    /// Imperium can't read only matters when it comes first and may let the
     /// port in: then a port that would be closed is unknown instead.
     pub fn decide(&self, port: u16, proto: &str, v6: bool) -> (Exposure, String) {
         let mut allowed_from = None;
@@ -164,7 +164,7 @@ impl Chain {
         match (decided.0, maybe) {
             (Exposure::Blocked | Exposure::Restricted, Some(rule)) => (
                 Exposure::Unknown,
-                format!("This rule may let connections in, but it depends on a network interface or another chain that ServerOS doesn't check: {rule}"),
+                format!("This rule may let connections in, but it depends on a network interface or another chain that Imperium doesn't check: {rule}"),
             ),
             _ => decided,
         }
@@ -256,7 +256,7 @@ impl Ruleset {
         } else if !self.readable {
             Some((
                 Exposure::Unknown,
-                format!("ServerOS couldn't read {name}'s rules"),
+                format!("Imperium couldn't read {name}'s rules"),
             ))
         } else {
             None
@@ -380,14 +380,14 @@ fn verdict_word(verdict: FirewallVerdict) -> &'static str {
     }
 }
 
-/// Read the firewall the way ServerOS will change it.
+/// Read the firewall the way Imperium will change it.
 pub async fn read(backend: FirewallBackend, timeout: Duration) -> Ruleset {
     let installed = installed(backend);
     if !installed {
         let mut ruleset = Ruleset::empty(backend, false);
         ruleset.notes.push(match backend {
             FirewallBackend::None => {
-                "No firewall backend is set in daemon.toml, so ServerOS doesn't manage one.".into()
+                "No firewall backend is set in daemon.toml, so Imperium doesn't manage one.".into()
             }
             _ => format!("{} is not installed.", backend_name(backend)),
         });
@@ -412,7 +412,7 @@ pub async fn read(backend: FirewallBackend, timeout: Duration) -> Ruleset {
         ruleset.active = true;
         ruleset.readable = false;
         ruleset.notes.push(format!(
-            "Couldn't read {}'s rules, so ServerOS can't tell what they let in and won't change them.",
+            "Couldn't read {}'s rules, so Imperium can't tell what they let in and won't change them.",
             backend_name(backend)
         ));
         ruleset
@@ -688,7 +688,7 @@ pub fn parse_nft(json: &Value) -> Ruleset {
 
     ruleset.unreadable = count_opaque(&ruleset.chains);
     // nftables has no off switch: with no input chain, nothing is filtered
-    // yet, and closing a port creates ServerOS's own.
+    // yet, and closing a port creates Imperium's own.
     ruleset.active = true;
     ruleset
 }
@@ -1089,7 +1089,7 @@ fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-// --- rules ServerOS can't fully read -----------------------------------------
+// --- rules Imperium can't fully read -----------------------------------------
 
 fn count_opaque(chains: &[Chain]) -> u32 {
     chains
@@ -1266,12 +1266,12 @@ To                         Action      From
 22/tcp                     LIMIT IN    Anywhere
 80,443/tcp (Nginx Full)    ALLOW IN    Anywhere
 5432/tcp                   ALLOW IN    10.0.0.0/8
-6379                       DENY IN     Anywhere                   # ServerOS
+6379                       DENY IN     Anywhere                   # Imperium
 Anywhere on eth1           ALLOW IN    Anywhere
 53                         ALLOW OUT   Anywhere
 22/tcp (v6)                LIMIT IN    Anywhere (v6)
 80,443/tcp (Nginx Full (v6)) ALLOW IN    Anywhere (v6)
-6379 (v6)                  DENY IN     Anywhere (v6)              # ServerOS
+6379 (v6)                  DENY IN     Anywhere (v6)              # Imperium
 ";
 
     fn without_interface_rule() -> String {
@@ -1363,7 +1363,7 @@ Default: deny (incoming), allow (outgoing), disabled (routed)
 
 To                         Action      From
 --                         ------      ----
-8000/tcp                   DENY IN     Anywhere                   # ServerOS
+8000/tcp                   DENY IN     Anywhere                   # Imperium
 6004/tcp on eth0           ALLOW IN    Anywhere
 6005/tcp                   REJECT IN   Anywhere
 6004/tcp (v6) on eth0      ALLOW IN    Anywhere (v6)
@@ -1377,7 +1377,7 @@ To                         Action      From
         assert_eq!(ruleset.exposure(3306, "tcp").0, Exposure::Blocked);
         assert!(
             plan_free(&ruleset),
-            "an unreadable rule is never one ServerOS deletes"
+            "an unreadable rule is never one Imperium deletes"
         );
     }
 
@@ -1443,8 +1443,8 @@ To                         Action      From
             {"rule":{"family":"inet","table":"filter","chain":"input","handle":4,"expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":{"set":["established","related"]}}},{"accept":null}]}},
             {"rule":{"family":"inet","table":"filter","chain":"input","handle":5,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[22,80,443]}}},{"counter":{"packets":0,"bytes":0}},{"accept":null}]}},
             {"rule":{"family":"inet","table":"filter","chain":"input","handle":6,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"10.0.0.0","len":8}}}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":5432}},{"accept":null}]}},
-            {"chain":{"family":"inet","table":"serveros","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},
-            {"rule":{"family":"inet","table":"serveros","chain":"input","handle":2,"expr":[{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},{"drop":null}]}}
+            {"chain":{"family":"inet","table":"imperium","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"imperium","chain":"input","handle":2,"expr":[{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},{"drop":null}]}}
         ]}"#).unwrap();
         let ruleset = parse_nft(&json);
 
@@ -1529,7 +1529,7 @@ To                         Action      From
 -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 -A INPUT -p tcp -m tcp --dport 22 -j ACCEPT
 -A INPUT -p tcp -m multiport --dports 80,443,8000:8100 -j ACCEPT
--A INPUT ! -i lo -p tcp -m tcp --dport 8080 -m comment --comment \"ServerOS\" -j DROP
+-A INPUT ! -i lo -p tcp -m tcp --dport 8080 -m comment --comment \"Imperium\" -j DROP
 -A INPUT -j ufw-before-input
 ",
         );
@@ -1609,7 +1609,7 @@ To                         Action      From
 
     #[test]
     fn finds_public_ipv6_addresses() {
-        let dir = std::env::temp_dir().join(format!("serveros-if-inet6-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("imperium-if-inet6-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("if_inet6");
         let local = "00000000000000000000000000000001 01 80 10 80       lo

@@ -480,7 +480,7 @@ pub fn classify(findings: &Findings) -> Classified {
             confidence: 90,
             details,
             capabilities: capabilities(manager, kind, app.as_ref().map(|a| a.1.as_slice())),
-            origin: if container.labels.contains_key("com.serveros.managed") {
+            origin: if container.labels.contains_key("com.imperium.managed") {
                 daemon_protocol::ServiceOrigin::Created
             } else {
                 daemon_protocol::ServiceOrigin::Discovered
@@ -593,7 +593,7 @@ pub fn classify(findings: &Findings) -> Classified {
         if unit.active == "failed" {
             details.insert(
                 "pre_existing_failure".into(),
-                "unit was failed before ServerOS looked".into(),
+                "unit was failed before Imperium looked".into(),
             );
         }
         if let Some(vhost) = findings
@@ -647,7 +647,7 @@ pub fn classify(findings: &Findings) -> Classified {
                 kind,
                 app.as_ref().map(|a| a.1.as_slice()),
             ),
-            origin: if unit.name.starts_with("serveros-") {
+            origin: if unit.name.starts_with("imperium-") {
                 daemon_protocol::ServiceOrigin::Created
             } else {
                 daemon_protocol::ServiceOrigin::Discovered

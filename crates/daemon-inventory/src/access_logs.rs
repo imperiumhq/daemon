@@ -64,7 +64,7 @@ pub struct VhostLogs {
     pub sockets: Vec<String>,
     /// Why it has no log that can be read: "off" or "elsewhere".
     pub unlogged: Option<String>,
-    /// Its config is a file on this machine that ServerOS could change on
+    /// Its config is a file on this machine that Imperium could change on
     /// request.
     pub editable: bool,
     /// Traefik: its routers' full names (`shop@docker`).
@@ -940,8 +940,8 @@ mod tests {
         );
         write(
             d,
-            "nginx/serveros.d/app.conf",
-            "server { server_name app.test; access_log /var/log/serveros-traffic/app.log serveros_traffic; }\n",
+            "nginx/imperium.d/app.conf",
+            "server { server_name app.test; access_log /var/log/imperium-traffic/app.log imperium_traffic; }\n",
         );
 
         let found = discover_in(&paths(d));
