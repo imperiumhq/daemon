@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use crate::buildlog;
 use crate::container::{self, BuildLimits, BuildSettings};
 
-/// The Railpack release ServerOS builds with.
+/// The Railpack release Imperium builds with.
 pub const VERSION: &str = "0.44.0";
 
 /// Railpack's BuildKit frontend at the same release, pinned by digest.
@@ -47,7 +47,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
 
 /// The BuildKit builder Railpack builds in when Docker's own can't (Docker
 /// keeping images the classic way can't run Railpack's merge steps).
-pub const BUILDER: &str = "serveros-railpack";
+pub const BUILDER: &str = "imperium-railpack";
 
 /// The archive name and sha256 for this processor.
 fn asset_for(arch: &str) -> Option<(String, &'static str)> {
@@ -196,7 +196,7 @@ async fn download(
             "build",
             "the Railpack download didn't match its checksum, so it wasn't used",
         )
-        .with_next_step("Deploy again. If it keeps happening, tell ServerOS support."));
+        .with_next_step("Deploy again. If it keeps happening, tell Imperium support."));
     }
 
     let scratch_arg = scratch.to_string_lossy().into_owned();
@@ -375,7 +375,7 @@ pub(crate) fn prepare_failure(code: i32, info: Option<&Info>, tail: Vec<String>)
 /// when it changes (Railpack's `secrets-hash`).
 fn secrets_hash(env: &[(String, String)]) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"serveros.railpack.secrets/1");
+    hash.update(b"imperium.railpack.secrets/1");
     for (name, value) in env {
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
@@ -626,7 +626,7 @@ impl RailpackBuild<'_> {
         build_env.extend(self.docker_env.iter().copied());
         build_env.extend(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
-        let cache_key = format!("serveros-{}", crate::git::sanitise(self.service));
+        let cache_key = format!("imperium-{}", crate::git::sanitise(self.service));
         let scoped = container::scopes_work(cancel).await;
         if self.build.no_cache {
             progress
@@ -747,8 +747,8 @@ mod tests {
         assert!(asset_for("riscv64").is_none());
         assert!(FRONTEND.contains(&format!("v{VERSION}@sha256:")));
         assert_eq!(
-            binary_path(Path::new("/var/lib/serveros")),
-            Path::new("/var/lib/serveros/bin/railpack-0.44.0")
+            binary_path(Path::new("/var/lib/imperium")),
+            Path::new("/var/lib/imperium/bin/railpack-0.44.0")
         );
     }
 
@@ -848,10 +848,10 @@ mod tests {
 
         let args = buildx_args(
             Builder::Docker,
-            Path::new("/var/lib/serveros/jobs/1-railpack/railpack-plan.json"),
-            Path::new("/var/lib/serveros/jobs/1"),
-            "serveros/web:abc",
-            "serveros-web",
+            Path::new("/var/lib/imperium/jobs/1-railpack/railpack-plan.json"),
+            Path::new("/var/lib/imperium/jobs/1"),
+            "imperium/web:abc",
+            "imperium-web",
             &["API_KEY".into(), "NODE_ENV".into()],
             Some(&hash),
             true,
@@ -860,14 +860,14 @@ mod tests {
         assert!(!joined.contains("fake_key_123") && !joined.contains("production"));
         assert!(joined.starts_with("buildx build --load --progress=plain"));
         assert!(joined.contains(&format!("--build-arg BUILDKIT_SYNTAX={FRONTEND}")));
-        assert!(joined.contains("--build-arg cache-key=serveros-web"));
+        assert!(joined.contains("--build-arg cache-key=imperium-web"));
         assert!(joined.contains(&format!("--build-arg secrets-hash={hash}")));
         assert!(joined.contains("--no-cache"));
         assert!(
             joined.contains("--secret id=API_KEY,env=API_KEY --secret id=NODE_ENV,env=NODE_ENV")
         );
         assert!(joined.ends_with(
-            "-f /var/lib/serveros/jobs/1-railpack/railpack-plan.json -t serveros/web:abc /var/lib/serveros/jobs/1"
+            "-f /var/lib/imperium/jobs/1-railpack/railpack-plan.json -t imperium/web:abc /var/lib/imperium/jobs/1"
         ));
         assert!(!joined.contains("--builder"));
 

@@ -261,7 +261,7 @@ fn validate(spec: &ReleaseSpec, path: &Path) -> Result<(), Failure> {
         return Err(Failure::new(
             "prepare",
             format!(
-                "{:?} is not a repository URL ServerOS will fetch from",
+                "{:?} is not a repository URL Imperium will fetch from",
                 spec.repo
             ),
         ));
@@ -366,7 +366,7 @@ async fn put_back(
 }
 
 pub async fn check_health(url: &str, progress: &Progress) -> Result<(), Failure> {
-    let client = daemon_http::Client::new(daemon_http::Trust::WebPki, "serverosd (release health)")
+    let client = daemon_http::Client::new(daemon_http::Trust::WebPki, "imperiumd (release health)")
         .with_timeout(Duration::from_secs(15))
         .with_max_body(1024 * 1024);
     let mut last = String::new();
@@ -459,7 +459,7 @@ impl Checkout<'_> {
             .await
             .map(|_| ())
             .map_err(|f| Failure { phase: "fetch".into(), ..f }.with_next_step(
-                "Check the repository address and that ServerOS can read it (its GitHub App is installed on the repository).",
+                "Check the repository address and that Imperium can read it (its GitHub App is installed on the repository).",
             ))
     }
 

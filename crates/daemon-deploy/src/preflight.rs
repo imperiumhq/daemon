@@ -28,20 +28,20 @@ pub struct Needs {
 
 pub fn docker_missing() -> Failure {
     Failure::new("docker", "Docker isn't installed on this machine")
-        .with_next_step("Install Docker from the machine's page in ServerOS.")
+        .with_next_step("Install Docker from the machine's page in Imperium.")
 }
 
 fn docker_not_running(output: Vec<String>) -> Failure {
     Failure::new("docker", "Docker is installed but isn't running")
         .with_output(output)
         .with_next_step(
-            "Start it on the machine with `systemctl start docker`, or install Docker again from the machine's page in ServerOS.",
+            "Start it on the machine with `systemctl start docker`, or install Docker again from the machine's page in Imperium.",
         )
 }
 
 fn compose_missing() -> Failure {
     Failure::new("docker", "Docker Compose isn't installed on this machine").with_next_step(
-        "Install Docker from the machine's page in ServerOS; it comes with Compose.",
+        "Install Docker from the machine's page in Imperium; it comes with Compose.",
     )
 }
 
@@ -51,7 +51,7 @@ fn buildx_missing() -> Failure {
         "building without a Dockerfile needs Docker's buildx plugin, which isn't installed here",
     )
     .with_next_step(
-        "Install Docker from the machine's page in ServerOS (it comes with buildx), or add a Dockerfile to the repository.",
+        "Install Docker from the machine's page in Imperium (it comes with buildx), or add a Dockerfile to the repository.",
     )
 }
 
@@ -138,7 +138,7 @@ pub(crate) fn space_failure(what: &str, path: &Path, available: u64) -> Option<F
             ),
         )
         .with_next_step(
-            "Free some space: remove images nothing uses from the machine's Docker page in ServerOS, or resize the disk. Then deploy again.",
+            "Free some space: remove images nothing uses from the machine's Docker page in Imperium, or resize the disk. Then deploy again.",
         )
     })
 }
@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(missing.message, "Docker isn't installed on this machine");
         assert_eq!(
             missing.next_step.as_deref(),
-            Some("Install Docker from the machine's page in ServerOS.")
+            Some("Install Docker from the machine's page in Imperium.")
         );
 
         let stopped = read_version(Captured::Exited {

@@ -17,7 +17,7 @@ const DOCKER_HUB: &str = "https://index.docker.io/v1/";
 
 /// Where plugins like buildx and compose live for the daemon's children
 /// (their HOME), so a job's own config folder still finds them.
-const PLUGINS: &str = "/var/lib/serveros/.docker/cli-plugins";
+const PLUGINS: &str = "/var/lib/imperium/.docker/cli-plugins";
 
 /// A Docker config folder holding one deploy's registry logins. Dropping it
 /// deletes the folder.

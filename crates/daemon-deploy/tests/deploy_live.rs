@@ -1,4 +1,4 @@
-//! Deploys against a real Docker: `SERVEROS_LIVE_DOCKER=1 cargo test -p
+//! Deploys against a real Docker: `IMPERIUM_LIVE_DOCKER=1 cargo test -p
 //! daemon-deploy --test deploy_live -- --ignored --nocapture`. Needs Docker
 //! and the busybox image (pulled if missing). Leaves nothing behind.
 
@@ -97,7 +97,7 @@ fn spec(service: &str, commit: &str, network: &str) -> DeploySpec {
 #[tokio::test]
 #[ignore]
 async fn deploys_runs_its_commands_and_rolls_back_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     let service = format!("sos-live-{}", std::process::id());
@@ -175,13 +175,13 @@ async fn deploys_runs_its_commands_and_rolls_back_on_a_real_docker() {
             name,
         ]);
         assert!(logs.contains("\"max-size\":\"10m\""), "{logs}");
-        let volume = format!("serveros-{service}-data");
+        let volume = format!("imperium-{service}-data");
         assert_eq!(
             docker(&[
                 "volume",
                 "inspect",
                 "--format",
-                "{{index .Labels \"com.serveros.app\"}}",
+                "{{index .Labels \"com.imperium.app\"}}",
                 &volume
             ]),
             service
@@ -235,7 +235,7 @@ async fn deploys_runs_its_commands_and_rolls_back_on_a_real_docker() {
             "ps",
             "-aq",
             "--filter",
-            &format!("name=serveros-{service}-bbbbbbbbbbbb"),
+            &format!("name=imperium-{service}-bbbbbbbbbbbb"),
         ]);
         assert_eq!(gone, "", "the failed release's container was removed");
 
@@ -285,7 +285,7 @@ struct Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let label = format!("label=com.serveros.app={}", self.service);
+        let label = format!("label=com.imperium.app={}", self.service);
         for id in docker(&["ps", "-aq", "--filter", &label]).split_whitespace() {
             docker(&["rm", "-f", id]);
         }
@@ -293,7 +293,7 @@ impl Drop for Cleanup {
             docker(&["volume", "rm", volume]);
         }
         docker(&["network", "rm", &self.network]);
-        let images = docker(&["images", "-q", &format!("serveros/{}", self.service)]);
+        let images = docker(&["images", "-q", &format!("imperium/{}", self.service)]);
         for image in images.split_whitespace() {
             docker(&["rmi", "-f", image]);
         }
@@ -330,7 +330,7 @@ fn get(port: u16) -> String {
 #[tokio::test]
 #[ignore]
 async fn a_failed_compose_deploy_puts_the_live_stack_back_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     let service = format!("sos-compose-{}", std::process::id());
@@ -350,7 +350,7 @@ async fn a_failed_compose_deploy_puts_the_live_stack_back_on_a_real_docker() {
             memory_mb: 2048,
         },
     };
-    let _cleanup = ComposeCleanup(format!("serveros-{service}"));
+    let _cleanup = ComposeCleanup(format!("imperium-{service}"));
     let compose = |commit: &str, file: &str, with_port: bool| {
         let mut spec: DeploySpec = serde_json::from_value(serde_json::json!({
             "service": service,
@@ -432,12 +432,12 @@ impl Drop for ComposeCleanup {
 /// A deploy that leaves an app with no domains (a machine move takes them
 /// to the new machine this way) takes its old site off the proxy, and so
 /// does a rollback to a release while the app has none. Run with no proxy
-/// of ServerOS's, so nothing is reloaded: the site files are in a folder
+/// of Imperium's, so nothing is reloaded: the site files are in a folder
 /// of the test's own.
 #[tokio::test]
 #[ignore]
 async fn a_deploy_with_no_domains_takes_its_old_site_off_on_a_real_docker() {
-    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+    if std::env::var("IMPERIUM_LIVE_DOCKER").is_err() {
         return;
     }
     let service = format!("sos-nosite-{}", std::process::id());
@@ -447,7 +447,7 @@ async fn a_deploy_with_no_domains_takes_its_old_site_off_on_a_real_docker() {
     let proxy = Proxy {
         backend: daemon_core::config::ProxyBackend::None,
         main_config: dir.path().join("Caddyfile"),
-        include_dir: dir.path().join("serveros.d"),
+        include_dir: dir.path().join("imperium.d"),
         cert_root: dir.path().join("live"),
         sites_dir: dir.path().join("sites"),
         traffic_dir: dir.path().join("traffic"),

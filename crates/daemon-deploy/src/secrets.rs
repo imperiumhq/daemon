@@ -243,7 +243,7 @@ async fn resolve_with(
     check(refs, &BTreeMap::new())?;
     let started = now();
     let host = host(&refs.address).unwrap_or_default();
-    let client = daemon_http::Client::new(trust, "serverosd (secrets)")
+    let client = daemon_http::Client::new(trust, "imperiumd (secrets)")
         .with_timeout(TIMEOUT)
         .with_max_body(MAX_BODY);
     let url = format!("https://{host}/v1/sys/wrapping/unwrap");

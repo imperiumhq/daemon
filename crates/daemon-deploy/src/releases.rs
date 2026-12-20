@@ -279,8 +279,8 @@ mod tests {
     fn release(commit: &str) -> Release {
         Release {
             commit: commit.into(),
-            image: format!("serveros/app:{commit}"),
-            container: format!("serveros-app-{commit}"),
+            image: format!("imperium/app:{commit}"),
+            container: format!("imperium-app-{commit}"),
             port: port_for("app", commit),
             deployed_at: 0,
             status: "live".into(),
@@ -341,11 +341,11 @@ mod tests {
         ledger.promote("app", release("b"), 3).unwrap();
         let copies = vec![
             Copy {
-                container: "serveros-app-b-c2".into(),
+                container: "imperium-app-b-c2".into(),
                 port: 21000,
             },
             Copy {
-                container: "serveros-app-b-c3".into(),
+                container: "imperium-app-b-c3".into(),
                 port: 21001,
             },
         ];
@@ -383,7 +383,7 @@ mod tests {
                 "app",
                 "a",
                 vec![Copy {
-                    container: "serveros-app-a-c2".into(),
+                    container: "imperium-app-a-c2".into(),
                     port: 21000,
                 }],
             )
@@ -409,14 +409,14 @@ mod tests {
     #[test]
     fn copy_ports_differ_by_copy_and_release() {
         assert_ne!(
-            copy_port("serveros-app-a", 2),
-            copy_port("serveros-app-a", 3)
+            copy_port("imperium-app-a", 2),
+            copy_port("imperium-app-a", 3)
         );
         assert_ne!(
-            copy_port("serveros-app-a", 2),
-            copy_port("serveros-app-b", 2)
+            copy_port("imperium-app-a", 2),
+            copy_port("imperium-app-b", 2)
         );
-        assert!((20_000..30_000).contains(&copy_port("serveros-app-a", 2)));
+        assert!((20_000..30_000).contains(&copy_port("imperium-app-a", 2)));
     }
 
     #[test]
@@ -445,7 +445,7 @@ mod tests {
 
         // Recorded before the flag was kept: the project's name twice.
         let old: Release = serde_json::from_str(
-            r#"{"commit":"a","image":"serveros-shop","container":"serveros-shop","port":0,"deployed_at":0,"status":"live"}"#,
+            r#"{"commit":"a","image":"imperium-shop","container":"imperium-shop","port":0,"deployed_at":0,"status":"live"}"#,
         )
         .unwrap();
         assert!(old.is_compose());
@@ -475,7 +475,7 @@ mod tests {
         let kept = Release {
             health: Some(check.clone()),
             container_port: Some(3000),
-            network: Some("serveros".into()),
+            network: Some("imperium".into()),
             ..release("a")
         };
         let state = State::in_memory().unwrap();
@@ -484,11 +484,11 @@ mod tests {
         let back = ledger.current("app").unwrap();
         assert_eq!(back.health, Some(check));
         assert_eq!(back.container_port, Some(3000));
-        assert_eq!(back.network.as_deref(), Some("serveros"));
+        assert_eq!(back.network.as_deref(), Some("imperium"));
 
         // Recorded before these were kept.
         let old: Release = serde_json::from_str(
-            r#"{"commit":"a","image":"serveros/app:a","container":"serveros-app-a","port":20001,"deployed_at":0,"status":"live"}"#,
+            r#"{"commit":"a","image":"imperium/app:a","container":"imperium-app-a","port":20001,"deployed_at":0,"status":"live"}"#,
         )
         .unwrap();
         assert!(old.health.is_none() && old.network.is_none());
@@ -524,7 +524,7 @@ mod tests {
         ledger.promote("app", release("a"), 5).unwrap();
         ledger.promote("app", release("b"), 5).unwrap();
         let again = Release {
-            container: "serveros-app-b-b".into(),
+            container: "imperium-app-b-b".into(),
             port: alternate_port("app", "b"),
             ..release("b")
         };
