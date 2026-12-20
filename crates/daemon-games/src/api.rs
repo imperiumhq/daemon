@@ -28,6 +28,7 @@ pub struct Api {
     pub schedules: Arc<crate::schedule::Runner>,
     pub transfers: Arc<crate::transfer::Transfers>,
     pub activity: Arc<crate::activity::Activity>,
+    pub ws: Arc<crate::ws_control::Control>,
     pub token: String,
     pub version: String,
 }
@@ -64,6 +65,9 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/reinstall", post(reinstall))
         .route("/{uuid}/install/abort", post(abort_install))
         .route("/{uuid}/ws", get(websocket))
+        .route("/{uuid}/ws/deny", post(ws_deny))
+        .route("/{uuid}/ws/permissions", post(ws_permissions))
+        .route("/{uuid}/ws/broadcast", post(ws_broadcast))
         .route("/{uuid}/files/list-directory", get(list_directory))
         .route("/{uuid}/files/contents", get(file_contents))
         .route(
@@ -314,6 +318,7 @@ async fn delete_server(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Stat
     api.sftp_users.remove_server(uuid)?;
     api.schedules.schedules.forget_server(uuid);
     api.activity.forget_server(uuid);
+    api.ws.forget_server(uuid);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -931,13 +936,51 @@ async fn websocket(
     ws: WebSocketUpgrade,
 ) -> Reply<Response> {
     api.manager.get(uuid)?;
-    let claims = claims.map(|axum::Extension(c)| c);
+    let mut claims = claims.map(|axum::Extension(c)| c);
+    if let Some(c) = claims.as_mut() {
+        if api.ws.is_denied(c.id) {
+            return Err(Error::Invalid("this token was revoked".into()));
+        }
+        if let Some(pushed) = c.user.as_deref().and_then(|u| api.ws.pushed(uuid, u)) {
+            c.permissions = pushed;
+        }
+    }
     if let Some(c) = &claims
         && !c.can("websocket.connect")
     {
         return Err(Error::Invalid("this token can't open the console".into()));
     }
     Ok(ws.on_upgrade(move |socket| console_socket(api, uuid, socket, claims)))
+}
+
+async fn ws_deny(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<crate::ws_control::DenyBody>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.ws.deny(uuid, body);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ws_permissions(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<crate::ws_control::PermissionsBody>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.ws.push(uuid, body);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ws_broadcast(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Json(body): Json<crate::ws_control::BroadcastBody>,
+) -> Reply<StatusCode> {
+    api.manager.get(uuid)?;
+    api.ws.broadcast(uuid, body);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn allowed(claims: &Option<crate::tokens::Claims>, permission: &str) -> bool {
@@ -982,12 +1025,13 @@ async fn console_socket(
     api: Arc<Api>,
     uuid: Uuid,
     mut socket: WebSocket,
-    claims: Option<crate::tokens::Claims>,
+    mut claims: Option<crate::tokens::Claims>,
 ) {
     let Ok(server) = api.manager.get(uuid) else {
         return;
     };
     let mut events = server.console.subscribe();
+    let mut signals = api.ws.subscribe();
     if !send(&mut socket, outbound(&Event::Status(server.state()))).await {
         return;
     }
@@ -999,6 +1043,27 @@ async fn console_socket(
                         return;
                     }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            signal = signals.recv() => match signal {
+                Ok(signal) => match crate::ws_control::apply(signal, uuid, &mut claims) {
+                    crate::ws_control::Effect::Nothing => {}
+                    crate::ws_control::Effect::Send(message) => {
+                        if !send(&mut socket, message).await {
+                            return;
+                        }
+                    }
+                    crate::ws_control::Effect::Close => {
+                        let _ = send(
+                            &mut socket,
+                            json!({"event": "token revoked", "args": []}),
+                        )
+                        .await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        return;
+                    }
+                },
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
