@@ -1,23 +1,12 @@
-<p align="center">
-  <a href="https://serveros.com">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark-mode.svg">
-      <img alt="ServerOS" src=".github/assets/logo-light-mode.svg" width="72">
-    </picture>
-  </a>
-</p>
+# ImperiumHQ daemon
 
-<h1 align="center">ServerOS daemon</h1>
+The agent that runs on each of your machines and hosts game servers for the
+ImperiumHQ panel.
 
-<p align="center">The small agent that connects your servers to ServerOS.</p>
-
-<p align="center">
-  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/github/license/serveroshq/daemon?style=flat-square&color=2563eb"></a>
-  <a href="https://github.com/serveroshq/daemon/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/serveroshq/daemon/ci.yml?branch=main&style=flat-square&label=CI"></a>
-  <a href="https://github.com/serveroshq/daemon/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/serveroshq/daemon?include_prereleases&style=flat-square&label=release"></a>
-  <a href="https://github.com/serveroshq/.github/blob/main/CODE_OF_CONDUCT.md"><img alt="Contributor Covenant v2.1 adopted" src="https://img.shields.io/badge/Contributor%20Covenant-v2.1%20adopted-ff69b4?style=flat-square"></a>
-  <a href="https://discord.gg/serveros"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join%20us-5865f2?style=flat-square&logo=discord&logoColor=white"></a>
-</p>
+ImperiumHQ's daemon is a fork of the ServerOS daemon
+([serveroshq/daemon](https://github.com/serveroshq/daemon)), licensed under
+the AGPL-3.0. ImperiumHQ is not affiliated with or endorsed by ServerOS
+Cloud Ltd.
 
 `serverosd` is the one thing ServerOS installs on a machine: a single static
 binary that connects out to the panel, discovers what is already running,
