@@ -11,22 +11,22 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 
 | Feature | wings-rs path | Status |
 | --- | --- | --- |
-| Import PTDL_v1 and PTDL_v2 egg JSON | `server/configuration` | todo |
-| `docker_images` map, image choice | `server/configuration` | todo |
-| Startup with `{{VAR}}` substitution | `server/configuration` | partial |
-| Variables: env name, default, viewable, editable | `server/configuration` | todo |
-| Variable rules (required, string, integer, in, regex, max, between…) | panel side in Wings | todo |
-| `config.files` parsers: properties, yaml, json, ini, xml, file | `server/configuration/process/*` | todo |
-| `*`, dotted and array keys in `config.files` | `server/configuration/process/mod.rs` | todo |
-| Placeholders `{{server.build.*}}`, `{{env.X}}`, `{{config.docker.interface}}` | `server/configuration/process/mod.rs` | todo |
-| `config.startup.done` (string or array) | `server/state.rs`, `server/websocket` | todo |
-| `config.stop`: `^C`, `^^C`, `^X` signals or a command | `server/executor/docker` | partial |
-| `config.logs`, `file_denylist` | `server/filesystem` | todo |
-| `features` (eula, java_version, pid_limit…) passed to the panel | `server/configuration` | todo |
+| Import PTDL_v1 and PTDL_v2 egg JSON | `server/configuration` | done |
+| `docker_images` map, image choice | `server/configuration` | done |
+| Startup with `{{VAR}}` substitution | `server/configuration` | done |
+| Variables: env name, default, viewable, editable | `server/configuration` | done |
+| Variable rules (required, string, integer, in, regex, max, between…) | panel side in Wings | done |
+| `config.files` parsers: properties, yaml, json, ini, xml, toml, file | `server/configuration/process/*` | done (ported) |
+| `*`, dotted and array keys in `config.files` | `server/configuration/process/mod.rs` | done (ported) |
+| Placeholders `{{server.build.*}}`, `{{env.X}}`, `{{config.docker.interface}}` | `server/configuration/process/mod.rs` | done (ported) |
+| `config.startup.done` (string or array) | `server/mod.rs` | done |
+| `config.stop`: `^C`, `^^C`, `^X` signals or a command | `server/executor/docker` | done |
+| `config.logs`, `file_denylist` | `server/filesystem` | partial (kept on the server, not enforced yet) |
+| `features` (eula, java_version, pid_limit…) passed to the panel | `server/configuration` | done (in `/api/eggs/parse` and the spec) |
 | `scripts.installation` with `/mnt/server` | `server/installation.rs` | done |
-| `/home/container`, uid 988, `STARTUP`, `SERVER_*`, `P_SERVER_*`, `TZ` | `server/executor/docker` | partial |
-| Egg import endpoint and CLI | new | todo |
-| End to end: Paper, Rust, FiveM (txAdmin), Garry's Mod | new | todo |
+| `/home/container`, uid 988, `STARTUP`, `SERVER_*`, `P_SERVER_*`, `TZ` | `server/executor/docker` | partial (the image's user by default, no chown of the volume yet) |
+| Egg import endpoint and CLI | new | done (`POST /api/servers/from-egg`, `imperiumd games egg`) |
+| End to end: Paper, Rust, FiveM (txAdmin), Garry's Mod | new | done (`tests/eggs_live.rs`) |
 
 ## Servers
 
