@@ -213,7 +213,7 @@ async fn git_raw(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Outp
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         .env("LC_ALL", "C.UTF-8")
-        .env("HOME", "/var/lib/serveros")
+        .env("HOME", "/var/lib/imperium")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

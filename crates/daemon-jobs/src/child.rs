@@ -239,7 +239,7 @@ async fn run_child_with(
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         .env("LC_ALL", "C.UTF-8")
-        .env("HOME", "/var/lib/serveros")
+        .env("HOME", "/var/lib/imperium")
         .envs(child_env(env, run_as))
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -467,7 +467,7 @@ pub async fn capture_child_as(
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         .env("LC_ALL", "C.UTF-8")
-        .env("HOME", "/var/lib/serveros")
+        .env("HOME", "/var/lib/imperium")
         .envs(child_env(env, run_as))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
