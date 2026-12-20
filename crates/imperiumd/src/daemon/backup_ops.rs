@@ -16,18 +16,18 @@ use tracing::{info, warn};
 use super::app::App;
 use super::service_ops::container_of;
 
-pub const RECEIVER_USER: &str = "serveros-backups";
+pub const RECEIVER_USER: &str = "imperium-backups";
 /// The receiver's home, and the jail its SFTP sessions are locked in: owned
 /// by root, so nothing inside can change the jail or the keys that open it.
-const RECEIVER_HOME: &str = "/var/lib/serveros-backups";
+const RECEIVER_HOME: &str = "/var/lib/imperium-backups";
 /// Inside the jail, the one folder senders can write to. Sessions start
 /// here, so the relative paths senders use land in it.
 const RECEIVER_DATA: &str = "backups";
 
 const SSHD_CONFIG: &str = "/etc/ssh/sshd_config";
-const SSHD_DROP_IN: &str = "/etc/ssh/sshd_config.d/serveros-backups.conf";
-const SSHD_BEGIN: &str = "# BEGIN serveros-backups (managed by serverosd)";
-const SSHD_END: &str = "# END serveros-backups";
+const SSHD_DROP_IN: &str = "/etc/ssh/sshd_config.d/imperium-backups.conf";
+const SSHD_BEGIN: &str = "# BEGIN imperium-backups (managed by imperiumd)";
+const SSHD_END: &str = "# END imperium-backups";
 
 const NO_LOGIN: &[&str] = &[
     "/usr/sbin/nologin",
@@ -404,7 +404,7 @@ pub async fn strategy_for(service: &ManagedService) -> Result<Strategy, Failure>
         return Strategy::for_service(service).ok_or_else(|| {
             Failure::new(
                 "backup",
-                format!("ServerOS does not know how to snapshot {}", service.name),
+                format!("Imperium does not know how to snapshot {}", service.name),
             )
             .with_next_step("Set a data directory for the service, or back it up by files.")
         });
@@ -601,7 +601,7 @@ pub async fn receiver(keys: ReceiverKeys) -> Result<Value, Failure> {
     if wanted.iter().any(|k| !super::machine::valid_public_key(k)) {
         return Err(Failure::new(
             "receiver",
-            "that is not a public key ServerOS recognises",
+            "that is not a public key Imperium recognises",
         ));
     }
     if !supports_chroot_sftp() {
@@ -784,7 +784,7 @@ async fn install_sshd_jail() -> Result<(), Failure> {
 fn sshd_match_block() -> String {
     format!(
         "# Backups other machines send here over SFTP: locked into {RECEIVER_HOME},\n\
-         # SFTP only. Written by serverosd; changes are overwritten.\n\
+         # SFTP only. Written by imperiumd; changes are overwritten.\n\
          Match User {RECEIVER_USER}\n\
          \x20   ChrootDirectory {RECEIVER_HOME}\n\
          \x20   ForceCommand internal-sftp -d /{RECEIVER_DATA}\n\
@@ -977,7 +977,7 @@ fn copy_received(from: &Path, to: &Path, label: &str, service: &str) -> Result<(
     let manifest_bytes = read_plain(&from.join("manifest.json"), MAX_MANIFEST_BYTES)
         .map_err(|e| fail(format!("its manifest couldn't be read: {e}")))?;
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| fail(format!("its manifest isn't one ServerOS wrote: {e}")))?;
+        .map_err(|e| fail(format!("its manifest isn't one Imperium wrote: {e}")))?;
     check_received(&manifest, from, label, service)?;
 
     if to.exists() {
@@ -1036,7 +1036,7 @@ fn check_received(
             .any(|f| !plain_name(&f.name) || f.name == "manifest.json")
     {
         return Err(fail(
-            "its manifest names files ServerOS doesn't write".into(),
+            "its manifest names files Imperium doesn't write".into(),
         ));
     }
     Ok(())
@@ -1322,22 +1322,22 @@ mod tests {
 
     #[test]
     fn a_files_snapshot_stays_inside_the_services_folders() {
-        let roots = vec!["var/lib/docker/volumes/serveros-shop_data/_data".to_string()];
+        let roots = vec!["var/lib/docker/volumes/imperium-shop_data/_data".to_string()];
         assert!(entry_within(
-            "var/lib/docker/volumes/serveros-shop_data/_data/",
+            "var/lib/docker/volumes/imperium-shop_data/_data/",
             &roots
         ));
         assert!(entry_within(
-            "var/lib/docker/volumes/serveros-shop_data/_data/a/b.txt",
+            "var/lib/docker/volumes/imperium-shop_data/_data/a/b.txt",
             &roots
         ));
         assert!(!entry_within(
-            "var/lib/docker/volumes/serveros-shop_data/_data2/x",
+            "var/lib/docker/volumes/imperium-shop_data/_data2/x",
             &roots
         ));
         assert!(!entry_within("etc/cron.d/evil", &roots));
         assert!(!entry_within(
-            "var/lib/docker/volumes/serveros-shop_data/_data/../../../x",
+            "var/lib/docker/volumes/imperium-shop_data/_data/../../../x",
             &roots
         ));
         assert!(!entry_within("", &roots));
@@ -1414,7 +1414,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = root
             .path()
-            .join("var/lib/docker/volumes/serveros-shop_data/_data");
+            .join("var/lib/docker/volumes/imperium-shop_data/_data");
         std::fs::create_dir_all(data.join("uploads/2026")).unwrap();
         std::fs::write(data.join("index.html"), "<h1>shop</h1>").unwrap();
         let photo: Vec<u8> = (0..300_000u32)
@@ -1623,18 +1623,18 @@ mod tests {
     fn every_key_is_sftp_only_in_the_data_folder() {
         let written = authorized_keys(
             "",
-            Some(&ReceiverKeys::Add(format!("{KEY_A} serveros-backups"))),
+            Some(&ReceiverKeys::Add(format!("{KEY_A} imperium-backups"))),
         );
         assert_eq!(
             written,
-            format!("restrict,command=\"internal-sftp -d /backups\" {KEY_A} serveros-backups\n")
+            format!("restrict,command=\"internal-sftp -d /backups\" {KEY_A} imperium-backups\n")
         );
     }
 
     #[test]
     fn an_exact_list_drops_every_other_key_and_an_empty_one_drops_them_all() {
         let old =
-            format!("restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} serveros-backups\n");
+            format!("restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} imperium-backups\n");
         let written = authorized_keys(&old, Some(&ReceiverKeys::Exactly(vec![KEY_B.into()])));
         assert!(written.contains(KEY_B) && !written.contains(KEY_A));
         assert_eq!(
@@ -1646,7 +1646,7 @@ mod tests {
     #[test]
     fn adding_keeps_the_keys_there_and_moves_them_into_the_jail() {
         let old = format!(
-            "restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} serveros-backups\n# a note\n"
+            "restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} imperium-backups\n# a note\n"
         );
         let written = authorized_keys(&old, Some(&ReceiverKeys::Add(KEY_B.into())));
         assert_eq!(written.lines().count(), 2);
@@ -1663,8 +1663,8 @@ mod tests {
     #[test]
     fn the_jail_confines_the_account_to_sftp_in_its_home() {
         let block = sshd_match_block();
-        assert!(block.contains("Match User serveros-backups\n"));
-        assert!(block.contains("    ChrootDirectory /var/lib/serveros-backups\n"));
+        assert!(block.contains("Match User imperium-backups\n"));
+        assert!(block.contains("    ChrootDirectory /var/lib/imperium-backups\n"));
         assert!(block.contains("    ForceCommand internal-sftp -d /backups\n"));
         assert!(block.contains("    PermitTTY no\n"));
     }
@@ -1683,14 +1683,14 @@ mod tests {
     }
 
     /// On a throwaway Linux machine, as root, with openssh-server installed:
-    /// SERVEROS_RECEIVER_E2E_KEY="$(cat key.pub)" cargo test -p serverosd -- --ignored receiver_on_a_real_machine
-    /// Changes users, /var/lib/serveros-backups and sshd's config, so never
+    /// IMPERIUM_RECEIVER_E2E_KEY="$(cat key.pub)" cargo test -p imperiumd -- --ignored receiver_on_a_real_machine
+    /// Changes users, /var/lib/imperium-backups and sshd's config, so never
     /// run it anywhere else.
     #[tokio::test]
     #[ignore]
     async fn receiver_on_a_real_machine() {
         // CI runs ignored tests as root too; this one only runs when asked.
-        let Ok(key) = std::env::var("SERVEROS_RECEIVER_E2E_KEY") else {
+        let Ok(key) = std::env::var("IMPERIUM_RECEIVER_E2E_KEY") else {
             return;
         };
         // A receiver as an older daemon left it: the backups in the home,
@@ -1715,7 +1715,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::write(
             home.join(".ssh/authorized_keys"),
-            format!("restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} serveros-backups\n"),
+            format!("restrict,command=\"/usr/lib/openssh/sftp-server\" {KEY_A} imperium-backups\n"),
         )
         .unwrap();
 
@@ -1752,15 +1752,15 @@ mod tests {
     #[test]
     fn objects_go_under_the_prefix_service_and_snapshot() {
         assert_eq!(
-            object_base("/workspace/machine/", "serveros-mc", "1700-daily"),
-            "workspace/machine/serveros-mc/1700-daily"
+            object_base("/workspace/machine/", "imperium-mc", "1700-daily"),
+            "workspace/machine/imperium-mc/1700-daily"
         );
         assert_eq!(object_base("", "a b", "1"), "a-b/1");
     }
 
     #[test]
     fn a_machine_name_can_never_add_a_line_or_a_word_to_the_sftp_batch() {
-        let dir = Path::new("/var/lib/serveros/backups/shop-db/1700-daily");
+        let dir = Path::new("/var/lib/imperium/backups/shop-db/1700-daily");
         let names = ["data.tar.gz".to_string(), "manifest.json".to_string()];
 
         // A line break (or any control character) anywhere is refused.
@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(lines[1], r#"-mkdir "./acme/My \"big\" #1 [prod]* box\\?""#);
         assert_eq!(
             lines[4],
-            r#"put "/var/lib/serveros/backups/shop-db/1700-daily/data.tar.gz" "./acme/My \"big\" #1 [prod]* box\\?/shop-db/1700-daily/data.tar.gz""#
+            r#"put "/var/lib/imperium/backups/shop-db/1700-daily/data.tar.gz" "./acme/My \"big\" #1 [prod]* box\\?/shop-db/1700-daily/data.tar.gz""#
         );
         assert!(lines
             .iter()
@@ -1804,7 +1804,7 @@ mod tests {
 
     #[test]
     fn sftp_is_never_given_a_host_or_user_that_reads_as_an_option() {
-        assert!(check_sftp_target("vault.example.com", "serveros-backups", None).is_ok());
+        assert!(check_sftp_target("vault.example.com", "imperium-backups", None).is_ok());
         assert!(check_sftp_target("203.0.113.9", "backup_1", Some("ssh-ed25519 AAAA")).is_ok());
         assert!(check_sftp_target("2001:db8::1", "root", None).is_ok());
         for (host, user) in [
