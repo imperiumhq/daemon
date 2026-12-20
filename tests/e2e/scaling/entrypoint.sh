@@ -2,7 +2,7 @@
 # As the deploy test's machine: dockerd whenever it's installed and not
 # running, Caddy started as its unit would, and the deploy harness.
 mkdir -p /etc/caddy
-# Debian's own Caddyfile serves a page on :80; ServerOS adds its import.
+# Debian's own Caddyfile serves a page on :80; Imperium adds its import.
 systemctl start caddy
 (
     while true; do

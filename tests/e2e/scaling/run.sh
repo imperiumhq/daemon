@@ -71,9 +71,9 @@ field_is() {
 }
 json_has() { printf '%s' "$1" | jq -r "$2" | grep -qF -- "$3" || { echo "$2 doesn't have $3"; printf '%s' "$1" | jq -r "$2"; return 1; }; }
 log_has() { printf '%s' "$1" | jq -r '.log[]' | grep -F -- "$2" >/dev/null || { echo "the log never says: $2"; printf '%s' "$1" | jq -r '.log[-20:][]'; return 1; }; }
-running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -cE -- '-[0-9a-f]{12}-c[0-9]+\$'"; }
+running_copies() { msh "docker ps --filter label=com.imperium.app=$1 --format '{{.Names}}' | grep -cE -- '-[0-9a-f]{12}-c[0-9]+\$'"; }
 copies_are() { local got; got=$(running_copies "$1"); [ "$got" = "$2" ] || { echo "$got copies of $1 run, wanted $2"; m docker ps -a; return 1; }; }
-site_has() { m grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
+site_has() { m grep -F -- "$1" /etc/caddy/imperium.d/web.caddy || { m cat /etc/caddy/imperium.d/web.caddy; return 1; }; }
 serves() { # text
     local body
     body=$(m curl -fsS --max-time 5 -H "Host: $DOMAIN" http://127.0.0.1/ 2>&1) && printf '%s' "$body" | grep -qF -- "$1" || { echo "the site answered: $body"; return 1; }
@@ -117,8 +117,8 @@ mkdir -p "$OUT"
 : >"$RESULTS"
 
 say "== building the machine image"
-docker build -q -t serveros-e2e-scaling-machine $HERE >/dev/null || exit 1
-ARCH=$(docker image inspect -f '{{.Architecture}}' serveros-e2e-scaling-machine)
+docker build -q -t imperium-e2e-scaling-machine $HERE >/dev/null || exit 1
+ARCH=$(docker image inspect -f '{{.Architecture}}' imperium-e2e-scaling-machine)
 
 say "== building deploy-harness for linux/$ARCH (cached in target-linux/e2e-$ARCH)"
 docker run --rm --platform linux/$ARCH \
@@ -144,7 +144,7 @@ docker run -d --privileged --name $M --hostname machine \
     -v "$MEMINFO":/proc/meminfo:ro \
     -v /var/lib/docker -v /var/lib/containerd \
     -v "$HARNESS":/opt/deploy-harness:ro \
-    serveros-e2e-scaling-machine >/dev/null || exit 1
+    imperium-e2e-scaling-machine >/dev/null || exit 1
 for _ in $(seq 60); do m test -S $SOCK 2>/dev/null && break; sleep 1; done
 m test -S $SOCK || { say "the harness didn't start"; docker logs $M; exit 1; }
 
@@ -167,7 +167,7 @@ answer=$(job "$(deploy_json web "$ONE")")
 check "it deploys" succeeded "$answer"
 check "as one copy" field_is "$answer" .result.replicas 1
 check "Caddy serves it" serves "one "
-check "its site has no copies" sh -c "! docker exec $M grep -q copies= /etc/caddy/serveros.d/web.caddy"
+check "its site has no copies" sh -c "! docker exec $M grep -q copies= /etc/caddy/imperium.d/web.caddy"
 
 scenario 2 "scaling up under load: 1 to 4 copies"
 start_load up
@@ -233,7 +233,7 @@ check "the deploy went on" succeeded "$(cat "$answer_file")"
 check "with the app's 2 copies" field_is "$(cat "$answer_file")" .result.replicas 2
 
 scenario 6b "a copy that died is replaced by scaling to the same count"
-dead=$(msh "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | grep -E -- '-[0-9a-f]{12}-c[0-9]+\$' | head -1")
+dead=$(msh "docker ps --filter label=com.imperium.app=web --format '{{.Names}}' | grep -E -- '-[0-9a-f]{12}-c[0-9]+\$' | head -1")
 m docker rm -f "$dead" >/dev/null
 check "the copy is gone" copies_are web 0
 start_load repair
@@ -250,12 +250,12 @@ check "requests reached both copies" answered_by_at_least repair 2
 scenario 6c "a proxy that disagrees with the ledger is pointed back at the copies on record"
 # As a scale cut off between the proxy and the ledger leaves it: the site
 # lists a copy the ledger doesn't have.
-msh "sed -i '/ServerOS site:/s/ copies=\([0-9,]*\)/ copies=\1,29999/' /etc/caddy/serveros.d/web.caddy"
+msh "sed -i '/Imperium site:/s/ copies=\([0-9,]*\)/ copies=\1,29999/' /etc/caddy/imperium.d/web.caddy"
 check "the site lists a copy that isn't there" site_has ",29999"
 answer=$(job "$(scale_json web 2)")
 check "it scales" succeeded "$answer"
 check "saying the proxy is pointed at its copies" log_has "$answer" "pointing it at its copies"
-check "the site no longer lists it" sh -c "! docker exec $M grep -q 29999 /etc/caddy/serveros.d/web.caddy"
+check "the site no longer lists it" sh -c "! docker exec $M grep -q 29999 /etc/caddy/imperium.d/web.caddy"
 check "Caddy serves it" serves "two "
 
 scenario 7 "apps that aren't safe to copy are refused"
@@ -264,7 +264,7 @@ check "an app with a volume deploys" succeeded "$answer"
 answer=$(job "$(scale_json data 2)")
 check "its scale is refused" failed "$answer"
 check "saying copies would share its data" json_has "$answer" .error.message "copies of it would share it"
-check "it still runs as one" sh -c "[ \"\$(docker exec $M docker ps --filter label=com.serveros.app=data --format '{{.Names}}' | wc -l)\" = 1 ]"
+check "it still runs as one" sh -c "[ \"\$(docker exec $M docker ps --filter label=com.imperium.app=data --format '{{.Names}}' | wc -l)\" = 1 ]"
 answer=$(job "$(deploy_json nocheck "$ONE" '{"health":null,"domains":["nocheck.test"]}')")
 check "an app with no health check deploys" succeeded "$answer"
 answer=$(job "$(scale_json nocheck 2)")
@@ -318,7 +318,7 @@ start_load one
 answer=$(job "$(scale_json web 1)")
 check "it scales down to one" field_is "$answer" .result.replicas 1
 check "no copies run" copies_are web 0
-check "Caddy's site has one upstream again" sh -c "! docker exec $M grep -q copies= /etc/caddy/serveros.d/web.caddy"
+check "Caddy's site has one upstream again" sh -c "! docker exec $M grep -q copies= /etc/caddy/imperium.d/web.caddy"
 sleep 2
 stop_load one
 check "no request failed" no_failed_requests one
@@ -331,7 +331,7 @@ stray=$release-c9
 # As a daemon stopped partway through a scale leaves one: the app's label,
 # named as a copy, on a port the proxy doesn't send to, not in the ledger.
 image=$(m docker inspect -f '{{.Image}}' "$release")
-check "a stray copy runs" m docker run -d --name "$stray" --label com.serveros.app=web -p 127.0.0.1:29990:8000 "$image"
+check "a stray copy runs" m docker run -d --name "$stray" --label com.imperium.app=web -p 127.0.0.1:29990:8000 "$image"
 start_load restart
 m pkill -x deploy-harness
 for _ in $(seq 30); do m pgrep -x deploy-harness >/dev/null || break; sleep 1; done

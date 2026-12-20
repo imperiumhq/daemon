@@ -2,8 +2,8 @@
 
 ## messy-server
 
-`make messy-check` builds `serverosd` for Linux inside Docker and runs
-`serverosd inventory --json` on a container that looks like a server
+`make messy-check` builds `imperiumd` for Linux inside Docker and runs
+`imperiumd inventory --json` on a container that looks like a server
 someone has been hand-tending for a year:
 
 | What                                  | How it was started            | Must be found as            |
@@ -27,6 +27,6 @@ only in their "not available" branch here: systemd unit discovery
 (`daemon-inventory/src/docker.rs`). The section 16 chaos cases from the
 spec (disk full mid-job, kill -9 during deploy, network partition during
 update, clock skew) also need a disposable VM. A Multipass or Lima Ubuntu
-box with `serverosd` installed from `dist/` is the intended target; the
+box with `imperiumd` installed from `dist/` is the intended target; the
 job-level rollback and update rollback logic is unit-tested, but those
 runs are the proof.

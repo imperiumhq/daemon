@@ -41,7 +41,7 @@ result() { # name status
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 say "== writing the sites"
-SERVEROS_SCALED_SITES=$OUT cargo test -q -p daemon-deploy --lib -- \
+IMPERIUM_SCALED_SITES=$OUT cargo test -q -p daemon-deploy --lib -- \
     --ignored --exact proxy::tests::scaled_sites_for_the_real_proxies >"$OUT/cargo.log" 2>&1 \
     || { cat "$OUT/cargo.log"; exit 1; }
 for d in "$OUT"/*/live/*/; do
@@ -50,13 +50,13 @@ for d in "$OUT"/*/live/*/; do
 done
 # The panel's certificate for the edge site names it, as a Cloudflare
 # Origin CA certificate does: Traefik picks one by name.
-for d in "$OUT"/*/serveros.d/*.origin/; do
+for d in "$OUT"/*/imperium.d/*.origin/; do
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=edgeorigin.acme.test" \
         -addext "subjectAltName=DNS:edgeorigin.acme.test,DNS:*.edgeorigin.acme.test" \
         -keyout "$d/privkey.pem" -out "$d/fullchain.pem" >/dev/null 2>&1 || exit 1
 done
 chmod -R a+rX "$OUT"
-ls "$OUT"/*/serveros.d
+ls "$OUT"/*/imperium.d
 
 # Three copies of an app on 127.0.0.1:4123 to 4125, each answering with its
 # port. Each proxy shares their network, so 127.0.0.1 is theirs too.
@@ -105,7 +105,7 @@ all_answered() { # proxy
 # certificate, by its fingerprint, for each name given.
 serves_origin() { # proxy-dir names...
     local dir=$1 want got name ok=0; shift
-    want=$(openssl x509 -noout -fingerprint -sha256 -in "$OUT/$dir/serveros.d/edgeorigin.origin/fullchain.pem")
+    want=$(openssl x509 -noout -fingerprint -sha256 -in "$OUT/$dir/imperium.d/edgeorigin.origin/fullchain.pem")
     for name in "$@"; do
         got=""
         for _ in $(seq 10); do
@@ -144,9 +144,9 @@ run() { # name image args...
 say ""
 say "== nginx ($NGINX_IMAGE)"
 cat >"$OUT/nginx/load.conf" <<EOF
-include $OUT/nginx/serveros.d/*.conf;
+include $OUT/nginx/imperium.d/*.conf;
 EOF
-run pc-nginx $NGINX_IMAGE sh -c "mkdir -p /var/lib/serveros-acme && cp $OUT/nginx/load.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"
+run pc-nginx $NGINX_IMAGE sh -c "mkdir -p /var/lib/imperium-acme && cp $OUT/nginx/load.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"
 sleep 1
 docker exec pc-nginx nginx -t 2>&1 | tee "$OUT/nginx.out"
 result "nginx -t" "${PIPESTATUS[0]}"
@@ -162,9 +162,9 @@ docker exec pc-apache sh -c "
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y -qq apache2 >/dev/null 2>&1 || exit 1
     a2enmod -q proxy proxy_balancer lbmethod_byrequests slotmem_shm proxy_http proxy_wstunnel headers rewrite ssl
-    mkdir -p /var/lib/serveros-acme
+    mkdir -p /var/lib/imperium-acme
     echo 'ServerName localhost' >>/etc/apache2/apache2.conf
-    echo 'IncludeOptional $OUT/apache/serveros.d/*.conf' >>/etc/apache2/apache2.conf
+    echo 'IncludeOptional $OUT/apache/imperium.d/*.conf' >>/etc/apache2/apache2.conf
     apache2 -v | head -1
 " || { say "Apache didn't install"; failed=1; }
 docker exec pc-apache apache2ctl configtest 2>&1 | tee "$OUT/apache.out"
@@ -182,7 +182,7 @@ cat >"$OUT/caddy/Caddyfile" <<EOF
 	local_certs
 	skip_install_trust
 }
-import $OUT/caddy/serveros.d/*.caddy
+import $OUT/caddy/imperium.d/*.caddy
 EOF
 run pc-caddy $CADDY_IMAGE caddy run --config "$OUT/caddy/Caddyfile" --adapter caddyfile
 docker exec pc-caddy caddy validate --config "$OUT/caddy/Caddyfile" --adapter caddyfile 2>&1 | tail -3 | tee "$OUT/caddy.out"
@@ -195,10 +195,10 @@ say ""
 say "== Traefik ($TRAEFIK_IMAGE, file provider)"
 run pc-traefik $TRAEFIK_IMAGE \
     --entryPoints.web.address=:80 --entryPoints.websecure.address=:443 \
-    --certificatesResolvers.serveros.acme.storage=/tmp/acme.json \
-    --certificatesResolvers.serveros.acme.httpChallenge.entryPoint=web \
-    --certificatesResolvers.serveros.acme.caServer=https://127.0.0.1:1/directory \
-    --providers.file.directory="$OUT/traefik/serveros.d" --providers.file.watch=true \
+    --certificatesResolvers.imperium.acme.storage=/tmp/acme.json \
+    --certificatesResolvers.imperium.acme.httpChallenge.entryPoint=web \
+    --certificatesResolvers.imperium.acme.caServer=https://127.0.0.1:1/directory \
+    --providers.file.directory="$OUT/traefik/imperium.d" --providers.file.watch=true \
     --api.insecure=true --log.level=INFO
 all_answered Traefik; result "Traefik shares requests between the copies" $?
 serves_origin traefik edgeorigin.acme.test a.edgeorigin.acme.test; result "Traefik serves the edge site with the panel's certificate" $?
@@ -207,7 +207,7 @@ import json, urllib.request
 routers = json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/http/routers"))
 services = json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/http/services"))
 bad = [r["name"] + ": " + "; ".join(r.get("error", [])) for r in routers + services if r.get("status") != "enabled"]
-ours = [s for s in services if s["name"].startswith("serveros-")]
+ours = [s for s in services if s["name"].startswith("imperium-")]
 print(len(routers), "routers and", len(services), "services loaded;", len(ours), "of ours, servers:",
       sorted({len(s["loadBalancer"]["servers"]) for s in ours if "loadBalancer" in s}))
 for b in bad: print("  not enabled:", b)
@@ -222,9 +222,9 @@ say ""
 say "== nginx ($NGINX_IMAGE), kept to 127.0.0.2"
 AT=127.0.0.2
 cat >"$OUT/nginx-bound/load.conf" <<EOF
-include $OUT/nginx-bound/serveros.d/*.conf;
+include $OUT/nginx-bound/imperium.d/*.conf;
 EOF
-run pc-nginx $NGINX_IMAGE sh -c "mkdir -p /var/lib/serveros-acme && cp $OUT/nginx-bound/load.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"
+run pc-nginx $NGINX_IMAGE sh -c "mkdir -p /var/lib/imperium-acme && cp $OUT/nginx-bound/load.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"
 sleep 1
 docker exec pc-nginx nginx -t 2>&1 | tee "$OUT/nginx-bound.out"
 result "nginx -t, on one address" "${PIPESTATUS[0]}"
@@ -241,7 +241,7 @@ cat >"$OUT/caddy-bound/Caddyfile" <<EOF
 	local_certs
 	skip_install_trust
 }
-import $OUT/caddy-bound/serveros.d/*.caddy
+import $OUT/caddy-bound/imperium.d/*.caddy
 EOF
 run pc-caddy $CADDY_IMAGE caddy run --config "$OUT/caddy-bound/Caddyfile" --adapter caddyfile
 docker exec pc-caddy caddy validate --config "$OUT/caddy-bound/Caddyfile" --adapter caddyfile 2>&1 | tail -3 | tee "$OUT/caddy-bound.out"

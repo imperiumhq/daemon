@@ -10,7 +10,7 @@
 # on a Docker network "wan" standing in for the internet; their wan
 # addresses are the WireGuard endpoints. On each one runs the
 # network-harness example (crates/daemon-network/examples): the same
-# Networks code serverosd uses, through the same job runner, restoring
+# Networks code imperiumd uses, through the same job runner, restoring
 # stored networks when it starts. Jobs are sent as the panel sends them.
 #
 # Needs: docker with a kernel that has WireGuard (Docker Desktop's does),
@@ -44,7 +44,7 @@ COPY_PG_IMAGE=postgres:17
 COPY_MY_IMAGE=mysql:8.4
 PGPASS=e2e-secret
 SOCK=/run/sosnet.sock
-STATE=/var/lib/serveros
+STATE=/var/lib/imperium
 
 RESULTS=$OUT/results.txt
 BACKEND=""
@@ -216,17 +216,17 @@ wait_handshakes() {
 # SOURCE_*, handed in by name.
 PG_COPY=$(cat <<'SH'
 set -e
-trap 'rm -f /tmp/serveros-copy.sql' EXIT
-PGPASSWORD="$SOURCE_PASSWORD" pg_dump -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" -d "$SOURCE_DB" --clean --if-exists --no-owner --no-privileges -f /tmp/serveros-copy.sql
-psql -v ON_ERROR_STOP=1 -q -o /dev/null -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/serveros-copy.sql
+trap 'rm -f /tmp/imperium-copy.sql' EXIT
+PGPASSWORD="$SOURCE_PASSWORD" pg_dump -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" -d "$SOURCE_DB" --clean --if-exists --no-owner --no-privileges -f /tmp/imperium-copy.sql
+psql -v ON_ERROR_STOP=1 -q -o /dev/null -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/imperium-copy.sql
 echo "Copied $SOURCE_DB."
 SH
 )
 MY_COPY=$(cat <<'SH'
 set -e
-trap 'rm -f /tmp/serveros-copy.sql' EXIT
-MYSQL_PWD="$SOURCE_PASSWORD" mysqldump -h "$SOURCE_HOST" -P "$SOURCE_PORT" -u root --single-transaction --no-tablespaces --routines --triggers "$SOURCE_DB" > /tmp/serveros-copy.sql
-MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -u root "$MYSQL_DATABASE" < /tmp/serveros-copy.sql
+trap 'rm -f /tmp/imperium-copy.sql' EXIT
+MYSQL_PWD="$SOURCE_PASSWORD" mysqldump -h "$SOURCE_HOST" -P "$SOURCE_PORT" -u root --single-transaction --no-tablespaces --routines --triggers "$SOURCE_DB" > /tmp/imperium-copy.sql
+MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -u root "$MYSQL_DATABASE" < /tmp/imperium-copy.sql
 echo "Copied $SOURCE_DB."
 SH
 )
@@ -319,8 +319,8 @@ NFT"
 # ------------------------------------------------------------------ setup
 
 say "== building the machine image"
-docker build -q -t serveros-e2e-machine $HERE >/dev/null || exit 1
-ARCH=$(docker image inspect -f '{{.Architecture}}' serveros-e2e-machine)
+docker build -q -t imperium-e2e-machine $HERE >/dev/null || exit 1
+ARCH=$(docker image inspect -f '{{.Architecture}}' imperium-e2e-machine)
 
 say "== building network-harness for linux/$ARCH (cached in target-linux/e2e-$ARCH)"
 # Built for the machines' own architecture, so it doesn't run emulated.
@@ -332,7 +332,7 @@ docker run --rm --platform linux/$ARCH \
 HARNESS=$ROOT/target-linux/e2e-$ARCH/debug/examples/network-harness
 
 say "== checking the kernel has WireGuard"
-docker run --rm --privileged --entrypoint sh serveros-e2e-machine -c 'ip link add wgprobe type wireguard' || {
+docker run --rm --privileged --entrypoint sh imperium-e2e-machine -c 'ip link add wgprobe type wireguard' || {
     echo "this Docker host's kernel has no WireGuard; can't run the test" >&2
     exit 3
 }
@@ -356,7 +356,7 @@ start_machines() {
             -v /var/lib/docker \
             -v "$HARNESS":/opt/network-harness:ro \
             -v "$OUT/images":/images:ro \
-            serveros-e2e-machine >/dev/null || return 1
+            imperium-e2e-machine >/dev/null || return 1
     done
     for who in a b c x; do
         local i
@@ -575,7 +575,7 @@ SQL
     check "postgres: and its index and view" same "$(m b docker exec copy-pg psql -U app -d shop -tAc \
         "select (select count(*) from pg_indexes where indexname = 'items_name') || ':' || (select count(*) from cheap)")" "1:6"
     check "postgres: the original is unchanged" same "$(pg_sum a src-pg app shop)" "$before"
-    check "postgres: no dump left in the copy's container" m b docker exec copy-pg test ! -e /tmp/serveros-copy.sql
+    check "postgres: no dump left in the copy's container" m b docker exec copy-pg test ! -e /tmp/imperium-copy.sql
     check "postgres: the copy keeps its own password" sh -c "docker exec $PREFIX-b docker exec -e PGPASSWORD=$DST_PG_PASS copy-pg \
         psql -h 127.0.0.1 -U app -d shop -tAc 'select 1' | grep -qx 1"
     check "(ps on b saw the copy running: docker exec -e SOURCE_PASSWORD)" ps_saw pg1 "-e SOURCE_PASSWORD"
@@ -651,7 +651,7 @@ SQL
         nftables)
             # Not persisted: our table goes; the operator's comes back from
             # its config, without anything we added to it.
-            m b nft delete table inet serveros
+            m b nft delete table inet imperium
             m b nft delete table inet filter
             default_deny b ;;
         iptables)

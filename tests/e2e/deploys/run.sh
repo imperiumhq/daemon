@@ -10,9 +10,9 @@
 #
 # The "machine" is a privileged Debian container with no Docker at first.
 # On it runs the deploy-harness example (crates/daemon-deploy/examples):
-# the same Deployer, job runner and secret scrubbing serverosd uses for
+# the same Deployer, job runner and secret scrubbing imperiumd uses for
 # deploy, repo_inspect, docker_install and resolve_ref jobs, behind a unix
-# socket (serverosd itself needs an enrolled panel). Jobs are sent as the
+# socket (imperiumd itself needs an enrolled panel). Jobs are sent as the
 # panel sends them, for git repositories made on the machine from
 # tests/e2e/deploys/fixtures.
 #
@@ -115,8 +115,8 @@ mkdir -p "$OUT"
 : >"$RESULTS"
 
 say "== building the machine image"
-docker build -q -t serveros-e2e-deploy-machine $HERE >/dev/null || exit 1
-ARCH=$(docker image inspect -f '{{.Architecture}}' serveros-e2e-deploy-machine)
+docker build -q -t imperium-e2e-deploy-machine $HERE >/dev/null || exit 1
+ARCH=$(docker image inspect -f '{{.Architecture}}' imperium-e2e-deploy-machine)
 
 say "== building deploy-harness for linux/$ARCH (cached in target-linux/e2e-$ARCH)"
 # Built for the machine's own architecture, so it doesn't run emulated, and
@@ -135,7 +135,7 @@ docker run -d --privileged --name $M --hostname machine \
     -e STORE=$STORE \
     -v /var/lib/docker -v /var/lib/containerd \
     -v "$HARNESS":/opt/deploy-harness:ro \
-    serveros-e2e-deploy-machine >/dev/null || exit 1
+    imperium-e2e-deploy-machine >/dev/null || exit 1
 for _ in $(seq 60); do m test -S $SOCK 2>/dev/null && break; sleep 1; done
 m test -S $SOCK || { say "the harness didn't start"; docker logs $M; m cat /var/log/harness.out; exit 1; }
 
@@ -156,7 +156,7 @@ scenario 1 "a deploy before Docker is installed says so"
 answer=$(job "$(deploy_json web-docker "$(repo dockerfile)" "$(commit dockerfile)" 8080 '{}' '{"method":"dockerfile"}')")
 check "it fails" failed "$answer"
 check "saying Docker isn't installed" field_is "$answer" .error.message "Docker isn't installed on this machine"
-check "and how to fix it" field_is "$answer" .error.next_step "Install Docker from the machine's page in ServerOS."
+check "and how to fix it" field_is "$answer" .error.next_step "Install Docker from the machine's page in Imperium."
 
 scenario 2 "docker_install installs Docker from Docker's repository"
 answer=$(job '{"type":"docker_install"}')
@@ -181,7 +181,7 @@ check "at the branch's commit" field_is "$answer" .result.commit "$(commit node-
 check "on the default branch" field_is "$answer" .result.default_branch main
 check "listing the files" field_is "$answer" '.result.files | index("index.js") != null' true
 check "with package.json read" json_has "$answer" '.result.contents["package.json"]' express
-check "and nothing left behind" sh -c "[ -z \"\$(docker exec $M ls /var/lib/serveros/jobs)\" ]"
+check "and nothing left behind" sh -c "[ -z \"\$(docker exec $M ls /var/lib/imperium/jobs)\" ]"
 
 scenario 4 "a Dockerfile app, with a build setting and a target stage"
 build=$(jq -cn --arg g "$GREETING" '{method:"dockerfile",target:"web",args:{GREETING:$g}}')
@@ -230,7 +230,7 @@ check "it deploys" succeeded "$answer"
 check "from the image" field_is "$answer" .result.build_method image
 check "the log has the digest it pulled" log_has "$answer" "@sha256:"
 check "it serves" serves "$(port_of "$answer")" "Welcome to nginx"
-check "tagged as the release's own image" m docker image inspect "serveros/web-nginx:${image_commit:0:12}"
+check "tagged as the release's own image" m docker image inspect "imperium/web-nginx:${image_commit:0:12}"
 
 scenario 9 "an app Railpack can't read fails with a next step"
 answer=$(job "$(deploy_json web-nothing "$(repo nothing)" "$(commit nothing)" 3000 '{}' '{"method":"railpack"}')")

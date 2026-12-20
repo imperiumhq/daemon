@@ -101,10 +101,10 @@ must() { # name answer: stop the run when a step the rest needs didn't work
 }
 # The local ports a deploy or scale answered with: its own container's, then its copies'.
 ports_of() { printf '%s' "$1" | jq -r '[.result.port] + [.result.copies[]?.port] | map(select(. != null)) | join(" ")'; }
-running_on() { msh "$1" "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | wc -l"; }
+running_on() { msh "$1" "docker ps --filter label=com.imperium.app=web --format '{{.Names}}' | wc -l"; }
 running_is() { local got; got=$(running_on "$1"); [ "$got" = "$2" ] || { echo "$got containers of web run on $1, wanted $2"; m "$1" docker ps -a; return 1; }; }
-site_has() { m a grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m a cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
-site_lacks() { ! m a grep -F -- "$1" /etc/caddy/serveros.d/web.caddy; }
+site_has() { m a grep -F -- "$1" /etc/caddy/imperium.d/web.caddy || { m a cat /etc/caddy/imperium.d/web.caddy; return 1; }; }
+site_lacks() { ! m a grep -F -- "$1" /etc/caddy/imperium.d/web.caddy; }
 json_has() { printf '%s' "$1" | jq -r "$2" | grep -qF -- "$3" || { echo "$2 doesn't have $3"; printf '%s' "$1" | jq -r "$2"; return 1; }; }
 
 health='{"path":"/up","expected_status":200,"timeout_secs":5,"retries":10,"interval_secs":1}'
@@ -166,7 +166,7 @@ no_failed_requests() {
     jq -e '.requests > 200 and .failed == 0' "$OUT/load-$1.json" >/dev/null || { jq '{requests, failed, statuses, failures}' "$OUT/load-$1.json"; return 1; }
 }
 # Hostnames of the containers of web running on a machine (what the page names).
-hosts_on() { msh "$1" "docker ps --filter label=com.serveros.app=web --format '{{.ID}}'" | cut -c1-12; }
+hosts_on() { msh "$1" "docker ps --filter label=com.imperium.app=web --format '{{.ID}}'" | cut -c1-12; }
 answered_from() { # load machine: some answers came from that machine's copies
     local h
     for h in $(hosts_on "$2"); do
@@ -202,8 +202,8 @@ mkdir -p "$OUT"
 rm -f "$OUT"/load-*.json
 
 say "== building the machine image"
-docker build -q -t serveros-e2e-scaling-machine $IMAGE_DIR >/dev/null || exit 1
-ARCH=$(docker image inspect -f '{{.Architecture}}' serveros-e2e-scaling-machine)
+docker build -q -t imperium-e2e-scaling-machine $IMAGE_DIR >/dev/null || exit 1
+ARCH=$(docker image inspect -f '{{.Architecture}}' imperium-e2e-scaling-machine)
 
 say "== building deploy-harness and network-harness for linux/$ARCH"
 docker run --rm --platform linux/$ARCH \
@@ -232,12 +232,12 @@ for who in a b c; do
         -v /var/lib/docker -v /var/lib/containerd \
         -v "$BIN/deploy-harness":/opt/deploy-harness:ro \
         -v "$BIN/network-harness":/opt/network-harness:ro \
-        serveros-e2e-scaling-machine >/dev/null || exit 1
+        imperium-e2e-scaling-machine >/dev/null || exit 1
 done
 for who in a b c; do
     for _ in $(seq 60); do m $who test -S $DEPLOY_SOCK 2>/dev/null && break; sleep 1; done
     m $who test -S $DEPLOY_SOCK || { say "the deploy harness on $who didn't start"; exit 1; }
-    msh $who "nohup /opt/network-harness serve --state /var/lib/serveros-net --firewall none --socket $NET_SOCK >>/var/log/harness.out 2>&1 &"
+    msh $who "nohup /opt/network-harness serve --state /var/lib/imperium-net --firewall none --socket $NET_SOCK >>/var/log/harness.out 2>&1 &"
     for _ in $(seq 30); do m $who test -S $NET_SOCK && break; sleep 0.5; done
     m $who test -S $NET_SOCK || { say "the network harness on $who didn't start"; exit 1; }
 done
@@ -277,7 +277,7 @@ scenario 3 "2 copies on b, under load"
 start_load add-b
 answer=$(job b "$(node_deploy "$ONE" 2 false)")
 must "b starts 2 copies for a's proxy" "$answer"
-check "with no domain or proxy of its own" sh -c "! docker exec $PREFIX-b test -e /etc/caddy/serveros.d/web.caddy"
+check "with no domain or proxy of its own" sh -c "! docker exec $PREFIX-b test -e /etc/caddy/imperium.d/web.caddy"
 B_PORTS=$(ports_of "$answer")
 check "b answers with 2 ports" sh -c "[ \$(echo $B_PORTS | wc -w) = 2 ]"
 EXPOSE_b=$B_PORTS
@@ -411,7 +411,7 @@ scenario 6c "a restarted daemon on b removes a copy nothing knows of and keeps t
 # named as a copy, on a port a's proxy doesn't send to, not in b's ledger.
 stray=$B_RELEASE-c9
 image=$(m b docker inspect -f '{{.Image}}' "$B_RELEASE")
-check "a stray copy runs on b" m b docker run -d --name "$stray" --label com.serveros.app=web -p 127.0.0.1:29990:8000 "$image"
+check "a stray copy runs on b" m b docker run -d --name "$stray" --label com.imperium.app=web -p 127.0.0.1:29990:8000 "$image"
 start_load restart-b
 m b pkill -x deploy-harness
 for _ in $(seq 30); do m b pgrep -x deploy-harness >/dev/null || break; sleep 1; done
@@ -459,7 +459,7 @@ check "c won't send to a port that isn't one of web's copies" state_is failed "$
 check "saying so" json_has "$answer" .error.message "isn't one of web's copies"
 answer=$(job c "$(edge $DOMAIN $(addresses b $B_PORTS))")
 check "c becomes an edge for b's copies" succeeded "$answer"
-check "its site says it's an edge with no copy of its own" m c grep -F "port=0 remote=${ADDR[b]}:" /etc/caddy/serveros.d/web.caddy
+check "its site says it's an edge with no copy of its own" m c grep -F "port=0 remote=${ADDR[b]}:" /etc/caddy/imperium.d/web.caddy
 out=$(via_c)
 check "c's proxy answers the domain from b's copies" answers_from "$out" b
 check "and not from c's own" not_from "$out" c
@@ -471,7 +471,7 @@ check "c's proxy answers from b's copies" answers_from "$out" b
 check "and c's own" answers_from "$out" c
 answer=$(job c "$(edge "")")
 check "the edge site is taken away" field_is "$answer" .result.removed true
-check "c has no site for web" sh -c "! docker exec $PREFIX-c test -e /etc/caddy/serveros.d/web.caddy"
+check "c has no site for web" sh -c "! docker exec $PREFIX-c test -e /etc/caddy/imperium.d/web.caddy"
 check "c's copy keeps running for a's proxy" running_is c 1
 check "a still serves the domain" sh -c "docker exec $PREFIX-a curl -fsS -H 'Host: $DOMAIN' http://127.0.0.1/ >/dev/null"
 
@@ -479,7 +479,7 @@ scenario 6e "b stages a new version, and the rollout is called off before a's pr
 # As AppNodes does when another machine didn't stage it: b's new release
 # goes, and the release a still sends to is b's live one again.
 start_load call-off
-names_on() { msh "$1" "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | sort | tr '\n' ' '"; }
+names_on() { msh "$1" "docker ps --filter label=com.imperium.app=web --format '{{.Names}}' | sort | tr '\n' ' '"; }
 names_are() { local got; got=$(names_on "$1"); [ "$got" = "$2" ] || { echo "$1 runs $got, wanted $2"; return 1; }; }
 old_names=$(names_on b)
 answer=$(job b "$(node_deploy "$TWO" 2 true)")

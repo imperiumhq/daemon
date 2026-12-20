@@ -15,9 +15,9 @@ screen -dmS minecraft python3 -m http.server 25565 --bind 0.0.0.0
 nohup python3 -m http.server 8080 --bind 127.0.0.1 >/tmp/adhoc.log 2>&1 &
 sleep 2
 
-echo "== serverosd inventory"
-/opt/serverosd inventory --json > /tmp/inventory.json
-/opt/serverosd inventory | sed 's/^/   /'
+echo "== imperiumd inventory"
+/opt/imperiumd inventory --json > /tmp/inventory.json
+/opt/imperiumd inventory | sed 's/^/   /'
 
 echo "== checks"
 python3 /check.py /tmp/inventory.json
