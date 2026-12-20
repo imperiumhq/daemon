@@ -1,31 +1,22 @@
-# Trademark policy
+# Trademarks
 
-"ServerOS", the ServerOS logo and the ServerOS Cloud name are trademarks of ServerOS Cloud Ltd. The [AGPL](../LICENSE) gives you rights to the code. It doesn't give you rights to our name or logo.
-
-We want people to talk about, write about and build things for ServerOS. We also need people to know what's really ours, so nobody gets confused about who they're trusting with their servers.
+"ImperiumHQ" and the ImperiumHQ logo are ours. The [AGPL](../LICENSE) gives you rights to the code, not to the name or logo.
 
 ## Fine without asking
 
-- Saying your product works with, integrates with or is built for ServerOS.
-- Writing articles, tutorials and videos about ServerOS.
-- Running the unmodified daemon and calling it ServerOS.
-- Using the name in a fork's README to say where it came from, for example "a fork of the ServerOS daemon".
+- Saying your product works with, integrates with or is built for ImperiumHQ.
+- Writing articles, tutorials and videos about ImperiumHQ.
+- Running the unmodified daemon and calling it ImperiumHQ.
+- Saying in a fork's README where it came from, for example "a fork of the ImperiumHQ daemon".
 
-## Not fine without written permission
+## Not fine
 
-- Calling a fork, a modified build or a hosted service "ServerOS", or a name that's easy to mix up with it.
-- Using the ServerOS logo in your product, site or app icon.
-- Suggesting that ServerOS Cloud Ltd made, endorses or supports your product when it doesn't.
-- Using "ServerOS" in a company name, product name or domain name.
+- Calling a fork, a modified build or a hosted service "ImperiumHQ", or a name that's easy to mix up with it.
+- Using the ImperiumHQ logo in your product, site or app icon.
+- Suggesting that ImperiumHQ made, endorses or supports your product when it doesn't.
 
-## If you fork the daemon
+If you fork the daemon, pick a new name and take out the logo. Keep the copyright notices and the licence: the AGPL says you must.
 
-Pick a new name, take out the ServerOS logo and other brand assets, and don't point your users at ServerOS support. You don't need to remove copyright notices or license files. The AGPL says you must keep those.
+## ServerOS
 
-## The "Powered by ServerOS" badge
-
-If you have a commercial license, a ServerOS license or a place in our startup programme, you can show the "Powered by ServerOS" badge we send you on your site or product, linking to serveros.com. In return we take money off your license (see [LICENSING.md](../LICENSING.md#credit-if-youd-like-to-give-it)). Use it as we send it: don't change its colours or wording, or make it look like ServerOS made your product.
-
-## Asking
-
-Not sure, or want permission for something above? Email [dylan@serveros.com](mailto:dylan@serveros.com).
+This daemon is a fork of the ServerOS daemon. "ServerOS" and the ServerOS logo are trademarks of ServerOS Cloud Ltd. ImperiumHQ isn't affiliated with, endorsed by or supported by ServerOS Cloud Ltd, and doesn't use their name or logo in the product. Their trademark policy is in the [upstream repository](https://github.com/serveroshq/daemon/blob/main/.github/TRADEMARKS.md).
