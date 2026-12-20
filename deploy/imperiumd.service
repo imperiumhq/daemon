@@ -1,0 +1,19 @@
+# Installed by `imperiumd enrol`; kept here for reference and packaging.
+[Unit]
+Description=Imperium daemon
+Documentation=https://github.com/imperiumhq/daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/imperiumd run
+Restart=always
+RestartSec=5
+TimeoutStopSec=90
+KillMode=mixed
+LimitNOFILE=65536
+Environment=IMPERIUM_LOG=info
+
+[Install]
+WantedBy=multi-user.target

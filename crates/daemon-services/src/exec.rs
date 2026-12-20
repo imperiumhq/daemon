@@ -152,8 +152,8 @@ mod tests {
         assert!(!valid_env_name("ld_library_path"));
         assert!(!valid_env_name("DOCKER_HOST"));
         assert!(!valid_env_name("GLIBC_TUNABLES"));
-        assert!(!valid_env_name("SERVEROS_ROOT"));
-        assert!(!valid_env_name("serveros_agent_x"));
+        assert!(!valid_env_name("IMPERIUM_ROOT"));
+        assert!(!valid_env_name("imperium_agent_x"));
         // The coding agent step's own settings.
         assert!(valid_env_name("SERVEROS_AGENT_SCRIPT"));
         assert!(valid_env_name("SERVEROS_GH_TOKEN"));

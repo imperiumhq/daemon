@@ -66,7 +66,7 @@ pub fn protected_unit(unit: &str) -> bool {
         "user",
         "multipathd",
     ];
-    const PREFIXES: &[&str] = &["systemd-", "serveros", "cloud-", "ifup", "wpa_supplicant"];
+    const PREFIXES: &[&str] = &["systemd-", "imperium", "serveros", "cloud-", "ifup", "wpa_supplicant"];
 
     EXACT.contains(&base) || PREFIXES.iter().any(|p| base.starts_with(p))
 }
@@ -315,7 +315,7 @@ mod tests {
             "dbus.service",
             "docker.service",
             "containerd.service",
-            "serverosd.service",
+            "imperiumd.service",
             "serveros-gateway.service",
             "getty@tty1.service",
             "cloud-init.service",

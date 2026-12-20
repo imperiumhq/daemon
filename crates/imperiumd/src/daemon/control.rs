@@ -347,7 +347,7 @@ async fn dispatch(app: &Arc<App>, inbound: Inbound) {
                     let _ = std::fs::remove_file(file);
                 }
                 let _ = std::process::Command::new("systemctl")
-                    .args(["disable", "--no-block", "serverosd.service"])
+                    .args(["disable", "--no-block", "imperiumd.service"])
                     .status();
                 app.set_stopping();
             }

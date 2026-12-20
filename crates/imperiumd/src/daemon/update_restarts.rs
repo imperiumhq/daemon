@@ -27,7 +27,7 @@ const MAX_UNITS: usize = 1000;
 const MAX_PER_PACKAGE: usize = 20;
 
 /// The daemon and gateway restart with their own updates.
-const OURS: &[&str] = &["serverosd.service", "serveros-gateway.service"];
+const OURS: &[&str] = &["imperiumd.service", "serveros-gateway.service"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpcomingRestart {
@@ -461,9 +461,9 @@ mod tests {
                 main_pid: 0,
             },
             Service {
-                unit: "serverosd.service".into(),
+                unit: "imperiumd.service".into(),
                 running: true,
-                fragment: Some("/etc/systemd/system/serverosd.service".into()),
+                fragment: Some("/etc/systemd/system/imperiumd.service".into()),
                 main_pid: 40,
             },
         ];
@@ -489,7 +489,7 @@ mod tests {
                 BTreeSet::from(["nginx-common".to_string()]),
             ),
             (
-                "/etc/systemd/system/serverosd.service".to_string(),
+                "/etc/systemd/system/imperiumd.service".to_string(),
                 BTreeSet::from(["openssl".to_string()]),
             ),
         ]);

@@ -53,7 +53,7 @@ const DISRUPTIVE: &[&str] = &[
 
 /// The daemon and gateway restart with their own updates; restarting
 /// ourselves would end the job that's doing it.
-const OURS: &[&str] = &["serverosd.service", "serveros-gateway.service"];
+const OURS: &[&str] = &["imperiumd.service", "serveros-gateway.service"];
 
 /// Packages that only take effect at boot (Debian and Ubuntu list what
 /// asked for a reboot in /run/reboot-required.pkgs).
@@ -612,7 +612,7 @@ mod tests {
         process(200, fine, "0::/system.slice/cron.service\n");
         process(300, old_ssl, "0::/system.slice/docker-abc.scope\n");
         process(400, old_libc, "0::/system.slice/dbus.service\n");
-        process(500, old_libc, "0::/system.slice/serverosd.service\n");
+        process(500, old_libc, "0::/system.slice/imperiumd.service\n");
         process(600, old_libc, "0::/system.slice/docker.service\n");
 
         std::fs::create_dir_all(proc.join("sys/kernel")).unwrap();
