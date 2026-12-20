@@ -606,6 +606,7 @@ dependencies = [
  "daemon-state",
  "daemon-streams",
  "futures-util",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

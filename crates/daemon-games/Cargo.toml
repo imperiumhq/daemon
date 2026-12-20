@@ -17,6 +17,7 @@ daemon-services.workspace = true
 daemon-state.workspace = true
 daemon-streams.workspace = true
 futures-util.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
