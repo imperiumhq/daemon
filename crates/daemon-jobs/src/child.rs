@@ -764,7 +764,7 @@ mod tests {
         cancel_tx.send(true).unwrap();
         // The earlier step consumed the change; this one must still see it.
         cancel.borrow_and_update();
-        let marker = std::env::temp_dir().join(format!("serveros-cancel-{}", std::process::id()));
+        let marker = std::env::temp_dir().join(format!("imperium-cancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
 
         let outcome = run_child(

@@ -35,8 +35,8 @@ mod tests {
     #[test]
     fn control_url_omits_the_default_port() {
         assert_eq!(
-            control_url("api.serveros.com", 443),
-            "wss://api.serveros.com/daemon/control"
+            control_url("api.imperiumpanel.com", 443),
+            "wss://api.imperiumpanel.com/daemon/control"
         );
         assert_eq!(
             control_url("localhost", 8443),

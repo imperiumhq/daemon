@@ -63,7 +63,7 @@ impl KeyMaterial {
             .push(DnType::CommonName, machine_id);
         params
             .distinguished_name
-            .push(DnType::OrganizationName, "ServerOS daemon");
+            .push(DnType::OrganizationName, "Imperium daemon");
 
         params
             .serialize_request(&self.key_pair)

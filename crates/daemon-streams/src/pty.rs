@@ -71,7 +71,7 @@ pub fn spawn(user: &str, size: Size) -> Result<Pty, PtyError> {
         "TERM=xterm-256color".to_string(),
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         "LANG=C.UTF-8".to_string(),
-        "SERVEROS_TERMINAL=1".to_string(),
+        "IMPERIUM_TERMINAL=1".to_string(),
     ]
     .iter()
     .map(|s| CString::new(s.as_str()).unwrap())
