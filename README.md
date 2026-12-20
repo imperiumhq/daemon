@@ -86,9 +86,14 @@ socket you give it and keeps each server's files in a volume under
 `/var/lib/imperium/games`.
 
 ```sh
-export IMPERIUM_GAMES_TOKEN=$(openssl rand -hex 24)
-imperiumd games serve --listen 127.0.0.1:8090 --socket /var/run/docker.sock
+imperiumd games init --listen 127.0.0.1:8090 --sftp-listen 0.0.0.0:2022
+imperiumd games serve
 ```
+
+`init` writes `/etc/imperium/games.toml` and a token file (both `0600`) and
+prints the API token once. Flags win over `IMPERIUM_GAMES_*` variables
+(`LISTEN`, `DATA_DIR`, `SOCKET`, `TOKEN_FILE`, `BACKUPS_KEPT`, `SFTP_LISTEN`),
+which win over the file.
 
 Every request carries `Authorization: Bearer $IMPERIUM_GAMES_TOKEN` (the
 websocket also takes `?token=`). The routes follow the Wings shape:
@@ -103,8 +108,17 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 | `GET /api/servers/{uuid}/logs?size=100` | The last console lines |
 | `POST /api/servers/{uuid}/reinstall` | Run the install script again |
 | `GET /api/servers/{uuid}/ws` | Console, status and stats as they happen |
-| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory` |
+| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy`, `chmod`, `compress`, `decompress`, `pull`, `search`, `directory-sizes`, `trash` |
+| `POST /api/servers/{uuid}/query` | Ask the game itself: `{"protocol": "minecraft", "port": 25565}` |
+| `GET /api/servers/{uuid}/crashes` | The last crash reports, with the console lines before each |
 | `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
+| `POST /api/servers/{uuid}/install/abort` | Stop an install that's still running |
+| `/api/servers/{uuid}/sftp/users` | Add, change and remove SFTP users |
+| `POST /api/servers/{uuid}/tokens` | Sign a one-time download, upload or console link |
+| `/api/servers/{uuid}/schedules` | Cron schedules that send commands, change power or back up |
+| `GET /api/servers/{uuid}/activity` | Who changed what, newest first (`x-imperium-user` names the user) |
+| `POST /api/servers/{uuid}/ws/deny`, `/ws/permissions`, `/ws/broadcast` | Revoke console tokens, change a user's permissions live, message open consoles |
+| `POST /api/transfers/token`, `POST /api/servers/{uuid}/transfer` | Move a server and its files to another node |
 
 ### Pterodactyl eggs
 
@@ -126,7 +140,67 @@ variables. Paper, Rust, FiveM (with txAdmin) and Garry's Mod are tested end
 to end against Podman.
 
 Stopping sends the server's stop command (or signal), waits, then kills it.
-A server that exits on its own is marked crashed.
+A server that exits on its own is marked crashed, and started again unless it
+crashed less than a minute before. Typing the stop command in the console
+counts as a stop. Set `crash.clean_exit_is_crash` to `false` if exit code 0
+should just mean offline.
+
+Paths in the egg's `file_denylist` can't be read or changed through the files
+API or SFTP. When the daemon runs as root and the egg names a numeric user,
+the volume is handed to that user before each start.
+
+### Backups
+
+`POST /api/servers/{uuid}/backup` takes an optional
+`{"adapter": "archive" | "s3" | "restic" | "snapshot", "ignore": "logs/"}`.
+`archive` (the default) packs the files into a `.tar.zst`, skipping what
+`.pteroignore` lists. S3 and restic read their settings from
+`/var/lib/imperium/games/backups/targets.json`:
+
+```json
+{
+  "s3": {"endpoint": "https://s3.eu-central-003.backblazeb2.com", "region": "eu-central-003",
+         "bucket": "my-backups", "access_key": "…", "secret_key": "…"},
+  "restic": {"repository": "s3:https://…/restic", "password": "…"}
+}
+```
+
+### SFTP
+
+```sh
+imperiumd games serve --listen 127.0.0.1:8090 --sftp-listen 0.0.0.0:2022
+curl -X PUT -H "Authorization: Bearer $IMPERIUM_GAMES_TOKEN" -H 'content-type: application/json' \
+  -d '{"password": "a long password", "keys": [], "read_only": false}' \
+  http://127.0.0.1:8090/api/servers/$UUID/sftp/users/steve
+sftp -P 2022 steve.${UUID:0:8}@node.example.com
+```
+
+Each user only sees their server's files. Passwords are stored as argon2
+hashes, and OpenSSH public keys work too.
+
+### Links and schedules
+
+`POST /api/servers/{uuid}/tokens` with `{"kind": "download", "file": "/world.zip"}`
+returns a path like `/download/file?token=…` that works once, without the API
+token, so a browser can fetch it. `upload`, `backup_download` and `websocket`
+work the same way; a websocket token carries the permissions the user has
+(`control.console`, `control.start`, …).
+
+To move a server, ask the receiving node for a token with
+`POST /api/transfers/token {"server": "<uuid>"}`, then tell the sending node
+`POST /api/servers/{uuid}/transfer {"url": "https://node-b:8090", "token": "…"}`.
+It stops the server, packs everything, checks the sha256 on arrival and
+removes the server from the sender once the receiver has it.
+`GET /api/servers/{uuid}/transfer` shows how far it got.
+
+Schedules use five field cron (`*/15 * * * *`, `@daily`), in UTC:
+
+```json
+{"name": "nightly restart", "cron": "0 4 * * *", "only_when_online": true,
+ "tasks": [{"action": "command", "command": "say restarting in 5 minutes"},
+           {"action": "power", "power": "restart", "delay_secs": 300},
+           {"action": "backup", "adapter": "archive"}]}
+```
 
 ## Building
 
@@ -170,9 +244,9 @@ Every message is an envelope with a protocol major, a monotonic sequence
 number, an id, and a typed payload. Changes within a major are additive;
 a breaking change is a new driver in `daemon-protocol`. The panel side needs:
 
-- `POST /api/daemon/enrol` — token + CSR → machine id, certificate, CA
-- `wss://<host>/daemon/control` — the mTLS control channel
-- `GET /api/daemon/releases/latest?channel=&arch=` — the release manifest
+- `POST /api/daemon/enrol` - token + CSR → machine id, certificate, CA
+- `wss://<host>/daemon/control` - the mTLS control channel
+- `GET /api/daemon/releases/latest?channel=&arch=` - the release manifest
 
 ## Contributing
 
