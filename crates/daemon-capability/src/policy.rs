@@ -71,17 +71,17 @@ impl Egress {
 pub fn explain_refusal(op: &Operation, reason: &Refusal) -> String {
     match reason {
         Refusal::OutsideRoots => format!("{} is outside permitted roots", op.target()),
-        Refusal::ForbiddenPath => format!("{} is never readable by ServerOS", op.target()),
+        Refusal::ForbiddenPath => format!("{} is never readable by Imperium", op.target()),
         Refusal::NeedsConfirmation => {
             format!("{} needs an explicit, confirmed instruction", op.verb())
         }
         Refusal::ReadOnly => "machine is in read-only mode".into(),
-        Refusal::NotCreatedByUs => format!("{} was not created by ServerOS", op.target()),
+        Refusal::NotCreatedByUs => format!("{} was not created by Imperium", op.target()),
         Refusal::NotAdopted => format!(
-            "{} was neither created nor adopted by ServerOS; adopt it first",
+            "{} was neither created nor adopted by Imperium; adopt it first",
             op.target()
         ),
-        Refusal::UnmanagedUser => format!("{} is not a ServerOS-managed user", op.target()),
+        Refusal::UnmanagedUser => format!("{} is not an Imperium-managed user", op.target()),
     }
 }
 
@@ -191,11 +191,11 @@ mod tests {
     #[test]
     fn egress_is_the_panel_and_configured_storage_only() {
         let egress = Egress {
-            panel_host: "api.serveros.com".into(),
+            panel_host: "api.imperiumpanel.com".into(),
             storage_hosts: vec!["s3.eu-west-2.amazonaws.com".into()],
         };
 
-        assert!(egress.permits("api.serveros.com"));
+        assert!(egress.permits("api.imperiumpanel.com"));
         assert!(egress.permits("s3.eu-west-2.amazonaws.com"));
         assert!(!egress.permits("evil.example"));
     }
@@ -324,7 +324,7 @@ mod tests {
     fn reading_a_repository_is_allowed_in_read_only_mode_inside_the_jobs_folder() {
         let inspect = Operation::Deploy(crate::ops::DeployOp::InspectSource {
             service: "web".into(),
-            workspace: PathBuf::from("/var/lib/serveros/jobs/abc"),
+            workspace: PathBuf::from("/var/lib/imperium/jobs/abc"),
         });
         let checks = checks_for(&inspect);
 
@@ -412,20 +412,20 @@ mod tests {
     #[test]
     fn a_serverless_build_is_blocked_in_read_only_mode_like_a_deploy() {
         let build = Operation::Deploy(crate::ops::DeployOp::ServerlessBuild {
-            run: "serveros-build-app-12-01234567".into(),
+            run: "imperium-build-app-12-01234567".into(),
             image: "node:22-bookworm".into(),
-            workspace: PathBuf::from("/var/lib/serveros/jobs/serverless-build-app-12-01234567"),
+            workspace: PathBuf::from("/var/lib/imperium/jobs/serverless-build-app-12-01234567"),
         });
         let checks = checks_for(&build);
 
         assert_eq!(build.verb(), "deploy.serverless_build");
         assert_eq!(
             build.target(),
-            "serveros-build-app-12-01234567 node:22-bookworm"
+            "imperium-build-app-12-01234567 node:22-bookworm"
         );
         assert!(build.mutates());
         assert!(checks.contains(&Check::ReadOnlyMode));
-        // Its folder must be one ServerOS may work in: the jobs folder.
+        // Its folder must be one Imperium may work in: the jobs folder.
         assert!(checks.contains(&Check::PermittedRoots));
         // Like a deploy, it needs no extra confirmation.
         assert!(!checks.contains(&Check::Confirmation));

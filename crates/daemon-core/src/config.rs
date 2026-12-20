@@ -53,15 +53,15 @@ pub struct Config {
     /// it off still loads on an older daemon.
     #[serde(default, skip_serializing_if = "SecurityConfig::is_default")]
     pub security: SecurityConfig,
-    /// Crash and error reports to ServerOS. Only written when changed from
+    /// Crash and error reports to Imperium. Only written when changed from
     /// the default, for the same reason as `security`.
     #[serde(default, skip_serializing_if = "ErrorReportsConfig::is_default")]
     pub error_reports: ErrorReportsConfig,
 }
 
 /// Crash and error reports: when the daemon panics or logs an error, a
-/// scrubbed report goes to ServerOS so we can fix it. `enabled = false`
-/// (or `SERVEROS_ERROR_REPORTS=0`) turns them off completely; `dsn` points
+/// scrubbed report goes to Imperium so we can fix it. `enabled = false`
+/// (or `IMPERIUM_ERROR_REPORTS=0`) turns them off completely; `dsn` points
 /// them somewhere else instead of the address built into the release.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
@@ -139,7 +139,7 @@ impl Default for UpdateConfig {
             pinned_version: None,
             automatic: true,
             check_interval_secs: 6 * 60 * 60,
-            allowed_hosts: vec![".serveros.com".into()],
+            allowed_hosts: vec![".imperiumpanel.com".into()],
         }
     }
 }
@@ -230,7 +230,7 @@ pub enum FirewallBackend {
 pub struct IntegrationsConfig {
     pub proxy: ProxyBackend,
     pub firewall: FirewallBackend,
-    /// The one address the sites ServerOS writes listen on, so other
+    /// The one address the sites Imperium writes listen on, so other
     /// programs can have ports 80 and 443 on the machine's other
     /// addresses. Caddy and nginx sites only: Apache and Traefik listen
     /// where their own config says. Left out, sites listen on every
@@ -474,7 +474,7 @@ mod tests {
     fn round_trips_through_toml() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.toml");
-        let config = Config::new("api.serveros.com", "mch_123");
+        let config = Config::new("api.imperiumpanel.com", "mch_123");
 
         config.save(&path).unwrap();
 
@@ -485,7 +485,7 @@ mod tests {
     fn keeps_log_skip_rules_and_leaves_them_out_when_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.toml");
-        let mut config = Config::new("api.serveros.com", "mch_123");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_123");
         config.save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("skip"));
 
@@ -503,7 +503,7 @@ mod tests {
     fn error_reports_are_on_by_default_and_only_written_when_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.toml");
-        let mut config = Config::new("api.serveros.com", "mch_123");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_123");
         assert!(config.error_reports.enabled);
         config.save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path)
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn refuses_a_root_file_browser() {
-        let mut config = Config::new("api.serveros.com", "mch_123");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_123");
         config.files.extra_roots.push(PathBuf::from("/"));
 
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn refuses_a_config_from_the_future() {
-        let mut config = Config::new("api.serveros.com", "mch_123");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_123");
         config.version = CONFIG_VERSION + 1;
 
         assert!(matches!(config.validate(), Err(ConfigError::TooNew { .. })));
@@ -558,10 +558,10 @@ mod tests {
             ("localhost", 8443)
         );
 
-        let config = Config::new("api.serveros.com", "mch_1");
+        let config = Config::new("api.imperiumpanel.com", "mch_1");
         assert_eq!(
             (config.panel.host.as_str(), config.panel.port),
-            ("api.serveros.com", 443)
+            ("api.imperiumpanel.com", 443)
         );
     }
 
@@ -570,10 +570,10 @@ mod tests {
         let updates = UpdateConfig::default();
 
         assert!(updates.permits_host("panel.example", "panel.example"));
-        assert!(updates.permits_host("panel.example", "releases.serveros.com"));
-        assert!(updates.permits_host("panel.example", "serveros.com"));
+        assert!(updates.permits_host("panel.example", "releases.imperiumpanel.com"));
+        assert!(updates.permits_host("panel.example", "imperiumpanel.com"));
         assert!(!updates.permits_host("panel.example", "evil.example"));
-        assert!(!updates.permits_host("panel.example", "notserveros.com"));
+        assert!(!updates.permits_host("panel.example", "notimperiumpanel.com"));
 
         let custom = UpdateConfig {
             allowed_hosts: vec!["mirror.example".into()],
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn integrations_default_to_caddy_and_ufw_and_round_trip() {
-        let mut config = Config::new("api.serveros.com", "mch_1");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_1");
         assert_eq!(config.integrations.proxy, ProxyBackend::Caddy);
         assert_eq!(config.integrations.firewall, FirewallBackend::Ufw);
 
@@ -606,7 +606,7 @@ mod tests {
 
         // Left out: nothing in the file, and a config written before there
         // was such a setting loads unchanged.
-        let config = Config::new("api.serveros.com", "mch_1");
+        let config = Config::new("api.imperiumpanel.com", "mch_1");
         assert_eq!(config.integrations.proxy_address, None);
         config.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -681,7 +681,7 @@ mod tests {
             );
         }
 
-        let mut config = Config::new("api.serveros.com", "mch_1");
+        let mut config = Config::new("api.imperiumpanel.com", "mch_1");
         config.integrations.proxy_address = Some("::".parse().unwrap());
         assert!(config.save(&path).is_err());
     }
@@ -696,7 +696,7 @@ mod tests {
             ProxyBackend::None,
         ] {
             assert_eq!(ProxyBackend::from_name(backend.name()), Some(backend));
-            let mut config = Config::new("api.serveros.com", "mch_1");
+            let mut config = Config::new("api.imperiumpanel.com", "mch_1");
             config.integrations.proxy = backend;
             let text = toml::to_string(&config).unwrap();
             assert!(
