@@ -134,6 +134,32 @@ impl Remote {
         self.list(uuid).into_iter().find(|e| e.id == id)
     }
 
+    pub fn stored_away(&self, uuid: Uuid) -> Vec<Entry> {
+        let mut entries = self.list(uuid);
+        entries.retain(|entry| entry.adapter != Adapter::Archive);
+        entries
+    }
+
+    pub async fn delete_stored(&self, uuid: Uuid, entries: Vec<Entry>) {
+        for entry in entries {
+            let done = match (self.targets(), entry.adapter) {
+                (Err(e), _) => Err(e),
+                (Ok(targets), Adapter::S3) => match Self::s3(targets) {
+                    Ok(bucket) => bucket.delete(&entry.location).await,
+                    Err(e) => Err(e),
+                },
+                (Ok(targets), Adapter::Restic) => match Self::restic(targets) {
+                    Ok(repo) => repo.forget(&entry.location).await,
+                    Err(e) => Err(e),
+                },
+                (Ok(_), Adapter::Archive) => Ok(()),
+            };
+            if let Err(e) = done {
+                tracing::warn!(server = %uuid, backup = %entry.id, error = %e, "a deleted server's backup is still in this node's own storage");
+            }
+        }
+    }
+
     pub fn forget_server(&self, uuid: Uuid) {
         let _ = std::fs::remove_file(self.index(uuid));
         let _ = std::fs::remove_dir_all(self.root.join("archives").join(uuid.to_string()));

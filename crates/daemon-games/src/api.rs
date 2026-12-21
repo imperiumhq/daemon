@@ -376,14 +376,17 @@ async fn update_server(
 }
 
 async fn delete_server(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<StatusCode> {
-    api.manager.delete(uuid).await?;
-    api.backups.remote.forget_server(uuid);
+    let deleted = match api.manager.delete(uuid).await {
+        Err(e) if !matches!(e, Error::NotFound(_)) => return Err(e),
+        deleted => deleted,
+    };
+    api.backups.forget_server(uuid);
     api.sftp_users.remove_server(uuid)?;
     api.schedules.schedules.forget_server(uuid);
     api.activity.forget_server(uuid);
     api.ws.forget_server(uuid);
     api.tasks.forget_server(uuid);
-    Ok(StatusCode::NO_CONTENT)
+    deleted.map(|()| StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

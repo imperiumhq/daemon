@@ -127,6 +127,16 @@ impl Backups {
         Ok(())
     }
 
+    pub fn forget_server(&self, uuid: Uuid) {
+        let away: Vec<_> = self.remote.stored_away(uuid);
+        self.remote.forget_server(uuid);
+        if !away.is_empty() {
+            let remote = self.remote.clone();
+            tokio::spawn(async move { remote.delete_stored(uuid, away).await });
+        }
+        let _ = std::fs::remove_dir_all(self.snapshotter.service_dir(&uuid.to_string()));
+    }
+
     pub fn archive(&self, uuid: Uuid, id: &str) -> Option<PathBuf> {
         let manifest = self.list(uuid).into_iter().find(|m| m.id == id)?;
         let file = manifest.files.first()?;
@@ -189,5 +199,29 @@ mod tests {
         backups.delete(uuid, &manifest.id).unwrap();
         assert!(backups.list(uuid).iter().all(|m| m.id != manifest.id));
         assert!(backups.delete(uuid, "../x").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_server_leaves_no_backups_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups");
+        let backups = Backups::new(root.clone(), 3).unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a"), b"a").unwrap();
+        let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut files = Vec::new();
+        for uuid in [gone, kept] {
+            backups.take(uuid, volume.clone(), "manual").await.unwrap();
+            let archive = crate::remote::Adapter::Archive;
+            let entry = backups.remote.take(uuid, &volume, archive, "").await;
+            files.push(backups.remote.archive_file(uuid, &entry.unwrap().id));
+        }
+        backups.forget_server(gone);
+        assert!(!files[0].as_ref().unwrap().exists());
+        assert!(files[1].as_ref().unwrap().exists());
+        assert!(backups.list(gone).is_empty() && backups.remote.list(gone).is_empty());
+        assert_eq!(backups.list(kept).len(), 1);
+        assert!(!root.join("archives").join(gone.to_string()).exists());
     }
 }
