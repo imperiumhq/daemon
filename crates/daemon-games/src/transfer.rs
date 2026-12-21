@@ -423,8 +423,7 @@ async fn settle(note: &Note, trouble: Error) -> Result<()> {
 }
 
 pub fn resume(api: &Arc<Api>) {
-    let dir = work(api);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(work(api)) else {
         return;
     };
     let now = crate::crash::now();
