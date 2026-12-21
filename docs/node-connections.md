@@ -136,6 +136,10 @@ is on purpose: whoever could force the old way could also read the key. Update
 again, or make a new add-node command for that node in the older panel and run it
 on the node. That needs an admin and root on the node.
 
+The same goes for a panel database that is restored from before the move: it holds
+the old key. The node page then says that the node could not prove who it is.
+Connect the node again.
+
 ## Changes to a node
 
 | Change | What to do |
