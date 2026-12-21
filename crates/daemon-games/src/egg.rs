@@ -253,6 +253,7 @@ impl Egg {
             crash: Default::default(),
             mounts: Vec::new(),
             suspended: false,
+            query: None,
             network: None,
         };
         spec.validate().map_err(Error::Invalid)?;

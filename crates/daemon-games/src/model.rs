@@ -30,6 +30,23 @@ pub struct ServerSpec {
     pub suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_query"
+    )]
+    pub query: Option<QuerySpec>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuerySpec {
+    pub protocol: crate::query::Protocol,
+    pub port: u16,
+}
+
+fn known_query<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<QuerySpec>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,6 +390,30 @@ mod tests {
             "ports": [{"port": 25565}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_query_this_node_does_not_know_is_left_out() {
+        let read = |query: serde_json::Value| {
+            let spec: ServerSpec = serde_json::from_value(serde_json::json!({
+                "uuid": Uuid::new_v4(), "image": "a", "startup": "x", "query": query
+            }))
+            .unwrap();
+            spec.query
+        };
+        let known = read(serde_json::json!({"protocol": "source", "port": 27016}));
+        assert_eq!(
+            known,
+            Some(QuerySpec {
+                protocol: crate::query::Protocol::Source,
+                port: 27016
+            })
+        );
+        assert_eq!(read(serde_json::Value::Null), None);
+        assert_eq!(
+            read(serde_json::json!({"protocol": "telepathy", "port": 1})),
+            None
+        );
     }
 
     #[test]
