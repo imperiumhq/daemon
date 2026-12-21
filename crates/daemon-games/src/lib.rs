@@ -22,6 +22,7 @@ pub mod owner;
 pub mod pack;
 pub mod pull;
 pub mod query;
+pub mod quota;
 pub mod remote;
 pub mod report;
 pub mod restic;
@@ -62,6 +63,10 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Runtime(String),
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Full(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -74,6 +79,8 @@ impl Error {
             Error::NotFound(_) => 404,
             Error::Invalid(_) => 400,
             Error::Conflict(_) => 409,
+            Error::Unavailable(_) => 503,
+            Error::Full(_) => 507,
             _ => 500,
         }
     }

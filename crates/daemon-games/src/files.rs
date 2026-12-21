@@ -9,6 +9,7 @@ pub struct VolumeFiles {
     root: PathBuf,
     files: Files,
     deny: Option<ignore::gitignore::Gitignore>,
+    room: Option<crate::quota::Room>,
 }
 
 impl VolumeFiles {
@@ -18,7 +19,49 @@ impl VolumeFiles {
             root: volume,
             files,
             deny: None,
+            room: None,
         }
+    }
+
+    pub fn with_room(mut self, room: crate::quota::Room) -> Self {
+        self.room = Some(room);
+        self
+    }
+
+    pub fn room(&self) -> Option<&crate::quota::Room> {
+        self.room.as_ref()
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.room.as_ref().is_some_and(|r| r.gate.suspended())
+    }
+
+    pub fn grow(&self, bytes: u64) -> Result<()> {
+        match &self.room {
+            Some(room) => room.take(bytes),
+            None => Ok(()),
+        }
+    }
+
+    pub fn shrink(&self, bytes: u64) {
+        if let Some(room) = &self.room {
+            room.give(bytes);
+        }
+    }
+
+    pub fn writable(&self) -> Result<()> {
+        match &self.room {
+            Some(room) => room.writable(),
+            None => Ok(()),
+        }
+    }
+
+    pub fn hand_over(&self, path: &Path) {
+        crate::owner::hand_over(&self.root, path);
+    }
+
+    pub fn make_dirs(&self, dir: &Path) -> Result<()> {
+        Ok(crate::owner::make_dirs(&self.root, dir)?)
     }
 
     pub fn with_denylist(mut self, patterns: &[String]) -> Self {
@@ -81,6 +124,7 @@ impl VolumeFiles {
             FileError::OutsideRoots(p) | FileError::SymlinkEscape(p) => {
                 Error::Invalid(format!("{} is outside the server's files", self.shown(&p)))
             }
+            FileError::DiskFull { .. } => Error::Full("this node's disk is full".into()),
             FileError::IsDirectory(p) => {
                 Error::Invalid(format!("{} is a directory", self.shown(&p)))
             }
@@ -128,19 +172,30 @@ impl VolumeFiles {
         {
             let shown = self.shown(parent);
             let real = self.real_new(&shown)?;
-            std::fs::create_dir_all(real)?;
+            self.make_dirs(&real)?;
         }
-        let copy = self
+        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = content.len() as u64;
+        self.grow(size.saturating_sub(before))?;
+        let written = self
             .files
             .write(&path, content, None)
-            .map_err(|e| self.error(e))?;
-        if let Some(copy) = copy {
+            .map_err(|e| self.error(e));
+        if written.is_err() {
+            self.shrink(size.saturating_sub(before));
+        }
+        if let Some(copy) = written? {
             let _ = std::fs::remove_file(copy);
+        }
+        self.shrink(before.saturating_sub(size));
+        if let Ok(real) = std::fs::canonicalize(&path) {
+            self.hand_over(&real);
         }
         Ok(())
     }
 
     pub fn delete(&self, root: &str, names: &[String]) -> Result<()> {
+        self.writable()?;
         for name in names {
             if name.contains('/') || name == ".." || name == "." || name.is_empty() {
                 return Err(Error::Invalid(format!("bad file name {name:?}")));
@@ -160,7 +215,9 @@ impl VolumeFiles {
             .files
             .resolve(&parent.join(name))
             .map_err(|e| self.error(e))?;
+        self.writable()?;
         std::fs::create_dir(&real)?;
+        self.hand_over(&real);
         Ok(())
     }
 }
@@ -245,6 +302,31 @@ mod tests {
         assert!(files.read("up/secret").is_err());
         assert!(files.write("up/new", b"x").is_err());
         assert!(!dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn writes_are_held_to_the_disk_limit() {
+        let (dir, files) = volume();
+        let gate = std::sync::Arc::new(crate::quota::Gate::default());
+        gate.set_limit(10);
+        gate.measured(0, 0, 1, std::time::Duration::ZERO);
+        let files = VolumeFiles::new(files.root().to_path_buf()).with_room(crate::quota::Room {
+            gate: std::sync::Arc::clone(&gate),
+            trash: crate::trash::Trash::new(dir.path().join("trash")),
+            volume: files.root().to_path_buf(),
+        });
+        files.write("a", b"12345678").unwrap();
+        assert!(matches!(files.write("b", b"123"), Err(Error::Full(_))));
+        files.write("a", b"1234").unwrap();
+        files.write("b", b"123456").unwrap();
+        assert_eq!(gate.usage().used_bytes, 10);
+        files.delete_all("/", &["a".into()]).unwrap();
+        assert_eq!(gate.usage().used_bytes, 6);
+        assert!(files.copy("/b").is_err());
+        gate.set_held(true);
+        assert!(files.delete_all("/", &["b".into()]).is_err());
+        assert!(files.create_directory("/", "x").is_err());
+        assert!(files.read("b").is_ok());
     }
 
     #[test]

@@ -59,6 +59,7 @@ impl Trash {
     }
 
     pub fn put(&self, files: &VolumeFiles, root: &str, names: &[String]) -> Result<Vec<Trashed>> {
+        files.writable()?;
         std::fs::create_dir_all(&self.dir)?;
         let mut out = Vec::new();
         for name in names {
@@ -78,6 +79,9 @@ impl Trash {
             };
             move_path(&path, &self.item(&id))?;
             std::fs::write(self.meta(&id), serde_json::to_vec(&entry)?)?;
+            if let Some(room) = files.room() {
+                room.gate.trashed(entry.bytes);
+            }
             out.push(entry);
         }
         Ok(out)
@@ -113,6 +117,7 @@ impl Trash {
 
     pub fn restore(&self, files: &VolumeFiles, id: &str) -> Result<String> {
         Self::checked(id)?;
+        files.writable()?;
         let entry: Trashed = std::fs::read(self.meta(id))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -122,10 +127,13 @@ impl Trash {
             return Err(Error::Conflict(format!("{} is back already", entry.path)));
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            files.make_dirs(parent)?;
         }
         move_path(&self.item(id), &target)?;
         std::fs::remove_file(self.meta(id))?;
+        if let Some(room) = files.room() {
+            room.gate.untrashed(entry.bytes);
+        }
         Ok(entry.path)
     }
 
@@ -139,6 +147,30 @@ impl Trash {
         }
         let _ = std::fs::remove_file(self.meta(id));
         Ok(())
+    }
+
+    pub fn free(&self, bytes: u64) -> u64 {
+        let mut freed = 0;
+        for entry in self.list().iter().rev() {
+            if freed >= bytes {
+                break;
+            }
+            if self.delete(&entry.id).is_ok() {
+                freed += entry.bytes;
+            }
+        }
+        freed
+    }
+
+    pub fn expire(&self, before: u64) -> u64 {
+        let old = |t: &&Trashed| t.deleted_at < before;
+        let mut freed = 0;
+        for entry in self.list().iter().filter(old) {
+            if self.delete(&entry.id).is_ok() {
+                freed += entry.bytes;
+            }
+        }
+        freed
     }
 
     pub fn empty(&self) -> Result<usize> {
@@ -167,6 +199,8 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn copy_all(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
     let meta = std::fs::symlink_metadata(from)?;
     if meta.is_dir() {
         std::fs::create_dir_all(to)?;
@@ -178,6 +212,9 @@ fn copy_all(from: &Path, to: &Path) -> Result<()> {
         std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
     } else {
         std::fs::copy(from, to)?;
+    }
+    if crate::owner::running_as_root() {
+        std::os::unix::fs::lchown(to, Some(meta.uid()), Some(meta.gid()))?;
     }
     Ok(())
 }
@@ -192,6 +229,27 @@ mod tests {
         let trash = Trash::new(dir.path().join("trash"));
         assert!(trash.has_room(0));
         assert!(!trash.has_room(u64::MAX));
+    }
+
+    #[test]
+    fn the_oldest_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("vol");
+        std::fs::create_dir_all(&root).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        let trash = Trash::new(base.join("trash"));
+        for (n, name) in ["a", "b", "c"].into_iter().enumerate() {
+            std::fs::write(root.join(name), vec![0u8; 10]).unwrap();
+            let mut put = trash.put(&files, "/", &[name.into()]).unwrap().remove(0);
+            put.deleted_at = 100 + n as u64;
+            std::fs::write(trash.meta(&put.id), serde_json::to_vec(&put).unwrap()).unwrap();
+        }
+        assert_eq!(trash.expire(101), 10);
+        assert_eq!(trash.free(5), 10);
+        let left: Vec<String> = trash.list().into_iter().map(|t| t.path).collect();
+        assert_eq!(left, ["/c"]);
+        assert_eq!(trash.free(500), 10);
     }
 
     #[test]

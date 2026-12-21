@@ -1,13 +1,28 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::ServerSpec;
+use crate::files::VolumeFiles;
+use crate::model::{Install, ServerSpec};
+use crate::quota::{Gate, Gates, Room};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
+    gates: Arc<Gates>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Record {
+    pub wanted: bool,
+    pub install: Install,
+    pub install_error: Option<String>,
+    pub files_changed: bool,
+    pub applied: Option<ServerSpec>,
 }
 
 impl Store {
@@ -17,11 +32,58 @@ impl Store {
             root.join("servers"),
             root.join("volumes"),
             root.join("backups"),
+            root.join("states"),
         ] {
             std::fs::create_dir_all(&dir)?;
         }
         restrict(&root.join("servers"));
-        Ok(Store { root })
+        restrict(&root.join("states"));
+        Ok(Store {
+            root,
+            gates: Arc::default(),
+        })
+    }
+
+    pub fn gate(&self, uuid: Uuid) -> Arc<Gate> {
+        self.gates.get(uuid)
+    }
+
+    pub fn room(&self, uuid: Uuid) -> Room {
+        Room {
+            gate: self.gate(uuid),
+            trash: self.trash(uuid),
+            volume: self.volume(uuid),
+        }
+    }
+
+    pub fn files(&self, spec: &ServerSpec) -> Result<VolumeFiles> {
+        let volume = self.volume(spec.uuid);
+        std::fs::create_dir_all(&volume)?;
+        let deny = spec
+            .egg
+            .as_ref()
+            .map(|e| e.file_denylist.as_slice())
+            .unwrap_or_default();
+        Ok(VolumeFiles::new(std::fs::canonicalize(volume)?)
+            .with_denylist(deny)
+            .with_room(self.room(spec.uuid)))
+    }
+
+    fn record_path(&self, uuid: Uuid) -> PathBuf {
+        self.root.join("states").join(format!("{uuid}.json"))
+    }
+
+    pub fn record(&self, uuid: Uuid) -> Option<Record> {
+        let bytes = std::fs::read(self.record_path(uuid)).ok()?;
+        serde_json::from_slice(&bytes)
+            .inspect_err(
+                |e| tracing::warn!(server = %uuid, error = %e, "the saved state is damaged"),
+            )
+            .ok()
+    }
+
+    pub fn save_record(&self, uuid: Uuid, record: &Record) -> Result<()> {
+        write_whole(&self.record_path(uuid), &serde_json::to_vec_pretty(record)?)
     }
 
     pub fn root(&self) -> &Path {
@@ -49,15 +111,10 @@ impl Store {
     }
 
     pub fn save(&self, spec: &ServerSpec) -> Result<()> {
-        use std::io::Write;
-
-        let path = self.spec_path(spec.uuid);
-        let partial = path.with_extension("json.partial");
-        let json = serde_json::to_vec_pretty(spec)?;
-        let mut file = std::fs::File::create(&partial)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        std::fs::rename(&partial, &path)?;
+        write_whole(
+            &self.spec_path(spec.uuid),
+            &serde_json::to_vec_pretty(spec)?,
+        )?;
 
         let volume = self.volume(spec.uuid);
         std::fs::create_dir_all(&volume)?;
@@ -101,6 +158,8 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         }
+        let _ = std::fs::remove_file(self.record_path(uuid));
+        self.gates.forget(uuid);
         let _ = std::fs::remove_file(self.crashes(uuid).path());
         let _ = std::fs::remove_dir_all(self.trash(uuid).dir());
         if with_files {
@@ -113,20 +172,19 @@ impl Store {
     }
 
     pub fn disk_usage(&self, uuid: Uuid) -> u64 {
-        fn walk(path: &Path) -> u64 {
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
-                return 0;
-            };
-            if meta.is_dir() {
-                std::fs::read_dir(path)
-                    .map(|entries| entries.flatten().map(|e| walk(&e.path())).sum())
-                    .unwrap_or(0)
-            } else {
-                meta.len()
-            }
-        }
-        walk(&self.volume(uuid))
+        crate::quota::measure(&self.volume(uuid))
     }
+}
+
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let partial = path.with_extension("json.partial");
+    let mut file = std::fs::File::create(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)?;
+    Ok(())
 }
 
 fn restrict(path: &Path) {
@@ -187,6 +245,40 @@ mod tests {
         assert!(store.volume(keep).join("world.dat").is_file());
         assert!(!store.volume(drop).exists());
         assert!(store.all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_a_server_was_doing_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let uuid = Uuid::new_v4();
+        store.save(&spec(uuid)).unwrap();
+        assert_eq!(store.record(uuid), None);
+        let record = Record {
+            wanted: true,
+            install: Install::Running,
+            ..Default::default()
+        };
+        store.save_record(uuid, &record).unwrap();
+        assert_eq!(
+            Store::open(dir.path()).unwrap().record(uuid),
+            Some(record.clone())
+        );
+        std::fs::write(store.record_path(uuid), b"{\"later\": 1}").unwrap();
+        assert_eq!(store.record(uuid), Some(Record::default()));
+        store.save_record(uuid, &record).unwrap();
+        store.remove(uuid, true).unwrap();
+        assert_eq!(store.record(uuid), None);
+    }
+
+    #[test]
+    fn everyone_shares_one_disk_gate_for_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let spec = spec(Uuid::new_v4());
+        let files = store.clone().files(&spec).unwrap();
+        store.gate(spec.uuid).set_suspended(true);
+        assert!(files.suspended());
     }
 
     #[test]
