@@ -313,6 +313,7 @@ async fn updates(app: Arc<App>) {
             app.build.version,
             &candidate,
             |host| updates.permits_host(&panel_host, host),
+            &[],
         );
         match app.supervisor.during("updates", installing).await {
             Ok(installed) => {

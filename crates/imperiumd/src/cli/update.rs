@@ -79,6 +79,7 @@ pub fn run(paths: Paths, to: Option<String>, check_only: bool) -> anyhow::Result
         current,
         &candidate,
         |host| config.updates.permits_host(&config.panel.host, host),
+        &[],
     ))?;
 
     println!(
