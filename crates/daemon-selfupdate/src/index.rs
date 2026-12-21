@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::policy::Candidate;
 use crate::{verify, UpdateError};
 
-pub const INDEX_URL: &str =
-    "https://github.com/imperiumhq/daemon/releases/download/release-index/index.json";
+pub const INDEX_URL: &str = match option_env!("IMPERIUM_INDEX_URL") {
+    Some(url) => url,
+    None => "https://github.com/imperiumhq/daemon/releases/download/release-index/index.json",
+};
 pub const SCHEMA: u32 = 1;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 const CONTEXT: &[u8] = b"imperium-release-index-v1\n";

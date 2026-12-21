@@ -63,6 +63,14 @@ does. It checks that the digests in the two releases are the ones the registry
 serves, checks the daemon's signatures, adds the version to the list, signs it
 and uploads it. Nobody is offered a version before this has run.
 
+### Trying it without touching the real list
+
+Both addresses are fixed when `imperiumd` is built, so nothing on a machine can
+change them later. For a test, make a key with `imperium-release keygen`, publish
+an index to a throwaway GitHub repository, and build with
+`IMPERIUM_RELEASE_PUBKEY` and `IMPERIUM_INDEX_URL` set to those. The API reads the
+same two names from its environment.
+
 ## Updating the panel and the API
 
 The request file is `{"id": "<uuid>", "version": "0.6.0"}`. Anything else in it,
