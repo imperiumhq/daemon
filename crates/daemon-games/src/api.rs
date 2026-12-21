@@ -673,11 +673,15 @@ struct CopyBody {
 async fn copy_file(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    Query(mode): Query<Mode>,
     Json(body): Json<CopyBody>,
-) -> Reply<Json<Value>> {
+) -> Reply<Response> {
     let files = volume(&api, uuid)?;
-    let made = blocking(move || files.copy(&body.location)).await?;
-    Ok(Json(json!({"path": made})))
+    let work = async move {
+        let made = blocking(move || files.copy(&body.location)).await?;
+        Ok(json!({"path": made}))
+    };
+    now_or_later(&api, uuid, "copy", &mode, work).await
 }
 
 #[derive(Deserialize)]

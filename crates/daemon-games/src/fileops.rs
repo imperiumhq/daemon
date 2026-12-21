@@ -131,18 +131,23 @@ impl VolumeFiles {
     }
 
     pub fn copy(&self, location: &str) -> Result<String> {
+        self.writable()?;
         let from = self.real(location)?;
         let meta = std::fs::symlink_metadata(&from)
             .map_err(|_| Error::Invalid(format!("{location} does not exist")))?;
-        if !meta.is_file() {
-            return Err(Error::Invalid(format!("{location} isn't a file")));
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(Error::Invalid(format!(
+                "{location} isn't a file or a folder"
+            )));
         }
         let name = from
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let (stem, ext) = match name.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            Some((stem, ext)) if !stem.is_empty() && meta.is_file() => {
+                (stem.to_string(), format!(".{ext}"))
+            }
             _ => (name.clone(), String::new()),
         };
         let parent = from.parent().unwrap_or(self.root()).to_path_buf();
@@ -161,14 +166,57 @@ impl VolumeFiles {
                 return Err(Error::Conflict("too many copies already".into()));
             }
         };
-        self.grow(meta.len())?;
-        if let Err(e) = std::fs::copy(&from, &target) {
-            let _ = std::fs::remove_file(&target);
-            self.shrink(meta.len());
-            return Err(e.into());
+        let size = crate::trash::size_of(&from);
+        self.grow(size)?;
+        if let Err(e) = self.copy_tree(&from, &target) {
+            let _ = match meta.is_dir() {
+                true => std::fs::remove_dir_all(&target),
+                false => std::fs::remove_file(&target),
+            };
+            self.shrink(size);
+            return Err(e);
         }
-        self.hand_over(&target);
         Ok(self.inside(&target))
+    }
+
+    fn copy_tree(&self, from: &Path, to: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let within = |path: &Path| {
+            path.strip_prefix(self.root())
+                .map(Path::to_path_buf)
+                .map_err(|_| Error::Invalid("bad path".into()))
+        };
+        let mut todo = vec![(from.to_path_buf(), to.to_path_buf())];
+        while let Some((from, to)) = todo.pop() {
+            if self.denied(&from) {
+                continue;
+            }
+            self.writable()?;
+            let meta = std::fs::symlink_metadata(&from)?;
+            let mode = meta.permissions().mode() & 0o777;
+            let made = within(&to)?;
+            if meta.is_dir() {
+                crate::within::make_dir(self.root(), &made, mode | 0o700)?;
+                for entry in std::fs::read_dir(&from)? {
+                    let entry = entry?;
+                    todo.push((entry.path(), to.join(entry.file_name())));
+                }
+            } else if meta.file_type().is_symlink() {
+                crate::within::link(self.root(), &made, &std::fs::read_link(&from)?)?;
+            } else if meta.is_file() {
+                let mut source = crate::within::read(self.root(), &within(&from)?)?;
+                if !source.metadata()?.is_file() {
+                    continue;
+                }
+                let mut copy = crate::within::create(self.root(), &made, mode | 0o600)?;
+                std::io::copy(&mut source, &mut copy)?;
+            } else {
+                continue;
+            }
+            self.hand_over(&to);
+        }
+        Ok(())
     }
 
     pub fn delete_all(&self, root: &str, names: &[String]) -> Result<usize> {
@@ -254,7 +302,49 @@ mod tests {
         let (_dir, files) = volume();
         assert_eq!(files.copy("/server.jar").unwrap(), "/server copy.jar");
         assert_eq!(files.copy("/server.jar").unwrap(), "/server copy 1.jar");
-        assert!(files.copy("/plugins").is_err());
+        assert!(files.copy("/").is_err());
+        assert!(files.copy("/missing").is_err());
+    }
+
+    #[test]
+    fn copies_a_folder_with_everything_in_it() {
+        let (dir, files) = volume();
+        std::fs::write(dir.path().join("secret"), b"s").unwrap();
+        std::fs::create_dir_all(files.root().join("plugins/my.pack/empty")).unwrap();
+        std::fs::write(files.root().join("plugins/keys.yml"), b"locked").unwrap();
+        std::os::unix::fs::symlink("a/x.yml", files.root().join("plugins/link")).unwrap();
+        let files = files.with_denylist(&["keys.yml".into()]);
+        assert_eq!(files.copy("/plugins").unwrap(), "/plugins copy");
+        let made = files.root().join("plugins copy");
+        assert_eq!(std::fs::read(made.join("a/x.yml")).unwrap(), b"x");
+        assert_eq!(
+            std::fs::read_link(made.join("link")).unwrap(),
+            Path::new("a/x.yml")
+        );
+        assert!(made.join("my.pack/empty").is_dir());
+        assert!(!made.join("keys.yml").exists());
+        assert_eq!(
+            files.copy("/plugins/my.pack").unwrap(),
+            "/plugins/my.pack copy"
+        );
+        assert!(!dir.path().join("vol copy").exists());
+    }
+
+    #[test]
+    fn a_folder_that_does_not_fit_is_not_half_copied() {
+        let (dir, files) = volume();
+        let gate = std::sync::Arc::new(crate::quota::Gate::default());
+        gate.set_limit(1000);
+        gate.measured(900, 0, 1, std::time::Duration::ZERO);
+        std::fs::write(files.root().join("plugins/big"), vec![0; 500]).unwrap();
+        let files = files.with_room(crate::quota::Room {
+            gate: std::sync::Arc::clone(&gate),
+            trash: crate::trash::Trash::new(dir.path().join("trash")),
+            volume: dir.path().to_path_buf(),
+        });
+        assert!(matches!(files.copy("/plugins"), Err(Error::Full(_))));
+        assert!(!files.root().join("plugins copy").exists());
+        assert_eq!(gate.usage().used_bytes, 900);
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub mod update;
 pub mod upkeep;
 pub mod upload;
 pub mod wings;
+pub mod within;
 pub mod ws_control;
 
 pub use manager::Manager;
