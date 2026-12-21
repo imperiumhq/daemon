@@ -16,6 +16,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::api::{Api, Reply, Shared};
+use crate::carry::{Arriving, Piece, Sending, WAITING};
+use crate::jobs::Progress;
 use crate::model::{PowerAction, ServerSpec};
 use crate::schedule::Schedule;
 use crate::server::{Held, Hold};
@@ -27,8 +29,13 @@ pub const MAX_SPEC: u32 = 4 * 1024 * 1024;
 pub const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024 * 1024;
 pub const SHA_HEADER: &str = "x-imperium-sha256";
 pub const ASK_HEADER: &str = "x-imperium-arrived";
+pub const MOVE_HEADER: &str = "x-imperium-move";
+pub const SIZE_HEADER: &str = "x-imperium-size";
 const ROOM_CHECK: u64 = 64 * 1024 * 1024;
+const LOOK_AT_ROOM: u64 = 8 * 1024 * 1024;
 const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+const QUIET: Duration = Duration::from_secs(10 * 60);
+const LAST_WORDS: Duration = Duration::from_secs(10);
 const ASK_AGAIN: Duration = Duration::from_secs(15);
 const UNSURE_TRIES: u32 = 20;
 const COMING_TRIES: u32 = 480;
@@ -76,6 +83,7 @@ struct Note {
 #[derive(Default)]
 pub struct Transfers {
     status: Mutex<HashMap<Uuid, Status>>,
+    progress: Mutex<HashMap<Uuid, Arc<Progress>>>,
     receiving: Mutex<HashSet<Uuid>>,
 }
 
@@ -92,6 +100,20 @@ impl Transfers {
         if let Some(s) = lock(&self.status).get_mut(&uuid) {
             change(s);
         }
+    }
+
+    fn follow(&self, uuid: Uuid) -> Arc<Progress> {
+        let progress = Arc::new(Progress::default());
+        lock(&self.progress).insert(uuid, Arc::clone(&progress));
+        progress
+    }
+
+    fn view(&self, uuid: Uuid) -> Option<Value> {
+        let mut shown = json!(self.get(uuid)?);
+        if let Some(progress) = lock(&self.progress).get(&uuid) {
+            shown["progress"] = progress.view();
+        }
+        Some(shown)
     }
 
     pub fn running(&self) -> bool {
@@ -208,8 +230,8 @@ pub async fn start(
 }
 
 pub async fn status(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
-    match api.transfers.get(uuid) {
-        Some(s) => Ok(Json(json!(s))),
+    match api.transfers.view(uuid) {
+        Some(shown) => Ok(Json(shown)),
         None => Err(Error::Invalid(format!("no transfer for {uuid}"))),
     }
 }
@@ -275,6 +297,7 @@ async fn go(api: &Arc<Api>, uuid: Uuid, body: SendBody) {
     };
     let sent = send(api, uuid, &mut note).await;
     let _ = std::fs::remove_file(work(api).join(format!("{uuid}.out.tar.zst")));
+    lock(&api.transfers.progress).remove(&uuid);
     end(api, uuid, &mut note, sent.as_ref().err());
     if sent.is_ok() && note.delete_after {
         leave(api, uuid, held).await;
@@ -310,19 +333,89 @@ fn target(note: &Note) -> Result<reqwest::Url> {
 }
 
 async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
+    note.sha256 = Uuid::new_v4().simple().to_string();
     keep(api, uuid, note)?;
     let server = api.manager.get(uuid)?;
+    let straight = greet(note).await?;
     if server.state().is_up() {
         api.manager.power(uuid, PowerAction::Stop).await?;
     }
-    api.transfers.set(uuid, |s| s.stage = Stage::Packing);
-    let spec = server.spec();
+    std::fs::create_dir_all(api.manager.store.volume(uuid))?;
+    let head = frame(&server.spec(), &api.schedules.schedules.list(uuid))?;
+    let progress = api.transfers.follow(uuid);
+    let trouble = if straight {
+        send_straight(api, uuid, note, head, progress).await?
+    } else {
+        send_packed(api, uuid, note, head, progress).await?
+    };
+    match trouble {
+        None => Ok(()),
+        Some(trouble) => settle(note, trouble).await,
+    }
+}
+
+async fn send_straight(
+    api: &Arc<Api>,
+    uuid: Uuid,
+    note: &mut Note,
+    head: Vec<u8>,
+    progress: Arc<Progress>,
+) -> Result<Option<Error>> {
+    api.transfers.set(uuid, |s| s.stage = Stage::Sending);
+    keep(api, uuid, note)?;
     let volume = api.manager.store.volume(uuid);
-    std::fs::create_dir_all(&volume)?;
+    let measured = volume.clone();
+    let size = tokio::task::spawn_blocking(move || crate::quota::measure(&measured))
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+    let (to, from) = tokio::sync::mpsc::channel::<Piece>(WAITING);
+    let packing = tokio::task::spawn_blocking(move || {
+        let failed = to.clone();
+        let packed = crate::pack::send_everything(&volume, Sending::new(to), &progress)
+            .and_then(|out| Ok(out.finish()?));
+        if packed.is_err() {
+            let _ = failed.blocking_send(Err(std::io::ErrorKind::Other.into()));
+        }
+        packed
+    });
+    let pieces = futures_util::stream::unfold(from, |mut from| async move {
+        from.recv().await.map(|piece| (piece, from))
+    });
+    let body = futures_util::stream::once(async move { Ok(axum::body::Bytes::from(head)) });
+    let request = reqwest::Client::new()
+        .post(target(note)?)
+        .header(MOVE_HEADER, &note.sha256)
+        .header(SIZE_HEADER, size)
+        .header("content-type", "application/octet-stream")
+        .body(reqwest::Body::wrap_stream(body.chain(pieces)));
+    let trouble = delivered(request, uuid).await;
+    match tokio::time::timeout(LAST_WORDS, packing).await {
+        Ok(Ok(Ok(bytes))) => api.transfers.set(uuid, |s| s.bytes = bytes),
+        Ok(Ok(Err(Error::Io(e)))) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Ok(Ok(Err(e))) if trouble.is_some() => {
+            return Ok(Some(Error::Runtime(format!(
+                "the files couldn't be read: {e}"
+            ))));
+        }
+        _ => {}
+    }
+    Ok(trouble)
+}
+
+async fn send_packed(
+    api: &Arc<Api>,
+    uuid: Uuid,
+    note: &mut Note,
+    head: Vec<u8>,
+    progress: Arc<Progress>,
+) -> Result<Option<Error>> {
+    api.transfers.set(uuid, |s| s.stage = Stage::Packing);
+    keep(api, uuid, note)?;
+    let volume = api.manager.store.volume(uuid);
     let out = work(api).join(format!("{uuid}.out.tar.zst"));
     let packed = {
         let out = out.clone();
-        tokio::task::spawn_blocking(move || crate::pack::pack_everything(&volume, &out, &Default::default()))
+        tokio::task::spawn_blocking(move || crate::pack::pack_everything(&volume, &out, &progress))
             .await
             .map_err(|e| Error::Runtime(e.to_string()))??
     };
@@ -332,24 +425,25 @@ async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
     });
     note.sha256 = packed.sha256;
     keep(api, uuid, note)?;
-    let head = frame(&spec, &api.schedules.schedules.list(uuid))?;
     let file = tokio::fs::File::open(&out).await?;
     let stream = futures_util::stream::once(async move {
         Ok::<_, std::io::Error>(axum::body::Bytes::from(head))
     })
     .chain(tokio_util::io::ReaderStream::new(file));
-    let reply = reqwest::Client::new()
+    let request = reqwest::Client::new()
         .post(target(note)?)
         .header(SHA_HEADER, &note.sha256)
         .header("content-type", "application/octet-stream")
-        .body(reqwest::Body::wrap_stream(stream))
-        .send()
-        .await;
-    let trouble = match reply {
+        .body(reqwest::Body::wrap_stream(stream));
+    Ok(delivered(request, uuid).await)
+}
+
+async fn delivered(request: reqwest::RequestBuilder, uuid: Uuid) -> Option<Error> {
+    Some(match request.send().await {
         Ok(reply) if reply.status().is_success() => {
             let text = reply.text().await.unwrap_or_default();
             if confirms(&text, uuid) {
-                return Ok(());
+                return None;
             }
             Error::Runtime("the target didn't confirm that the server arrived".into())
         }
@@ -358,9 +452,12 @@ async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
             let text = reply.text().await.unwrap_or_default();
             Error::Runtime(format!("the target said {code}: {text}"))
         }
-        Err(e) => Error::Runtime(format!("couldn't reach the target: {}", e.without_url())),
-    };
-    settle(note, trouble).await
+        Err(e) => unreachable(e),
+    })
+}
+
+fn unreachable(e: reqwest::Error) -> Error {
+    Error::Runtime(format!("couldn't reach the target: {}", e.without_url()))
 }
 
 fn confirms(answer: &str, uuid: Uuid) -> bool {
@@ -388,22 +485,31 @@ fn arrival(status: u16, answer: &str) -> Arrival {
     }
 }
 
-async fn ask(note: &Note) -> Arrival {
-    let Ok(url) = target(note) else {
-        return Arrival::Unsure;
-    };
-    let asked = reqwest::Client::new()
-        .post(url)
+async fn call(note: &Note) -> Result<(u16, String)> {
+    let reply = reqwest::Client::new()
+        .post(target(note)?)
         .header(ASK_HEADER, &note.sha256)
         .timeout(ASK_TIMEOUT)
         .send()
-        .await;
-    match asked {
-        Ok(reply) => {
-            let status = reply.status().as_u16();
-            arrival(status, &reply.text().await.unwrap_or_default())
-        }
+        .await
+        .map_err(unreachable)?;
+    let status = reply.status().as_u16();
+    Ok((status, reply.text().await.unwrap_or_default()))
+}
+
+async fn ask(note: &Note) -> Arrival {
+    match call(note).await {
+        Ok((status, answer)) => arrival(status, &answer),
         Err(_) => Arrival::Unsure,
+    }
+}
+
+async fn greet(note: &Note) -> Result<bool> {
+    let (_, answer) = call(note).await?;
+    let answer: Value = serde_json::from_str(&answer).unwrap_or_default();
+    match answer["refused"].as_str() {
+        Some(why) => Err(Error::Conflict(format!("the target said: {why}"))),
+        None => Ok(answer["straight"] == true),
     }
 }
 
@@ -579,7 +685,20 @@ pub async fn receive(
     if let Some(sha256) = header(ASK_HEADER) {
         let receiving = lock(&api.transfers.receiving).contains(&uuid);
         let arrived = has_arrived(&api, uuid, &sha256);
-        let answer = json!({"arrived": arrived, "receiving": receiving && !arrived});
+        let mut answer = json!({
+            "arrived": arrived,
+            "receiving": receiving && !arrived,
+            "straight": true,
+        });
+        if !arrived && !receiving {
+            let here = api.manager.get(uuid).is_ok();
+            let refused = match free_volume(&api, uuid) {
+                _ if here => Some("the server is already on this node".to_string()),
+                Err(e) => Some(e.to_string()),
+                Ok(()) => None,
+            };
+            answer["refused"] = json!(refused);
+        }
         return Ok((StatusCode::OK, Json(answer)));
     }
     if api.manager.get(uuid).is_ok() {
@@ -587,14 +706,29 @@ pub async fn receive(
             "server {uuid} is already on this node"
         )));
     }
-    let want = header(SHA_HEADER)
-        .ok_or_else(|| Error::Invalid(format!("the {SHA_HEADER} header is missing")))?;
+    let how = match (header(MOVE_HEADER), header(SHA_HEADER)) {
+        (Some(id), _) if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            How::Straight(id)
+        }
+        (None, Some(sha256)) => How::Packed(sha256),
+        _ => {
+            return Err(Error::Invalid(format!(
+                "the {SHA_HEADER} header is missing"
+            )));
+        }
+    };
     free_volume(&api, uuid)?;
+    let size = header(SIZE_HEADER).and_then(|size| size.parse::<u64>().ok());
+    if let Some(size) = size
+        && room(&api, uuid) < size.saturating_add(crate::quota::KEEP_FREE)
+    {
+        return Err(no_room());
+    }
     let incoming = Incoming::begin(&api, uuid)?;
     api.signer.spend(&claims, now)?;
     let taken = tokio::spawn(async move {
         let api = Arc::clone(&incoming.api);
-        let taken = take(&incoming, body, &want).await;
+        let taken = take(&incoming, body, how).await;
         drop(incoming);
         match &taken {
             Ok(_) => api.reporter.moved(uuid, None),
@@ -606,7 +740,64 @@ pub async fn receive(
     Ok((StatusCode::CREATED, Json(answer)))
 }
 
-async fn take(incoming: &Incoming, body: Body, want: &str) -> Result<Value> {
+enum How {
+    Packed(String),
+    Straight(String),
+}
+
+enum Files {
+    Packed(PathBuf),
+    Straight(tokio::sync::mpsc::Receiver<Piece>),
+}
+
+fn no_room() -> Error {
+    Error::Full("this node's disk has no room for that server".into())
+}
+
+fn room(api: &Api, uuid: Uuid) -> u64 {
+    let volume = api.manager.store.volume(uuid);
+    volume
+        .ancestors()
+        .find_map(crate::quota::free)
+        .unwrap_or(u64::MAX)
+}
+
+async fn pump(
+    incoming: &Incoming,
+    mut body: impl tokio::io::AsyncRead + Unpin,
+    to: tokio::sync::mpsc::Sender<Piece>,
+) -> Result<()> {
+    let (mut total, mut looked) = (0u64, None);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let read = tokio::time::timeout(QUIET, body.read(&mut buf)).await;
+        let trouble = match read {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => {
+                total += n as u64;
+                if to
+                    .send(Ok(axum::body::Bytes::copy_from_slice(&buf[..n])))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let look = looked != Some(total / LOOK_AT_ROOM);
+                looked = Some(total / LOOK_AT_ROOM);
+                match look && room(&incoming.api, incoming.uuid) < crate::quota::KEEP_FREE {
+                    true => no_room(),
+                    false => continue,
+                }
+            }
+            Ok(Err(e)) => Error::Runtime(format!("the other node stopped sending: {e}")),
+            Err(_) => Error::Runtime("the other node went quiet".into()),
+        };
+        let _ = to.send(Err(std::io::ErrorKind::Other.into())).await;
+        return Err(trouble);
+    }
+}
+
+async fn take(incoming: &Incoming, body: Body, how: How) -> Result<Value> {
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let mut reader = tokio_util::io::StreamReader::new(stream);
     let len = reader.read_u32().await?;
@@ -623,6 +814,21 @@ async fn take(incoming: &Incoming, body: Body, want: &str) -> Result<Value> {
     }
     spec.validate().map_err(Error::Invalid)?;
 
+    let want = match how {
+        How::Packed(sha256) => sha256,
+        How::Straight(id) => {
+            let (to, from) = tokio::sync::mpsc::channel(WAITING);
+            let (pumped, moved) = tokio::join!(
+                pump(incoming, reader, to),
+                move_in(incoming, spec, schedules, &id, Files::Straight(from))
+            );
+            let (files, bytes) = match (pumped, moved) {
+                (Err(why), Err(_)) => return Err(why),
+                (_, moved) => moved?,
+            };
+            return Ok(json!({"uuid": incoming.uuid, "files": files, "bytes": bytes}));
+        }
+    };
     let mut file = tokio::fs::File::create(&incoming.file).await?;
     let mut hash = Sha256::new();
     let (mut total, mut looked) = (0u64, None);
@@ -656,29 +862,48 @@ async fn take(incoming: &Incoming, body: Body, want: &str) -> Result<Value> {
             "the transfer arrived damaged (sha256 mismatch)".into(),
         ));
     }
-    let files = move_in(incoming, spec, schedules, &sha256).await?;
+    let packed = Files::Packed(incoming.file.clone());
+    let (files, _) = move_in(incoming, spec, schedules, &sha256, packed).await?;
     Ok(json!({"uuid": incoming.uuid, "files": files, "bytes": total}))
+}
+
+fn unpack(files: Files, volume: &std::path::Path) -> Result<(usize, u64)> {
+    let done = match files {
+        Files::Packed(file) => crate::pack::unpack(&file, volume).map(|files| (files, 0)),
+        Files::Straight(from) => {
+            let mut arriving = Arriving::new(from);
+            zstd::Decoder::new(&mut arriving)
+                .map_err(Error::Io)
+                .and_then(|reader| crate::pack::unpack_from(reader, volume))
+                .and_then(|files| Ok((files, arriving.finish()?)))
+        }
+    };
+    done.map_err(|e| match e {
+        Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => no_room(),
+        e => e,
+    })
 }
 
 async fn move_in(
     incoming: &Incoming,
     spec: ServerSpec,
     schedules: Vec<Schedule>,
-    sha256: &str,
-) -> Result<usize> {
+    proof: &str,
+    files: Files,
+) -> Result<(usize, u64)> {
     let (api, uuid) = (&incoming.api, incoming.uuid);
     free_volume(api, uuid)?;
     let half = unpacking_file(api, uuid);
     std::fs::write(&half, b"")?;
     let volume = api.manager.store.volume(uuid);
     let unpacked = {
-        let (file, volume) = (incoming.file.clone(), volume.clone());
-        tokio::task::spawn_blocking(move || crate::pack::unpack(&file, &volume))
+        let volume = volume.clone();
+        tokio::task::spawn_blocking(move || unpack(files, &volume))
             .await
             .map_err(|e| Error::Runtime(e.to_string()))
             .flatten()
     };
-    let arrived = format!("{sha256} {}\n", crate::crash::now());
+    let arrived = format!("{proof} {}\n", crate::crash::now());
     let moved = unpacked.and_then(|files| {
         write_private(&arrived_file(api, uuid), &arrived)?;
         api.manager.adopt(spec)?;
@@ -960,6 +1185,68 @@ mod tests {
         assert_eq!(ask(&note).await, Arrival::Missing);
         assert_eq!(std::fs::read_dir(work(&new.api)).unwrap().count(), 0);
         assert!(new.dir.path().join("games").exists());
+    }
+
+    #[tokio::test]
+    async fn a_target_that_needs_the_packed_file_still_gets_it() {
+        let (old, new) = (Node::new(None).await, Node::new(None).await);
+        let uuid = old.server().await;
+        let mut note = new.note(uuid, "", Stage::Stopping);
+        old.api.transfers.begin(uuid, &note.status.target).unwrap();
+        std::fs::create_dir_all(work(&old.api)).unwrap();
+        let head = frame(&old.api.manager.get(uuid).unwrap().spec(), &[]).unwrap();
+        let progress = old.api.transfers.follow(uuid);
+        let trouble = send_packed(&old.api, uuid, &mut note, head, progress).await;
+        assert!(trouble.unwrap().is_none());
+        assert_eq!(note.sha256.len(), 64);
+        assert!(new.has_files(uuid));
+        assert_eq!(ask(&note).await, Arrival::Here);
+        let shown = old.api.transfers.view(uuid).unwrap();
+        assert_eq!(shown["progress"]["bytes_done"], 6);
+        assert_eq!(shown["progress"]["bytes_total"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_straight_move_that_breaks_off_leaves_nothing() {
+        let new = Node::new(None).await;
+        let spec = spec();
+        let mut whole = frame(&spec, &[]).unwrap();
+        let content = tempfile::tempdir().unwrap();
+        std::fs::write(content.path().join("a"), vec![7; 5000]).unwrap();
+        let (to, mut from) = tokio::sync::mpsc::channel(WAITING);
+        let volume = content.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::pack::send_everything(&volume, Sending::new(to), &Progress::default())
+                .unwrap()
+                .finish()
+                .unwrap();
+        });
+        while let Some(piece) = from.recv().await {
+            whole.extend_from_slice(&piece.unwrap());
+        }
+        let mut damaged = whole.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let half = whole[..whole.len() - 40].to_vec();
+        let post = async |body: Vec<u8>, size: &str| {
+            let mut note = new.note(spec.uuid, "", Stage::Sending);
+            note.sha256 = "abc123".into();
+            let request = reqwest::Client::new().post(target(&note).unwrap());
+            let request = request.header(MOVE_HEADER, "ABC123").body(body);
+            let reply = request.header(SIZE_HEADER, size).send().await.unwrap();
+            (reply.status().as_u16(), ask(&note).await)
+        };
+        let volume = new.api.manager.store.volume(spec.uuid);
+        for bad in [damaged, half] {
+            let (status, arrival) = post(bad, "5000").await;
+            assert!(status >= 400);
+            assert_eq!(arrival, Arrival::Missing);
+            assert!(!volume.exists());
+            assert_eq!(std::fs::read_dir(work(&new.api)).unwrap().count(), 0);
+        }
+        let too_big = (u64::MAX / 2).to_string();
+        assert_eq!(post(whole.clone(), &too_big).await.0, 507);
+        assert_eq!(post(whole, "5000").await, (201, Arrival::Here));
+        assert_eq!(std::fs::read(volume.join("a")).unwrap(), vec![7; 5000]);
     }
 
     #[tokio::test]

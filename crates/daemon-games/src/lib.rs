@@ -2,6 +2,7 @@ pub mod activity;
 pub mod api;
 pub mod archive;
 pub mod backup;
+pub mod carry;
 pub mod configfiles;
 pub mod console;
 pub mod crash;
