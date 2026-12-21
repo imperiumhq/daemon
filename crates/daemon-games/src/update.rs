@@ -1,0 +1,422 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
+use daemon_selfupdate::index::{self, release_host, valid_version};
+use daemon_selfupdate::rollback::{BootDecision, same_version};
+use daemon_selfupdate::{RollbackGuard, install, verify};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tracing::{info, warn};
+
+use crate::api::{Api, Reply, Shared};
+use crate::model::ServerState;
+use crate::{Error, Result};
+
+pub const PATH: &str = "/api/system/update";
+pub const TRIAL: Duration = Duration::from_secs(20);
+const QUIET_WAIT: Duration = Duration::from_secs(10 * 60);
+const RESULT: &str = "games-update.json";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Idle,
+    Downloading,
+    Restarting,
+    Trial,
+    Done,
+    RolledBack,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Progress {
+    pub state: Phase,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Progress {
+    fn busy(&self) -> bool {
+        matches!(
+            self.state,
+            Phase::Downloading | Phase::Restarting | Phase::Trial
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Updates {
+    binary: PathBuf,
+    state_dir: PathBuf,
+    version: String,
+    managed: bool,
+    progress: Mutex<Progress>,
+    pub restart: Notify,
+    changing: Arc<AtomicUsize>,
+}
+
+pub struct Change(Arc<AtomicUsize>);
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Updates {
+    pub fn boot(binary: PathBuf, state_dir: PathBuf, version: &str, managed: bool) -> Result<Self> {
+        let guard = RollbackGuard {
+            binary: binary.clone(),
+            state_dir: state_dir.clone(),
+        };
+        let last: Progress = std::fs::read(state_dir.join(RESULT))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let updates = Self {
+            binary,
+            state_dir,
+            version: version.into(),
+            managed,
+            progress: Mutex::new(last.clone()),
+            restart: Notify::new(),
+            changing: Arc::default(),
+        };
+        match guard.on_boot(version) {
+            BootDecision::OnTrial { from, to, .. } => updates.set(Progress {
+                state: Phase::Trial,
+                from: Some(from),
+                to: Some(to),
+                error: None,
+            }),
+            BootDecision::RolledBack { from, to } => {
+                updates.set(Progress {
+                    state: Phase::RolledBack,
+                    error: Some(format!("{to} did not start, so {from} was put back")),
+                    from: Some(from),
+                    to: Some(to),
+                });
+                return Err(Error::Runtime(
+                    "the new version kept failing; the previous one is back and starts next".into(),
+                ));
+            }
+            BootDecision::Normal if last.busy() => {
+                let there = last
+                    .to
+                    .as_deref()
+                    .is_some_and(|to| same_version(to, version));
+                updates.set(Progress {
+                    state: if there { Phase::Done } else { Phase::Failed },
+                    error: (!there).then(|| "the update was interrupted".into()),
+                    ..last
+                });
+            }
+            BootDecision::Normal => {}
+        }
+        Ok(updates)
+    }
+
+    pub fn confirm(&self) {
+        let guard = RollbackGuard {
+            binary: self.binary.clone(),
+            state_dir: self.state_dir.clone(),
+        };
+        if let Some(marker) = guard.confirm() {
+            self.set(Progress {
+                state: Phase::Done,
+                from: Some(marker.from),
+                to: Some(marker.to),
+                error: None,
+            });
+        }
+    }
+
+    pub fn supported(&self) -> bool {
+        self.managed && self.binary.exists() && verify::release_key().is_some()
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set(&self, next: Progress) {
+        if let Ok(bytes) = serde_json::to_vec(&next)
+            && let Err(e) = std::fs::write(self.state_dir.join(RESULT), bytes)
+        {
+            warn!(error = %e, "couldn't keep the update's state");
+        }
+        *self.progress.lock().unwrap_or_else(|p| p.into_inner()) = next;
+    }
+
+    fn begin(&self, to: &str) -> Result<()> {
+        let next = Progress {
+            state: Phase::Downloading,
+            from: Some(self.version.clone()),
+            to: Some(to.into()),
+            error: None,
+        };
+        {
+            let mut now = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+            if now.busy() {
+                return Err(Error::Conflict("an update is already running".into()));
+            }
+            *now = next.clone();
+        }
+        self.set(next);
+        Ok(())
+    }
+
+    pub fn change(&self) -> Change {
+        self.changing.fetch_add(1, Ordering::SeqCst);
+        Change(Arc::clone(&self.changing))
+    }
+
+    fn changes(&self) -> usize {
+        self.changing.load(Ordering::SeqCst)
+    }
+}
+
+pub async fn track(State(api): Shared, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let counts = !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) && path != PATH
+        && !path.ends_with("/commands");
+    let _change = counts.then(|| api.updates.change());
+    next.run(request).await
+}
+
+pub fn busy_with(api: &Api) -> Option<&'static str> {
+    for server in api.manager.list() {
+        match server.state() {
+            ServerState::Installing => return Some("a server is installing"),
+            ServerState::Stopping => return Some("a server is stopping"),
+            _ => {}
+        }
+        if server.power.try_lock().is_err() {
+            return Some("a server is starting or stopping");
+        }
+    }
+    if api.transfers.running() {
+        return Some("a server is moving to another node");
+    }
+    if api.schedules.schedules.busy() {
+        return Some("a schedule is running");
+    }
+    if api.uploads.running() {
+        return Some("a backup is uploading");
+    }
+    if api.tasks.running() {
+        return Some("a file job is running");
+    }
+    if api.updates.changes() > 0 {
+        return Some("a backup or file change is running");
+    }
+    None
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    version: String,
+}
+
+pub async fn status(State(api): Shared) -> Json<Value> {
+    Json(view(&api))
+}
+
+pub fn view(api: &Api) -> Value {
+    json!({
+        "version": api.version,
+        "update": api.updates.progress(),
+        "busy": busy_with(api),
+    })
+}
+
+pub async fn start(State(api): Shared, Json(ask): Json<Ask>) -> Reply<(StatusCode, Json<Value>)> {
+    if !valid_version(&ask.version) {
+        return Err(Error::Invalid("that is not a release version".into()));
+    }
+    if !api.updates.supported() {
+        return Err(Error::Conflict(
+            "this daemon was not set up by the installer, so it can't update itself".into(),
+        ));
+    }
+    if let Some(why) = busy_with(&api) {
+        return Err(Error::Conflict(format!("{why}; try again when it is done")));
+    }
+    api.updates.begin(&ask.version)?;
+    let task = Arc::clone(&api);
+    tokio::spawn(async move {
+        if let Err(e) = apply(&task, &ask.version).await {
+            warn!(version = %ask.version, error = %e, "the update was not installed");
+            task.updates.set(Progress {
+                state: Phase::Failed,
+                from: Some(task.updates.version.clone()),
+                to: Some(ask.version),
+                error: Some(e.to_string()),
+            });
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(view(&api))))
+}
+
+async fn apply(
+    api: &Api,
+    version: &str,
+) -> std::result::Result<(), daemon_selfupdate::UpdateError> {
+    use daemon_selfupdate::UpdateError::Refused;
+
+    let updates = &api.updates;
+    let index = index::fetch(&updates.version).await?;
+    let release = index
+        .find(version)
+        .ok_or_else(|| Refused(format!("{version} is not in the signed list of releases")))?;
+    release.allows(&updates.version)?;
+    let candidate = release
+        .candidate(index::target())
+        .ok_or_else(|| Refused(format!("{version} has no build for this machine")))?;
+    install(
+        &updates.binary,
+        &updates.state_dir,
+        &updates.version,
+        &candidate,
+        release_host,
+    )
+    .await?;
+
+    let until = tokio::time::Instant::now() + QUIET_WAIT;
+    while let Some(why) = busy_with(api) {
+        if tokio::time::Instant::now() >= until {
+            RollbackGuard {
+                binary: updates.binary.clone(),
+                state_dir: updates.state_dir.clone(),
+            }
+            .undo()?;
+            return Err(Refused(format!(
+                "{why}, and it took too long to finish; nothing was changed"
+            )));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    updates.set(Progress {
+        state: Phase::Restarting,
+        from: Some(updates.version.clone()),
+        to: Some(version.into()),
+        error: None,
+    });
+    info!(to = version, "restarting into the new version");
+    updates.restart.notify_one();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use daemon_selfupdate::Marker;
+
+    use super::*;
+
+    fn boot(dir: &std::path::Path, version: &str) -> Result<Updates> {
+        Updates::boot(dir.join("imperiumd"), dir.into(), version, true)
+    }
+
+    fn installed(dir: &std::path::Path) {
+        std::fs::write(dir.join("imperiumd"), "new").unwrap();
+        std::fs::write(dir.join("imperiumd.previous"), "old").unwrap();
+        Marker {
+            from: "v1.0.0".into(),
+            to: "1.1.0".into(),
+            installed_at: 0,
+            attempts: 0,
+        }
+        .write(dir)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_version_is_on_trial_until_it_has_run_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        installed(dir.path());
+        let updates = boot(dir.path(), "v1.1.0").unwrap();
+        assert_eq!(updates.progress().state, Phase::Trial);
+        assert!(updates.begin("1.2.0").is_err());
+        updates.confirm();
+        assert_eq!(updates.progress().state, Phase::Done);
+        assert!(dir.path().join("imperiumd.previous").exists());
+        assert_eq!(
+            boot(dir.path(), "v1.1.0").unwrap().progress().state,
+            Phase::Done
+        );
+    }
+
+    #[test]
+    fn a_version_that_keeps_failing_is_swapped_back_and_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        installed(dir.path());
+        for _ in 0..3 {
+            boot(dir.path(), "v1.1.0").unwrap();
+        }
+        assert!(boot(dir.path(), "v1.1.0").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("imperiumd")).unwrap(),
+            "old"
+        );
+        let old = boot(dir.path(), "v1.0.0").unwrap();
+        assert_eq!(old.progress().state, Phase::RolledBack);
+        assert!(old.begin("1.2.0").is_ok());
+    }
+
+    #[test]
+    fn an_update_cut_short_does_not_stay_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates = boot(dir.path(), "v1.0.0").unwrap();
+        updates.begin("1.1.0").unwrap();
+        let again = boot(dir.path(), "v1.0.0").unwrap();
+        assert_eq!(again.progress().state, Phase::Failed);
+    }
+
+    #[test]
+    fn changes_in_flight_are_counted_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates = boot(dir.path(), "v1.0.0").unwrap();
+        let one = updates.change();
+        let two = updates.change();
+        assert_eq!(updates.changes(), 2);
+        drop(one);
+        drop(two);
+        assert_eq!(updates.changes(), 0);
+    }
+
+    #[test]
+    fn a_daemon_nobody_restarts_does_not_offer_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("imperiumd"), "x").unwrap();
+        let updates = Updates::boot(
+            dir.path().join("imperiumd"),
+            dir.path().into(),
+            "1.0.0",
+            false,
+        )
+        .unwrap();
+        assert!(!updates.supported());
+    }
+}

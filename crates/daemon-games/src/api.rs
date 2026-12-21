@@ -32,6 +32,7 @@ pub struct Api {
     pub ws: Arc<crate::ws_control::Control>,
     pub tasks: Arc<crate::tasks::Tasks>,
     pub uploads: crate::upload::Uploads,
+    pub updates: Arc<crate::update::Updates>,
     pub token: String,
     pub version: String,
 }
@@ -132,14 +133,19 @@ pub fn router(api: Arc<Api>) -> Router {
 
     Router::new()
         .route("/api/system", get(system))
+        .route(
+            crate::update::PATH,
+            get(crate::update::status).post(crate::update::start),
+        )
         .route("/api/backups/scheduled", get(scheduled_backups))
         .route("/api/backups/test", post(test_storage))
         .route("/api/transfers/token", post(crate::transfer::mint))
         .route("/api/eggs/parse", post(parse_egg))
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
-        .with_state(api)
+        .with_state(Arc::clone(&api))
         .merge(public)
+        .layer(middleware::from_fn_with_state(api, crate::update::track))
 }
 
 #[derive(Deserialize)]
@@ -264,11 +270,16 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 async fn system(State(api): Shared) -> Json<Value> {
     let runtime = api.manager.runtime.ping().await.is_ok();
+    let mut features = vec!["backup-upload"];
+    if api.updates.supported() {
+        features.push("self-update");
+    }
     Json(json!({
         "version": api.version,
         "servers": api.manager.list().len(),
         "container_runtime": runtime,
-        "features": ["backup-upload"],
+        "features": features,
+        "update": api.updates.progress(),
     }))
 }
 

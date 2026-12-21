@@ -21,12 +21,19 @@ pub struct Options {
     pub backups_kept: usize,
     pub version: String,
     pub sftp: Option<SocketAddr>,
+    pub updates: Arc<crate::update::Updates>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Stopped,
+    Restart,
 }
 
 pub async fn serve(
     options: Options,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<()> {
+) -> Result<Ended> {
     if options.token.len() < 16 {
         return Err(Error::Invalid(
             "the API token must be at least 16 characters".into(),
@@ -80,14 +87,25 @@ pub async fn serve(
         ws: Default::default(),
         tasks: Default::default(),
         uploads: Default::default(),
+        updates: Arc::clone(&options.updates),
         token: options.token.clone(),
         version: options.version.clone(),
     });
     let listener = tokio::net::TcpListener::bind(options.listen).await?;
     info!(listen = %options.listen, "game server API listening");
-    axum::serve(listener, api::router(api))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    let trial = Arc::clone(&options.updates);
+    tokio::spawn(async move {
+        tokio::time::sleep(crate::update::TRIAL).await;
+        trial.confirm();
+    });
+    let serving = axum::serve(listener, api::router(api)).with_graceful_shutdown(shutdown);
+    let ended = tokio::select! {
+        done = std::future::IntoFuture::into_future(serving) => {
+            done?;
+            Ended::Stopped
+        }
+        _ = options.updates.restart.notified() => Ended::Restart,
+    };
     manager.shutdown().await;
-    Ok(())
+    Ok(ended)
 }

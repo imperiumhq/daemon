@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use daemon_core::{BuildInfo, Paths};
-use daemon_games::serve::{self, Options};
+use daemon_games::serve::{self, Ended, Options};
 use daemon_games::settings::{write_private, Settings};
+use daemon_games::update::Updates;
 
 pub fn config_path(paths: &Paths, config: Option<PathBuf>) -> PathBuf {
     config.unwrap_or_else(|| paths.config_dir.join("games.toml"))
@@ -33,6 +35,12 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
     if !listen.ip().is_loopback() {
         tracing::warn!(listen = %listen, "the game server API is listening beyond this machine; put TLS in front of it");
     }
+    let updates = Arc::new(Updates::boot(
+        paths.binary.clone(),
+        paths.state_dir.clone(),
+        BuildInfo::current().version,
+        under_systemd(&paths),
+    )?);
     let options = Options {
         listen,
         data_dir: settings
@@ -44,10 +52,23 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
         backups_kept: settings.backups_kept(),
         version: BuildInfo::current().version.to_string(),
         sftp: settings.sftp_listen,
+        updates,
     };
 
-    super::runtime()?.block_on(async move { serve::serve(options, shutdown()).await })?;
+    let ended = super::runtime()?.block_on(serve::serve(options, shutdown()))?;
+    if ended == Ended::Restart {
+        std::process::exit(crate::daemon::EXIT_RESTART);
+    }
     Ok(())
+}
+
+fn under_systemd(paths: &Paths) -> bool {
+    std::env::var_os("INVOCATION_ID").is_some()
+        && super::require_root("updating").is_ok()
+        && matches!(
+            (std::env::current_exe(), std::fs::canonicalize(&paths.binary)),
+            (Ok(running), Ok(installed)) if running == installed
+        )
 }
 
 pub fn init(

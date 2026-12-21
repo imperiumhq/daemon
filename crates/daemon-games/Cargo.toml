@@ -17,6 +17,7 @@ daemon-capability.workspace = true
 daemon-files.workspace = true
 daemon-jobs.workspace = true
 daemon-protocol.workspace = true
+daemon-selfupdate.workspace = true
 daemon-services.workspace = true
 daemon-state.workspace = true
 daemon-streams.workspace = true
