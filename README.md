@@ -124,7 +124,7 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 | `POST /api/servers/{uuid}/reinstall` | Run the install script again |
 | `GET /api/servers/{uuid}/ws` | Console, status and stats as they happen |
 | `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy`, `chmod`, `compress`, `decompress`, `pull`, `search`, `directory-sizes`, `trash`. `pull` takes `sha256` and `sha512` and deletes a file that does not match; `bytes` reads part of a file as base64 |
-| `GET /api/servers/{uuid}/tasks/{id}?wait=20` | How a job is going. `?background=true` on `files/pull`, `files/compress`, `files/decompress` and `backup` answers at once with a job |
+| `GET /api/servers/{uuid}/tasks/{id}?wait=20` | How a job is going. `?background=true` on `files/pull`, `files/compress`, `files/decompress`, `backup` and `backups/{id}/restore` answers at once with a job |
 | `POST /api/servers/{uuid}/query` | Ask the game itself: `{"protocol": "minecraft", "port": 25565}` |
 | `GET /api/servers/{uuid}/crashes` | The last crash reports, with the console lines before each |
 | `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
@@ -180,6 +180,26 @@ the volume is handed to that user before each start.
   "restic": {"repository": "s3:https://…/restic", "password": "…"}
 }
 ```
+
+With a panel, nodes don't need any of these keys. The panel packs a backup
+here with the `archive` adapter, then signs a link for each part of an S3
+multipart upload:
+
+- `POST /api/servers/{uuid}/backups/{id}/upload` with
+  `{"part_size": 67108864, "parts": [{"number": 1, "url": "…"}]}` starts the
+  upload. The archive is checked against its sha256 first, and each part is
+  sent with its MD5. Send only the missing parts to carry on after a failure.
+  `{"own": true}` sends it to the bucket in `targets.json` instead.
+- `GET` on the same path gives the bytes sent so far, then each part's ETag and
+  MD5, or the fault that stopped it.
+- `POST /api/servers/{uuid}/backups/{id}/restore` with
+  `{"source": {"url": "…", "sha256": "…", "bytes": 123}}` restores a backup
+  this node has never seen.
+- `POST /api/backups/test` with `put`, `get` and `delete` links writes, reads
+  and deletes a small object.
+- `GET /api/backups/scheduled` lists backups that schedules made.
+
+The daemon keeps its copy until the panel deletes it, whatever the upload does.
 
 ### SFTP
 
