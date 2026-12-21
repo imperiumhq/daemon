@@ -1,9 +1,32 @@
+fn split(rules: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = rules;
+    while !rest.is_empty() {
+        let pattern = rest
+            .strip_prefix("regex:/")
+            .or_else(|| rest.strip_prefix("not_regex:/"));
+        let from = match pattern {
+            Some(pattern) => {
+                let start = rest.len() - pattern.len();
+                let ends = pattern.match_indices('/').find(|(at, _)| {
+                    let after =
+                        pattern[at + 1..].trim_start_matches(|c: char| c.is_ascii_lowercase());
+                    after.is_empty() || after.starts_with('|')
+                });
+                ends.map_or(0, |(at, _)| start + at)
+            }
+            None => 0,
+        };
+        let end = rest[from..].find('|').map_or(rest.len(), |at| from + at);
+        out.push(rest[..end].trim());
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
 pub fn validate(rules: &str, name: &str, value: Option<&str>) -> Result<(), String> {
-    let rules: Vec<&str> = rules
-        .split('|')
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .collect();
+    let rules = split(rules);
     let required = rules.contains(&"required");
     let value = value.unwrap_or("");
     if value.is_empty() {
@@ -134,6 +157,18 @@ fn php_regex(pattern: &str) -> Option<regex::Regex> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pattern_may_hold_the_character_that_splits_rules() {
+        assert_eq!(
+            split("required|regex:/^(a|b)$/i|max:5"),
+            ["required", "regex:/^(a|b)$/i", "max:5"]
+        );
+        assert_eq!(split("nullable||string"), ["nullable", "string"]);
+        assert_eq!(split("regex:/broken|max:5"), ["regex:/broken", "max:5"]);
+        assert!(validate("required|regex:/^(a|b)$/", "X", Some("b")).is_ok());
+        assert!(validate("required|regex:/^(a|b)$/", "X", Some("c")).is_err());
+    }
 
     #[test]
     fn required_and_nullable() {
