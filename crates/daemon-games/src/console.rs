@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use daemon_protocol::{StreamFrame, StreamKind};
 use serde::Serialize;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::model::ServerState;
+use crate::server::Condition;
 use crate::stats::Stats;
 
 pub const HISTORY_LINES: usize = 500;
@@ -20,6 +21,72 @@ pub enum Event {
     Status(ServerState),
     Stats(Stats),
     Daemon(String),
+    Condition(Box<Condition>),
+}
+
+enum Mark {
+    Text(String),
+    Pattern(regex::Regex),
+}
+
+struct Ready {
+    marks: Vec<Mark>,
+    strip: bool,
+    tell: oneshot::Sender<()>,
+}
+
+pub struct Done {
+    marks: Vec<Mark>,
+    strip: bool,
+}
+
+impl Done {
+    pub fn new(lines: &[String], strip: bool) -> Option<Self> {
+        let marks: Vec<Mark> = lines
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| match line.strip_prefix("regex:") {
+                Some(pattern) => match regex::Regex::new(pattern) {
+                    Ok(regex) => Mark::Pattern(regex),
+                    Err(_) => Mark::Text(line.clone()),
+                },
+                None => Mark::Text(line.clone()),
+            })
+            .collect();
+        (!marks.is_empty()).then_some(Done { marks, strip })
+    }
+
+    pub fn is_in(&self, line: &str) -> bool {
+        found(&self.marks, self.strip, line)
+    }
+}
+
+fn found(marks: &[Mark], strip: bool, line: &str) -> bool {
+    let plain = (strip || line.contains('\u{1b}')).then(|| strip_ansi(line));
+    let hit = |text: &str| {
+        marks.iter().any(|mark| match mark {
+            Mark::Text(want) => text.contains(want.as_str()),
+            Mark::Pattern(regex) => regex.is_match(text),
+        })
+    };
+    hit(line) || plain.is_some_and(|p| hit(&p))
+}
+
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub struct Console {
@@ -35,6 +102,7 @@ struct Inner {
     window: Instant,
     in_window: usize,
     throttled: bool,
+    ready: Option<Ready>,
 }
 
 impl Console {
@@ -49,6 +117,7 @@ impl Console {
                 window: Instant::now(),
                 in_window: 0,
                 throttled: false,
+                ready: None,
             }),
             frames,
         }
@@ -56,6 +125,29 @@ impl Console {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    pub fn when_done(&self, done: Done) -> oneshot::Receiver<()> {
+        let (tell, told) = oneshot::channel();
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).ready = Some(Ready {
+            marks: done.marks,
+            strip: done.strip,
+            tell,
+        });
+        told
+    }
+
+    pub fn preload(&self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for line in text.lines() {
+            if inner.history.len() == HISTORY_LINES {
+                inner.history.pop_front();
+            }
+            inner
+                .history
+                .push_back(line.trim_end_matches('\r').to_string());
+        }
     }
 
     pub fn emit(&self, event: Event) {
@@ -108,6 +200,14 @@ impl Console {
                 inner.window = Instant::now();
                 inner.in_window = 0;
                 inner.throttled = false;
+            }
+            if inner
+                .ready
+                .as_ref()
+                .is_some_and(|r| found(&r.marks, r.strip, &line))
+                && let Some(ready) = inner.ready.take()
+            {
+                let _ = ready.tell.send(());
             }
             inner.in_window += 1;
             if inner.history.len() == HISTORY_LINES {
@@ -203,6 +303,44 @@ mod tests {
             console.history(usize::MAX).len(),
             daemon_streams::LINE_RATE_CAP + 50
         );
+    }
+
+    fn lines(given: &[&str]) -> Vec<String> {
+        given.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_done_line_is_seen_even_in_a_flood() {
+        let console = Console::new(Uuid::new_v4(), None);
+        console.line("Done (1s)!".into());
+        let done = Done::new(&lines(&["Done ("]), false).unwrap();
+        let mut told = console.when_done(done);
+        assert!(told.try_recv().is_err());
+        for n in 0..daemon_streams::LINE_RATE_CAP + 50 {
+            console.line(format!("spam {n}"));
+        }
+        assert!(told.try_recv().is_err());
+        console.line("\u{1b}[32mDone\u{1b}[0m (2s)!".into());
+        assert_eq!(told.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn done_can_be_a_pattern_and_empty_text_never_counts() {
+        assert!(Done::new(&lines(&["", ""]), false).is_none());
+        let done = Done::new(&lines(&["regex:^Ready in \\d+ms$"]), false).unwrap();
+        assert!(done.is_in("Ready in 52ms"));
+        assert!(!done.is_in("Not Ready in 52ms or so"));
+        let broken = Done::new(&lines(&["regex:("]), false).unwrap();
+        assert!(broken.is_in("a regex:( b"));
+    }
+
+    #[test]
+    fn older_output_goes_to_the_history_only() {
+        let console = Console::new(Uuid::new_v4(), None);
+        let mut rx = console.subscribe();
+        console.preload(b"one\r\ntwo\n");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(console.history(5), ["one", "two"]);
     }
 
     #[tokio::test]
