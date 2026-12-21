@@ -226,25 +226,17 @@ impl russh::server::Handler for Connection {
         let Some(open) = self.channels.remove(&channel) else {
             return Err(russh::Error::WrongChannel);
         };
-        let volume = self.store.volume(user.server);
-        if std::fs::create_dir_all(&volume).is_err() {
-            session.channel_failure(channel)?;
-            return Ok(());
-        }
-        let Ok(root) = std::fs::canonicalize(&volume) else {
+        let files = self
+            .store
+            .load(user.server)
+            .and_then(|spec| self.store.files(&spec));
+        let Ok(files) = files else {
             session.channel_failure(channel)?;
             return Ok(());
         };
-        let deny = self
-            .store
-            .load(user.server)
-            .ok()
-            .and_then(|spec| spec.egg)
-            .map(|egg| egg.file_denylist)
-            .unwrap_or_default();
         session.channel_success(channel)?;
-        let mut sftp = Sftp::new(root, user.read_only, user.server);
-        sftp.files = sftp.files.with_denylist(&deny);
+        let mut sftp = Sftp::new(files.root().to_path_buf(), user.read_only, user.server);
+        sftp.files = files;
         sftp.activity = Some((Arc::clone(&self.activity), user.username.clone()));
         russh_sftp::server::run(open.into_stream(), sftp).await;
         Ok(())
@@ -342,7 +334,7 @@ impl Sftp {
     }
 
     fn writable(&self) -> Result<(), StatusCode> {
-        if self.read_only {
+        if self.read_only || self.files.suspended() || self.files.writable().is_err() {
             Err(StatusCode::PermissionDenied)
         } else {
             Ok(())
@@ -423,8 +415,13 @@ impl russh_sftp::server::Handler for Sftp {
                 options.create(true);
             }
         }
+        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let file = options.open(&path).map_err(|e| io_code(&e))?;
+        if flags.contains(OpenFlags::TRUNCATE) {
+            self.files.shrink(before);
+        }
         if writing {
+            self.files.hand_over(&path);
             self.note(
                 "server:sftp.write",
                 serde_json::json!({"file": self.files.inside(&path)}),
@@ -469,6 +466,11 @@ impl russh_sftp::server::Handler for Sftp {
         let Some(Open::File(file)) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
+        let size = file.metadata().map_err(|e| io_code(&e))?.len();
+        let end = offset.saturating_add(data.len() as u64);
+        self.files
+            .grow(end.saturating_sub(size))
+            .map_err(|_| StatusCode::Failure)?;
         file.write_all_at(&data, offset).map_err(|e| io_code(&e))?;
         Ok(status(id, StatusCode::Ok))
     }
@@ -582,6 +584,7 @@ impl russh_sftp::server::Handler for Sftp {
             return Err(StatusCode::Failure);
         }
         std::fs::remove_file(real).map_err(|e| io_code(&e))?;
+        self.files.shrink(meta.len());
         self.note(
             "server:sftp.delete",
             serde_json::json!({"file": clean(&filename)}),
@@ -600,7 +603,8 @@ impl russh_sftp::server::Handler for Sftp {
             .files
             .real(&clean(&path))
             .map_err(|_| StatusCode::NoSuchFile)?;
-        std::fs::create_dir(real).map_err(|e| io_code(&e))?;
+        std::fs::create_dir(&real).map_err(|e| io_code(&e))?;
+        self.files.hand_over(&real);
         self.note(
             "server:sftp.create_directory",
             serde_json::json!({"directory": clean(&path)}),
