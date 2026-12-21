@@ -13,6 +13,7 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-22.04]
     steps:
@@ -24,8 +25,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --no-fail-fast
 
   # The daemon runs as root on real machines; exercise the Linux-only
   # paths (procfs, PTY, systemd) as root too.
