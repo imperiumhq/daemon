@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::jobs::Progress;
 use crate::restic::Repository;
 use crate::s3::Bucket;
 use crate::{Error, Result};
@@ -44,6 +45,7 @@ pub struct Entry {
 pub struct Label {
     pub id: Option<Uuid>,
     pub schedule: String,
+    pub progress: Arc<Progress>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,13 +197,13 @@ impl Remote {
             sha256: String::new(),
             location: String::new(),
             ignored: ignore.to_string(),
-            schedule: label.schedule,
+            schedule: label.schedule.clone(),
         };
         match adapter {
             Adapter::Archive => {
                 let out = self.archive(uuid, &id);
                 let partial = self.work().join(format!("{id}.tar.zst"));
-                let packed = packed(volume, ignore, partial.clone()).await?;
+                let packed = packed(volume, ignore, partial.clone(), &label.progress).await?;
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -214,7 +216,7 @@ impl Remote {
             Adapter::S3 => {
                 let bucket = Self::s3(targets)?;
                 let out = self.work().join(format!("{id}.tar.zst"));
-                let packed = packed(volume, ignore, out.clone()).await?;
+                let packed = packed(volume, ignore, out.clone(), &label.progress).await?;
                 let key = bucket.key(&format!("{uuid}/{id}.tar.zst"));
                 let sent = bucket.put(&key, &out).await;
                 let _ = std::fs::remove_file(&out);
@@ -363,9 +365,15 @@ impl Remote {
     }
 }
 
-async fn packed(volume: &Path, ignore: &str, out: PathBuf) -> Result<crate::pack::Packed> {
+async fn packed(
+    volume: &Path,
+    ignore: &str,
+    out: PathBuf,
+    progress: &Arc<Progress>,
+) -> Result<crate::pack::Packed> {
     let (vol, ign, o) = (volume.to_path_buf(), ignore.to_string(), out.clone());
-    let packed = tokio::task::spawn_blocking(move || crate::pack::pack(&vol, &ign, &o))
+    let told = Arc::clone(progress);
+    let packed = tokio::task::spawn_blocking(move || crate::pack::pack_told(&vol, &ign, &o, &told))
         .await
         .map_err(|e| Error::Runtime(e.to_string()))?;
     if packed.is_err() {
@@ -476,6 +484,7 @@ mod tests {
         let label = || Label {
             id: Some(id),
             schedule: "nightly".into(),
+            ..Default::default()
         };
         let entry = remote
             .take_as(server, &volume, Adapter::Archive, "", label())

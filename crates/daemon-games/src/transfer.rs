@@ -322,7 +322,7 @@ async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
     let out = work(api).join(format!("{uuid}.out.tar.zst"));
     let packed = {
         let out = out.clone();
-        tokio::task::spawn_blocking(move || crate::pack::pack_everything(&volume, &out))
+        tokio::task::spawn_blocking(move || crate::pack::pack_everything(&volume, &out, &Default::default()))
             .await
             .map_err(|e| Error::Runtime(e.to_string()))??
     };

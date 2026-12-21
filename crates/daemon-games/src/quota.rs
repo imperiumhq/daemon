@@ -261,7 +261,7 @@ pub fn free(path: &Path) -> Option<u64> {
         .map(|s| (s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64))
 }
 
-fn weight(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn weight(meta: &std::fs::Metadata) -> u64 {
     let stored = meta.blocks().saturating_mul(512);
     if meta.len() > 1024 * 1024 && stored < meta.len() / 2 {
         stored

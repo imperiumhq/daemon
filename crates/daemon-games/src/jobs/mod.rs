@@ -186,9 +186,9 @@ async fn dial(host: &str, port: u16, private: bool) -> Result<TcpStream> {
 
 #[derive(Debug, Default)]
 pub struct Progress {
-    done: AtomicU64,
-    total: AtomicU64,
-    files: AtomicU64,
+    pub(crate) done: AtomicU64,
+    pub(crate) total: AtomicU64,
+    pub(crate) files: AtomicU64,
 }
 
 impl Progress {

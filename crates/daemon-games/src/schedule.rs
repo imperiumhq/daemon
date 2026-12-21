@@ -394,6 +394,7 @@ async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Res
             let label = crate::remote::Label {
                 id: None,
                 schedule: schedule.to_string(),
+                ..Default::default()
             };
             match adapter.as_deref().unwrap_or("local") {
                 "snapshot" => runner

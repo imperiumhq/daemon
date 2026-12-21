@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use flate2::read::MultiGzDecoder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
 
+use crate::jobs::Progress;
 use crate::{Error, Result};
 
 pub const IGNORE_FILE: &str = ".pteroignore";
@@ -86,16 +88,123 @@ pub struct Packed {
 }
 
 pub fn pack(volume: &Path, extra_ignore: &str, out: &Path) -> Result<Packed> {
+    pack_told(volume, extra_ignore, out, &Progress::default())
+}
+
+pub fn pack_told(
+    volume: &Path,
+    extra_ignore: &str,
+    out: &Path,
+    progress: &Progress,
+) -> Result<Packed> {
     let rules = rules(volume, extra_ignore)?;
-    pack_with(volume, &rules, out)
+    pack_with(volume, &rules, out, progress)
 }
 
-pub fn pack_everything(volume: &Path, out: &Path) -> Result<Packed> {
-    pack_with(volume, &Gitignore::empty(), out)
+pub fn pack_everything(volume: &Path, out: &Path, progress: &Progress) -> Result<Packed> {
+    pack_with(volume, &Gitignore::empty(), out, progress)
 }
 
-fn pack_with(volume: &Path, rules: &Gitignore, out: &Path) -> Result<Packed> {
+pub fn send_everything<W: Write>(volume: &Path, out: W, progress: &Progress) -> Result<W> {
+    pack_into(volume, &Gitignore::empty(), out, progress).map(|(out, _)| out)
+}
+
+struct Exactly<'a> {
+    file: File,
+    left: u64,
+    progress: &'a Progress,
+}
+
+impl Read for Exactly<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let most = out
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let mut n = self.file.read(&mut out[..most])?;
+        if n == 0 {
+            out[..most].fill(0);
+            n = most;
+        }
+        self.left -= n as u64;
+        self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn add<W: Write>(
+    tar: &mut tar::Builder<W>,
+    volume: &Path,
+    path: &Path,
+    progress: &Progress,
+) -> std::io::Result<bool> {
+    let rel = path.strip_prefix(volume).unwrap_or(path);
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        tar.append_dir(rel, path)?;
+        return Ok(false);
+    }
+    let mut header = tar::Header::new_gnu();
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        header.set_metadata(&meta);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        tar.append_link(&mut header, rel, target)?;
+        return Ok(true);
+    }
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mut file = crate::within::read(volume, rel)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let len = meta.len();
+    if crate::quota::weight(&meta) < len {
+        tar.append_file(rel, &mut file)?;
+        progress.done.fetch_add(len, Ordering::Relaxed);
+    } else {
+        header.set_metadata(&meta);
+        header.set_size(len);
+        let exactly = Exactly {
+            file,
+            left: len,
+            progress,
+        };
+        tar.append_data(&mut header, rel, exactly)?;
+    }
+    Ok(true)
+}
+
+fn pack_into<W: Write>(
+    volume: &Path,
+    rules: &Gitignore,
+    out: W,
+    progress: &Progress,
+) -> Result<(W, usize)> {
     let paths = walk(volume, rules);
+    let size = |path: &PathBuf| std::fs::symlink_metadata(path).map_or(0, |m| m.len());
+    let total = paths.iter().filter(|p| !p.is_dir()).map(size).sum();
+    progress.total.store(total, Ordering::Relaxed);
+    let mut tar = tar::Builder::new(zstd::Encoder::new(out, 3)?);
+    tar.follow_symlinks(false);
+    let mut files = 0;
+    for path in &paths {
+        match add(&mut tar, volume, path, progress) {
+            Ok(true) => {
+                files += 1;
+                progress.files.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((tar.into_inner()?.finish()?, files))
+}
+
+fn pack_with(volume: &Path, rules: &Gitignore, out: &Path, progress: &Progress) -> Result<Packed> {
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -104,21 +213,7 @@ fn pack_with(volume: &Path, rules: &Gitignore, out: &Path) -> Result<Packed> {
         hash: Sha256::new(),
         bytes: 0,
     };
-    let encoder = zstd::Encoder::new(file, 3)?;
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(false);
-    let mut files = 0;
-    for path in &paths {
-        let rel = path.strip_prefix(volume).unwrap_or(path);
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            builder.append_dir(rel, path)?;
-        } else {
-            builder.append_path_with_name(path, rel)?;
-            files += 1;
-        }
-    }
-    let mut hashing = builder.into_inner()?.finish()?;
+    let (mut hashing, files) = pack_into(volume, rules, file, progress)?;
     hashing.flush()?;
     Ok(Packed {
         path: out.to_path_buf(),
@@ -240,6 +335,49 @@ mod tests {
 
         clear(&restored).unwrap();
         assert_eq!(std::fs::read_dir(&restored).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn packing_tells_how_far_it_is_and_skips_what_can_not_be_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("world")).unwrap();
+        std::fs::write(volume.join("world/a"), vec![1; 700]).unwrap();
+        std::fs::write(volume.join("b"), vec![2; 300]).unwrap();
+        std::fs::write(dir.path().join("secret"), b"s").unwrap();
+        std::os::unix::fs::symlink("../secret", volume.join("link")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(volume.join("socket")).unwrap();
+        let progress = Progress::default();
+        let out = dir.path().join("b.tar.zst");
+        assert_eq!(pack_everything(&volume, &out, &progress).unwrap().files, 3);
+        assert_eq!(progress.view()["bytes_done"], 1000);
+        assert_eq!(progress.view()["files_done"], 3);
+        let back = dir.path().join("back");
+        unpack(&out, &back).unwrap();
+        assert_eq!(std::fs::read(back.join("world/a")).unwrap(), vec![1; 700]);
+        assert_eq!(
+            std::fs::read_link(back.join("link")).unwrap(),
+            Path::new("../secret")
+        );
+        assert!(!back.join("socket").exists());
+    }
+
+    #[test]
+    fn a_file_that_grows_or_shrinks_keeps_the_backup_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, b"0123456789").unwrap();
+        for (left, want) in [(4, &b"0123"[..]), (12, &b"0123456789\0\0"[..])] {
+            let progress = Progress::default();
+            let mut exactly = Exactly {
+                file: File::open(&path).unwrap(),
+                left,
+                progress: &progress,
+            };
+            let mut out = Vec::new();
+            exactly.read_to_end(&mut out).unwrap();
+            assert_eq!(out, want);
+        }
     }
 
     #[test]

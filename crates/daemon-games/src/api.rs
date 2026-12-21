@@ -1064,9 +1064,17 @@ async fn take_backup(
     let volume = api.manager.store.volume(uuid);
     let kind = adapter(body.adapter.as_deref())?;
     let backups = api.backups.clone();
+    let progress = Arc::new(crate::jobs::Progress::default());
     let label = crate::remote::Label {
         id: body.id,
         schedule: String::new(),
+        progress: Arc::clone(&progress),
+    };
+    let how_far: Option<crate::tasks::HowFar> = match kind {
+        Some(crate::remote::Adapter::Archive | crate::remote::Adapter::S3) => {
+            Some(Box::new(move || progress.view()))
+        }
+        _ => None,
     };
     let work = async move {
         Ok(match kind {
@@ -1079,11 +1087,11 @@ async fn take_backup(
             ),
         })
     };
-    let mut response = now_or_later(&api, uuid, "backup", &mode, work).await?;
-    if !mode.background {
-        *response.status_mut() = StatusCode::CREATED;
+    if mode.background {
+        let task = api.tasks.start_with(uuid, "backup", how_far, work)?;
+        return Ok((StatusCode::ACCEPTED, Json(task)).into_response());
     }
-    Ok(response)
+    Ok((StatusCode::CREATED, Json(work.await?)).into_response())
 }
 
 #[derive(Deserialize, Default)]
