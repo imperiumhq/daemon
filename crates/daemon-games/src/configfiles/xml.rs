@@ -347,7 +347,7 @@ mod tests {
         }
     }
 
-    fn text<'a>(el: &'a xmltree::Element, child: &str) -> Option<String> {
+    fn text(el: &xmltree::Element, child: &str) -> Option<String> {
         el.get_child(child)
             .and_then(|c| c.get_text())
             .map(|c| c.into_owned())

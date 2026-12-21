@@ -516,6 +516,33 @@ async fn cfx(address: SocketAddr) -> Result<Status, anyhow::Error> {
     })
 }
 
+async fn http_json(address: SocketAddr, path: &str) -> Option<serde_json::Value> {
+    let exchange = async {
+        let mut stream = connect(address).await.ok()?;
+        let request = format!(
+            "GET /{path} HTTP/1.0\r\nHost: {address}\r\nUser-Agent: imperiumd\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut reply = Vec::new();
+        stream
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut reply)
+            .await
+            .ok()?;
+        let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&reply[..split]).ok()?;
+        if !head
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code == "200")
+        {
+            return None;
+        }
+        serde_json::from_slice(&reply[split + 4..]).ok()
+    };
+    timeout(TIMEOUT, exchange).await.ok().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,31 +665,4 @@ mod tests {
         let error = query(Protocol::Tcp, address).await.unwrap_err();
         assert_eq!(error.to_string(), NO_ANSWER);
     }
-}
-
-async fn http_json(address: SocketAddr, path: &str) -> Option<serde_json::Value> {
-    let exchange = async {
-        let mut stream = connect(address).await.ok()?;
-        let request = format!(
-            "GET /{path} HTTP/1.0\r\nHost: {address}\r\nUser-Agent: imperiumd\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.ok()?;
-        let mut reply = Vec::new();
-        stream
-            .take(4 * 1024 * 1024)
-            .read_to_end(&mut reply)
-            .await
-            .ok()?;
-        let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let head = std::str::from_utf8(&reply[..split]).ok()?;
-        if !head
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|code| code == "200")
-        {
-            return None;
-        }
-        serde_json::from_slice(&reply[split + 4..]).ok()
-    };
-    timeout(TIMEOUT, exchange).await.ok().flatten()
 }
