@@ -617,6 +617,8 @@ mod tests {
 
     use super::*;
 
+    type Hook = Box<dyn Fn(&str)>;
+
     struct Fake {
         version: RefCell<String>,
         log: RefCell<Vec<String>>,
@@ -625,7 +627,7 @@ mod tests {
         database: u64,
         schema: Cell<usize>,
         missing: Cell<bool>,
-        after: RefCell<Option<Box<dyn Fn(&str)>>>,
+        after: RefCell<Option<Hook>>,
         services: Vec<&'static str>,
     }
 
