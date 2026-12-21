@@ -4,7 +4,7 @@ use axum::Router;
 
 use crate::api::Api;
 
-pub const FEATURES: &[&str] = &[];
+pub const FEATURES: &[&str] = &["schedule-delete-files"];
 
 #[derive(Default)]
 pub struct Jobs {}

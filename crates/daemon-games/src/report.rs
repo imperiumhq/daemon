@@ -53,6 +53,9 @@ impl Reporter {
                 on.push("reports");
             }
         }
+        if self.local_times() {
+            on.push("schedule-timezone");
+        }
         on
     }
 

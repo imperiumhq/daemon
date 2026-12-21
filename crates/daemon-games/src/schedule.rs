@@ -1,6 +1,9 @@
-use std::collections::HashSet;
+mod clean;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -9,8 +12,10 @@ use uuid::Uuid;
 
 use crate::backup::Backups;
 use crate::console::Event;
-use crate::cron::{Cron, When};
+use crate::cron::{Cron, Zone};
 use crate::model::{PowerAction, ServerState};
+use crate::report::{Reporter, ScheduleRun};
+use crate::server::{Hold, Server};
 use crate::{Error, Manager, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +32,9 @@ pub enum Action {
         adapter: Option<String>,
         #[serde(default)]
         ignore: String,
+    },
+    DeleteFiles {
+        files: Vec<String>,
     },
 }
 
@@ -46,6 +54,8 @@ pub struct Schedule {
     pub id: Uuid,
     pub name: String,
     pub cron: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -53,6 +63,10 @@ pub struct Schedule {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub last_run: Option<Run>,
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,6 +74,8 @@ pub struct Run {
     pub started_at: u64,
     pub finished_at: u64,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -70,10 +86,50 @@ fn yes() -> bool {
 
 pub const MAX_TASKS: usize = 20;
 pub const MAX_DELAY_SECS: u64 = 900;
+const CATCH_UP: i64 = 15;
+const LOOK_BACK: i64 = 7 * 24 * 60;
+const CLOCK_WENT_BACK: i64 = 120;
+const TICK: Duration = Duration::from_secs(2);
+const CLOCK: &str = "checked";
+const NODE_WAS_OFF: &str = "skipped: the node was off at that time";
+const CUT_OFF: &str = "the node restarted while this was running";
 
 impl Schedule {
+    fn when(&self) -> Result<(Cron, Zone)> {
+        let zone = Zone::find(self.timezone.as_deref().unwrap_or_default())?;
+        Ok((Cron::parse(&self.cron)?, zone))
+    }
+
+    pub fn next_run(&self, now: u64) -> Option<i64> {
+        let (cron, zone) = self.when().ok().filter(|_| self.enabled)?;
+        let minute = i64::try_from(now / 60).ok()?;
+        cron.next_after(&zone, minute).map(|m| m * 60)
+    }
+
+    fn last_due(&self, minutes: RangeInclusive<i64>) -> Option<i64> {
+        let (cron, zone) = self.when().ok().filter(|_| self.enabled)?;
+        let since = i64::try_from(self.since).ok()?;
+        minutes
+            .rev()
+            .take_while(|minute| minute * 60 >= since)
+            .find(|minute| cron.due(&zone, *minute))
+    }
+
     pub fn check(&self) -> Result<()> {
-        Cron::parse(&self.cron)?;
+        self.when()?;
+        for task in &self.tasks {
+            if let Action::DeleteFiles { files } = &task.action {
+                if files.is_empty() || files.len() > clean::MAX_PATTERNS {
+                    return Err(Error::Invalid(format!(
+                        "deleting files needs 1 to {} names",
+                        clean::MAX_PATTERNS
+                    )));
+                }
+                for pattern in files {
+                    clean::Pattern::parse(pattern)?;
+                }
+            }
+        }
         if self.name.trim().is_empty() || self.name.len() > 100 {
             return Err(Error::Invalid(
                 "a schedule needs a name up to 100 characters".into(),
@@ -93,10 +149,43 @@ impl Schedule {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Span {
+    missed: Option<RangeInclusive<i64>>,
+    run: RangeInclusive<i64>,
+}
+
+fn span(checked: Option<i64>, now: i64) -> Option<Span> {
+    let checked = checked.filter(|at| at - now <= CLOCK_WENT_BACK)?;
+    if checked >= now {
+        return None;
+    }
+    let from = checked + 1;
+    let run = from.max(now - CATCH_UP + 1);
+    Some(Span {
+        missed: (from < run).then(|| from.max(now - LOOK_BACK)..=run - 1),
+        run: run..=now,
+    })
+}
+
 pub struct Schedules {
     dir: PathBuf,
     lock: Mutex<()>,
     running: Mutex<HashSet<Uuid>>,
+    skips: Mutex<HashMap<Uuid, String>>,
+    reporter: OnceLock<Arc<Reporter>>,
+}
+
+struct Turn<'a>(&'a Schedules, Uuid);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.running).remove(&self.1);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Schedules {
@@ -104,8 +193,38 @@ impl Schedules {
         Schedules {
             dir: dir.into(),
             lock: Mutex::new(()),
-            running: Mutex::new(HashSet::new()),
+            running: Mutex::default(),
+            skips: Mutex::default(),
+            reporter: OnceLock::new(),
         }
+    }
+
+    pub fn report_to(&self, reporter: Arc<Reporter>) {
+        let _ = self.reporter.set(reporter);
+    }
+
+    fn local_times(&self) -> bool {
+        self.reporter.get().is_none_or(|r| r.local_times())
+    }
+
+    fn checked(&self) -> Option<i64> {
+        let text = std::fs::read_to_string(self.dir.join(CLOCK)).ok()?;
+        text.trim().parse().ok()
+    }
+
+    fn set_checked(&self, minute: i64) {
+        let kept = std::fs::create_dir_all(&self.dir).and_then(|_| {
+            let tmp = self.dir.join("checked.tmp");
+            std::fs::write(&tmp, minute.to_string())?;
+            std::fs::rename(tmp, self.dir.join(CLOCK))
+        });
+        if let Err(e) = kept {
+            warn!(error = %e, "couldn't remember which schedules were looked at");
+        }
+    }
+
+    fn turn(&self, id: Uuid) -> Option<Turn<'_>> {
+        lock(&self.running).insert(id).then_some(Turn(self, id))
     }
 
     fn file(&self, server: Uuid) -> PathBuf {
@@ -152,12 +271,24 @@ impl Schedules {
     }
 
     pub fn put(&self, server: Uuid, mut schedule: Schedule) -> Result<Schedule> {
+        if !self.local_times() {
+            schedule.timezone = None;
+        }
         schedule.check()?;
+        schedule.since = crate::crash::now();
+        schedule.running_since = None;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.list(server);
         match all.iter_mut().find(|s| s.id == schedule.id) {
             Some(existing) => {
                 schedule.last_run = existing.last_run.clone();
+                schedule.running_since = existing.running_since;
+                if schedule.cron == existing.cron
+                    && schedule.timezone == existing.timezone
+                    && schedule.enabled == existing.enabled
+                {
+                    schedule.since = existing.since;
+                }
                 *existing = schedule.clone();
             }
             None => {
@@ -187,21 +318,42 @@ impl Schedules {
         let _ = std::fs::remove_file(self.file(server));
     }
 
-    fn record(&self, server: Uuid, id: Uuid, run: Run) {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn change(&self, server: Uuid, id: Uuid, change: impl FnOnce(&mut Schedule)) {
+        let _guard = lock(&self.lock);
         let mut all = self.list(server);
         if let Some(s) = all.iter_mut().find(|s| s.id == id) {
-            s.last_run = Some(run);
-            let _ = self.save(server, &all);
+            change(s);
+            if let Err(e) = self.save(server, &all) {
+                warn!(%server, schedule = %id, error = %e, "couldn't keep how a schedule went");
+            }
         }
     }
 
-    pub fn due(&self, server: Uuid, when: When) -> Vec<Schedule> {
-        self.list(server)
-            .into_iter()
-            .filter(|s| s.enabled)
-            .filter(|s| Cron::parse(&s.cron).is_ok_and(|c| c.matches(when)))
-            .collect()
+    fn record(&self, server: Uuid, id: Uuid, run: &Run) {
+        if !run.skipped {
+            self.change(server, id, |s| {
+                s.running_since = None;
+                s.last_run = Some(run.clone());
+            });
+        }
+        let mut skips = lock(&self.skips);
+        match (&run.error, run.skipped) {
+            (Some(why), true) if skips.get(&id) == Some(why) => return,
+            (Some(why), true) => skips.insert(id, why.clone()),
+            _ => skips.remove(&id),
+        };
+        drop(skips);
+        if let Some(reporter) = self.reporter.get() {
+            let told = ScheduleRun {
+                schedule: id,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                ok: run.ok,
+                skipped: run.skipped,
+                error: run.error.clone(),
+            };
+            reporter.schedule_ran(server, &told);
+        }
     }
 }
 
@@ -212,10 +364,31 @@ pub struct Runner {
     pub activity: Option<Arc<crate::activity::Activity>>,
 }
 
+fn stands_still(live: &Server) -> Option<&'static str> {
+    if live.gate.suspended() {
+        return Some("this server is suspended");
+    }
+    match live.held() {
+        Some(Hold::Moving) => Some("the server is being moved to another node"),
+        Some(Hold::Restoring) => Some("a backup is being restored"),
+        None if live.state() == ServerState::Installing => Some("the server is still installing"),
+        None => None,
+    }
+}
+
 async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Result<()> {
     match &task.action {
         Action::Command { command } => runner.manager.send_command(server, command).await,
         Action::Power { power } => runner.manager.power(server, *power).await,
+        Action::DeleteFiles { files } => {
+            let store = &runner.manager.store;
+            let volume = store.files(&runner.manager.get(server)?.spec())?;
+            let patterns = files.clone();
+            tokio::task::spawn_blocking(move || clean::delete(&volume, &patterns))
+                .await
+                .map_err(|e| Error::Runtime(e.to_string()))?
+                .map(|_| ())
+        }
         Action::Backup { adapter, ignore } => {
             let volume = runner.manager.store.volume(server);
             let label = crate::remote::Label {
@@ -272,56 +445,34 @@ impl Runner {
             .into_iter()
             .find(|s| s.id == id)
             .ok_or_else(|| Error::Invalid(format!("no schedule {id}")))?;
-        {
-            let mut running = self
-                .schedules
-                .running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !running.insert(id) {
-                return Err(Error::Conflict(format!(
-                    "{} is already running",
-                    schedule.name
-                )));
-            }
-        }
-        let started_at = crate::crash::now();
-        let mut error = None;
+        let Some(_turn) = self.schedules.turn(id) else {
+            return Err(Error::Conflict(format!(
+                "{} is already running",
+                schedule.name
+            )));
+        };
         let live = self.manager.get(server)?;
-        if schedule.only_when_online
-            && !matches!(live.state(), ServerState::Running | ServerState::Starting)
-        {
-            error = Some("skipped: the server is offline".to_string());
-        } else {
-            live.console
-                .emit(Event::Daemon(format!("running schedule {}", schedule.name)));
-            for t in &schedule.tasks {
-                if t.delay_secs > 0 {
-                    tokio::time::sleep(Duration::from_secs(t.delay_secs)).await;
-                }
-                if let Err(e) = task(self, server, &schedule.name, t).await {
-                    live.console
-                        .emit(Event::Daemon(format!("schedule {}: {e}", schedule.name)));
-                    if !t.continue_on_failure {
-                        error = Some(e.to_string());
-                        break;
-                    }
-                }
+        let started_at = crate::crash::now();
+        let offline = schedule.only_when_online
+            && !matches!(live.state(), ServerState::Running | ServerState::Starting);
+        let skip = stands_still(&live).or(offline.then_some("the server is offline"));
+        let error = match skip {
+            Some(why) => Some(format!("skipped: {why}")),
+            None => {
+                self.schedules
+                    .change(server, id, |s| s.running_since = Some(started_at));
+                self.work(&live, &schedule).await
             }
-        }
-        self.schedules
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        };
         let run = Run {
             started_at,
             finished_at: crate::crash::now(),
             ok: error.is_none(),
+            skipped: skip.is_some(),
             error,
         };
-        self.schedules.record(server, id, run.clone());
-        if let Some(activity) = &self.activity {
+        self.schedules.record(server, id, &run);
+        if let Some(activity) = self.activity.as_ref().filter(|_| !run.skipped) {
             activity.note(
                 server,
                 "server:schedule.ran",
@@ -332,35 +483,95 @@ impl Runner {
         Ok(run)
     }
 
-    pub async fn tick(self: &Arc<Self>, when: When) {
-        for server in self.schedules.servers() {
-            if self.manager.get(server).is_err() {
-                continue;
+    async fn work(&self, live: &Arc<Server>, schedule: &Schedule) -> Option<String> {
+        live.console
+            .emit(Event::Daemon(format!("running schedule {}", schedule.name)));
+        for t in &schedule.tasks {
+            if t.delay_secs > 0 {
+                tokio::time::sleep(Duration::from_secs(t.delay_secs)).await;
             }
-            for schedule in self.schedules.due(server, when) {
-                let runner = Arc::clone(self);
-                tokio::spawn(async move {
-                    if let Err(e) = runner.run(server, schedule.id).await {
-                        warn!(%server, schedule = %schedule.id, error = %e, "schedule didn't run");
-                    }
-                });
+            if let Some(why) = stands_still(live) {
+                return Some(format!("stopped halfway: {why}"));
+            }
+            if let Err(e) = task(self, live.uuid, &schedule.name, t).await {
+                live.console
+                    .emit(Event::Daemon(format!("schedule {}: {e}", schedule.name)));
+                if !t.continue_on_failure {
+                    return Some(e.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn close_cut_off(&self) {
+        for server in self.schedules.servers() {
+            for schedule in self.schedules.list(server) {
+                let Some(started_at) = schedule.running_since else {
+                    continue;
+                };
+                let run = Run {
+                    started_at,
+                    finished_at: crate::crash::now(),
+                    ok: false,
+                    skipped: false,
+                    error: Some(CUT_OFF.into()),
+                };
+                self.schedules.record(server, schedule.id, &run);
             }
         }
     }
 
-    pub fn start(self: Arc<Self>) {
-        tokio::spawn(async move {
-            let mut last: Option<(i32, u16, u8, u8)> = None;
-            loop {
-                let now = time::OffsetDateTime::now_utc();
-                let key = (now.year(), now.ordinal(), now.hour(), now.minute());
-                if last != Some(key) {
-                    if last.is_some() {
-                        self.tick(When::from(now)).await;
-                    }
-                    last = Some(key);
+    fn look(&self, now: i64) -> Vec<(Uuid, Uuid)> {
+        let checked = self.schedules.checked();
+        let found = span(checked, now);
+        if found.is_some() || checked.is_none_or(|at| at - now > CLOCK_WENT_BACK) {
+            self.schedules.set_checked(now);
+        }
+        let Some(found) = found else {
+            return Vec::new();
+        };
+        let mut due = Vec::new();
+        for server in self.schedules.servers() {
+            let Ok(live) = self.manager.get(server) else {
+                continue;
+            };
+            for schedule in self.schedules.list(server) {
+                if schedule.last_due(found.run.clone()).is_some() {
+                    due.push((server, schedule.id));
+                } else if !live.gate.suspended()
+                    && let Some(missed) = found.missed.clone()
+                    && let Some(minute) = schedule.last_due(missed)
+                {
+                    let at = u64::try_from(minute * 60).unwrap_or(0);
+                    let run = Run {
+                        started_at: at,
+                        finished_at: at,
+                        ok: false,
+                        skipped: true,
+                        error: Some(NODE_WAS_OFF.into()),
+                    };
+                    self.schedules.record(server, schedule.id, &run);
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        due
+    }
+
+    pub fn start(self: Arc<Self>) {
+        self.close_cut_off();
+        tokio::spawn(async move {
+            loop {
+                let now = i64::try_from(crate::crash::now() / 60).unwrap_or(0);
+                for (server, id) in self.look(now) {
+                    let runner = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        if let Err(e) = runner.run(server, id).await {
+                            warn!(%server, schedule = %id, error = %e, "schedule didn't run");
+                        }
+                    });
+                }
+                tokio::time::sleep(TICK).await;
             }
         });
     }
@@ -369,6 +580,215 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::testing::FakePanel;
+    use crate::runtime::Runtime;
+    use crate::store::Store;
+    use time::macros::datetime;
+
+    const FOUR: i64 = datetime!(2026-12-21 04:00 UTC).unix_timestamp() / 60;
+
+    struct Lab {
+        dir: tempfile::TempDir,
+        runner: Arc<Runner>,
+        server: Arc<Server>,
+    }
+
+    async fn lab() -> Lab {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("games")).unwrap();
+        let runtime = Runtime::connect("/nowhere/docker.sock").unwrap();
+        let manager = Manager::new(store, runtime, None);
+        let spec = serde_json::from_value(serde_json::json!({
+            "uuid": Uuid::new_v4(), "image": "a", "startup": "x"
+        }))
+        .unwrap();
+        let server = manager.create(spec).await.unwrap();
+        let runner = Arc::new(Runner {
+            schedules: Arc::new(Schedules::new(dir.path().join("schedules"))),
+            manager,
+            backups: Backups::new(dir.path().join("backups"), 1).unwrap(),
+            activity: None,
+        });
+        Lab {
+            dir,
+            runner,
+            server,
+        }
+    }
+
+    impl Lab {
+        fn add(&self, cron: &str, timezone: Option<&str>, files: &str) -> Uuid {
+            let schedule = serde_json::from_value(serde_json::json!({
+                "name": "clean", "cron": cron, "timezone": timezone,
+                "tasks": [{"action": "delete_files", "files": [files]}]
+            }))
+            .unwrap();
+            let schedules = &self.runner.schedules;
+            let id = schedules.put(self.server.uuid, schedule).unwrap().id;
+            schedules.change(self.server.uuid, id, |s| s.since = 0);
+            id
+        }
+
+        fn shown(&self, id: Uuid) -> Schedule {
+            let all = self.runner.schedules.list(self.server.uuid);
+            all.into_iter().find(|s| s.id == id).unwrap()
+        }
+
+        async fn reporting(&self) -> (FakePanel, Arc<Reporter>) {
+            let panel = FakePanel::start().await;
+            let dir = self.dir.path().join("reports");
+            let reporter = Arc::new(Reporter::open(dir, Some(panel.client())).unwrap());
+            self.runner.schedules.report_to(Arc::clone(&reporter));
+            (panel, reporter)
+        }
+    }
+
+    #[test]
+    fn short_breaks_are_caught_up_and_long_ones_are_missed() {
+        assert_eq!(span(None, 100), None);
+        assert_eq!(span(Some(100), 100), None);
+        assert_eq!(span(Some(101), 100), None);
+        assert_eq!(span(Some(100 + CLOCK_WENT_BACK + 1), 100), None);
+        let next = span(Some(99), 100).unwrap();
+        assert_eq!((next.run, next.missed), (100..=100, None));
+        let short = span(Some(85), 100).unwrap();
+        assert_eq!((short.run, short.missed), (86..=100, None));
+        let long = span(Some(50), 100).unwrap();
+        assert_eq!((long.run, long.missed), (86..=100, Some(51..=85)));
+        let ages = span(Some(0), 100_000).unwrap();
+        assert_eq!(ages.missed, Some(100_000 - LOOK_BACK..=99_985));
+    }
+
+    #[tokio::test]
+    async fn every_minute_is_looked_at_once_also_over_a_restart() {
+        let lab = lab().await;
+        let id = lab.add("0 4 * * *", None, "x");
+        let due = vec![(lab.server.uuid, id)];
+        let runner = &lab.runner;
+        assert!(runner.look(FOUR - 1).is_empty());
+        assert_eq!(runner.look(FOUR), due);
+        assert!(runner.look(FOUR).is_empty());
+        runner.schedules.set_checked(FOUR - 3);
+        assert_eq!(runner.look(FOUR + 5), due);
+        assert!(runner.look(FOUR - 2).is_empty());
+        assert!(runner.look(FOUR + 1).is_empty());
+        assert_eq!(runner.schedules.checked(), Some(FOUR + 5));
+        assert!(runner.look(FOUR - 24 * 60 - 1).is_empty());
+        assert_eq!(runner.look(FOUR - 24 * 60), due);
+    }
+
+    #[tokio::test]
+    async fn local_times_are_used() {
+        let lab = lab().await;
+        lab.add("30 9 * * *", Some("Asia/Kolkata"), "x");
+        assert!(lab.runner.look(FOUR - 1).is_empty());
+        assert_eq!(lab.runner.look(FOUR).len(), 1);
+        let bad = serde_json::json!({
+            "name": "x", "cron": "0 4 * * *", "timezone": "Mars/Olympus",
+            "tasks": [{"action": "command", "command": "x"}]
+        });
+        let bad = serde_json::from_value(bad).unwrap();
+        assert!(lab.runner.schedules.put(lab.server.uuid, bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_schedule_does_not_catch_up_on_its_past() {
+        let lab = lab().await;
+        let id = lab.add("* * * * *", None, "x");
+        let since = u64::try_from(FOUR * 60 + 30).unwrap();
+        let change = |s: &mut Schedule| s.since = since;
+        lab.runner.schedules.change(lab.server.uuid, id, change);
+        lab.runner.schedules.set_checked(FOUR - 5);
+        assert!(lab.runner.look(FOUR).is_empty());
+        assert_eq!(lab.runner.look(FOUR + 1).len(), 1);
+
+        let mut renamed = lab.shown(id);
+        renamed.name = "other".into();
+        renamed.since = 0;
+        let kept = lab.runner.schedules.put(lab.server.uuid, renamed.clone());
+        assert_eq!(kept.unwrap().since, since);
+        renamed.cron = "0 5 * * *".into();
+        let moved = lab.runner.schedules.put(lab.server.uuid, renamed).unwrap();
+        assert_ne!(moved.since, since);
+    }
+
+    #[tokio::test]
+    async fn a_run_deletes_files_and_is_reported() {
+        let lab = lab().await;
+        let (panel, reporter) = lab.reporting().await;
+        let id = lab.add("0 4 * * *", None, "logs/*.gz");
+        let uuid = lab.server.uuid;
+        let files = lab.runner.manager.store.files(&lab.server.spec()).unwrap();
+        files.write("logs/a.gz", b"x").unwrap();
+        files.write("logs/b.log", b"x").unwrap();
+        let run = lab.runner.run(uuid, id).await.unwrap();
+        assert!(run.ok, "{run:?}");
+        assert!(files.read("logs/a.gz").is_err());
+        assert!(files.read("logs/b.log").is_ok());
+        assert_eq!(lab.shown(id).last_run, Some(run));
+        assert_eq!(lab.shown(id).running_since, None);
+        assert!(!lab.runner.schedules.busy());
+        reporter.close().await;
+        let told = panel.taken("/api/daemon/schedules");
+        assert_eq!(told[0]["runs"][0]["schedule"], id.to_string());
+        assert_eq!(told[0]["runs"][0]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_suspended_server_is_left_alone_and_that_is_told_once() {
+        let lab = lab().await;
+        let (panel, reporter) = lab.reporting().await;
+        let id = lab.add("* * * * *", None, "a.txt");
+        let uuid = lab.server.uuid;
+        let files = lab.runner.manager.store.files(&lab.server.spec()).unwrap();
+        files.write("a.txt", b"x").unwrap();
+        lab.server.gate.set_suspended(true);
+        for _ in 0..3 {
+            let run = lab.runner.run(uuid, id).await.unwrap();
+            assert!(run.skipped && !run.ok);
+        }
+        assert!(files.read("a.txt").is_ok());
+        assert_eq!(lab.shown(id).last_run, None);
+        reporter.close().await;
+        let told = panel.taken("/api/daemon/schedules");
+        assert_eq!(told[0]["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(told[0]["runs"][0]["skipped"], true);
+    }
+
+    #[tokio::test]
+    async fn what_was_missed_or_cut_off_is_told() {
+        let lab = lab().await;
+        let (panel, reporter) = lab.reporting().await;
+        let missed = lab.add("0 4 * * *", None, "x");
+        let cut = lab.add("0 9 * * *", None, "x");
+        let uuid = lab.server.uuid;
+        let schedules = &lab.runner.schedules;
+        schedules.change(uuid, cut, |s| s.running_since = Some(77));
+        lab.runner.close_cut_off();
+        schedules.set_checked(FOUR - 10);
+        assert!(lab.runner.look(FOUR + 120).is_empty());
+        let last = lab.shown(cut).last_run.unwrap();
+        assert_eq!((last.started_at, last.ok), (77, false));
+        assert_eq!(lab.shown(cut).running_since, None);
+        assert_eq!(lab.shown(missed).last_run, None);
+        reporter.close().await;
+        let told = panel.taken("/api/daemon/schedules");
+        let runs = told[0]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1]["startedAt"], FOUR * 60);
+        assert_eq!(runs[1]["skipped"], true);
+    }
+
+    #[tokio::test]
+    async fn times_from_an_older_panel_stay_in_utc() {
+        let lab = lab().await;
+        let (_panel, reporter) = lab.reporting().await;
+        let before = lab.add("0 4 * * *", Some("Asia/Kolkata"), "x");
+        assert_eq!(lab.shown(before).timezone, None);
+        reporter.close().await;
+        let after = lab.add("0 4 * * *", Some("Asia/Kolkata"), "x");
+        assert_eq!(lab.shown(after).timezone.as_deref(), Some("Asia/Kolkata"));
+    }
 
     fn sample() -> Schedule {
         serde_json::from_value(serde_json::json!({
@@ -400,18 +820,9 @@ mod tests {
         slow.tasks[0].delay_secs = 5000;
         assert!(schedules.put(server, slow).is_err());
 
-        let when = When {
-            minute: 0,
-            hour: 4,
-            day: 20,
-            month: 12,
-            weekday: 0,
-        };
-        assert_eq!(schedules.due(server, when).len(), 1);
         let mut off = saved.clone();
         off.enabled = false;
         schedules.put(server, off).unwrap();
-        assert!(schedules.due(server, when).is_empty());
         assert_eq!(schedules.list(server).len(), 1);
 
         schedules.remove(server, saved.id).unwrap();
