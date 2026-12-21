@@ -1,7 +1,8 @@
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use flate2::read::MultiGzDecoder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
 
@@ -127,11 +128,24 @@ fn pack_with(volume: &Path, rules: &Gitignore, out: &Path) -> Result<Packed> {
     })
 }
 
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
 pub fn unpack(archive: &Path, volume: &Path) -> Result<usize> {
+    let mut file = File::open(archive)?;
+    let mut magic = [0u8; 2];
+    let gzip = file.read(&mut magic)? == 2 && magic == GZIP;
+    file.seek(SeekFrom::Start(0))?;
+    if gzip {
+        unpack_from(MultiGzDecoder::new(BufReader::new(file)), volume)
+    } else {
+        unpack_from(zstd::Decoder::new(file)?, volume)
+    }
+}
+
+pub fn unpack_from(reader: impl Read, volume: &Path) -> Result<usize> {
     std::fs::create_dir_all(volume)?;
     let root = std::fs::canonicalize(volume)?;
     let mut entries = 0;
-    let reader = zstd::Decoder::new(File::open(archive)?)?;
     let mut tar = tar::Archive::new(reader);
     tar.set_preserve_permissions(true);
     tar.set_overwrite(true);
@@ -226,6 +240,31 @@ mod tests {
 
         clear(&restored).unwrap();
         assert_eq!(std::fs::read_dir(&restored).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn backups_made_by_wings_unpack_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("wings.tar.gz");
+        let gz = flate2::write::GzEncoder::new(
+            File::create(&archive).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "world/level.dat", &b"level"[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let volume = dir.path().join("vol");
+        assert_eq!(unpack(&archive, &volume).unwrap(), 1);
+        assert_eq!(
+            std::fs::read(volume.join("world/level.dat")).unwrap(),
+            b"level"
+        );
     }
 
     #[test]

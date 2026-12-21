@@ -279,8 +279,8 @@ impl Remote {
         source: &Source,
         truncate: bool,
     ) -> Result<()> {
-        if source.sha256.len() != 64 {
-            return Err(Error::Invalid("the backup needs its sha256".into()));
+        if !source.sha256.is_empty() && source.sha256.len() != 64 {
+            return Err(Error::Invalid("that is not a sha256".into()));
         }
         std::fs::create_dir_all(self.work())?;
         let file = self.work().join(format!("{id}.restore.tar.zst"));
