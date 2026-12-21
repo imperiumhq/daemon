@@ -11,9 +11,10 @@ use uuid::Uuid;
 use crate::compose::Compose;
 use crate::request::{self, Request};
 use crate::run::{self, Stack};
-use crate::store::{Backup, State, Store, API_USER};
+use crate::store::{Backup, Phase, Plan, State, Status, Store, API_USER};
 use crate::{Config, BINARY, CONFIG, STATE_DIR};
 
+const SERVICE: &str = "imperium-updater.service";
 const REFUSAL_PAUSE: Duration = Duration::from_secs(3);
 
 fn root() -> anyhow::Result<()> {
@@ -43,10 +44,6 @@ fn publish(store: &Store, stack: &Compose, config: &Config) -> anyhow::Result<()
 
 pub fn setup() -> anyhow::Result<()> {
     root()?;
-    anyhow::ensure!(
-        daemon_selfupdate::verify::release_key().is_some(),
-        "this build carries no release key, so it can not check updates"
-    );
     Store::new(STATE_DIR).prepare(Some(API_USER))?;
     let (config, store, stack) = open()?;
     publish(&store, &stack, &config)?;
@@ -58,20 +55,33 @@ pub fn serve(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     root()?;
     let started = Instant::now();
     let store = Store::new(STATE_DIR);
-    let asked = request::take(&store.inbox()).unwrap_or_else(|e| {
+    let asked = request::take(&store.inbox(), &store.taken()).unwrap_or_else(|e| {
         println!("ignored a request: {e}");
         None
     });
     let ended = answer(rt, asked.as_ref());
-    if let (Err(e), Some(asked)) = (&ended, &asked) {
-        if store.status().is_none_or(|s| s.state != State::Running) {
-            run::refuse(&store, asked.id, "", &asked.version, e.to_string())?;
-        }
-    }
     if let Some(rest) = REFUSAL_PAUSE.checked_sub(started.elapsed()) {
         std::thread::sleep(rest);
     }
-    ended
+    let Err(e) = ended else {
+        return Ok(());
+    };
+    if store.unfinished() {
+        return Err(e);
+    }
+    println!("{e}");
+    if let Some(asked) = &asked {
+        run::refuse(&store, asked.id, "", &asked.version, e.to_string())?;
+    }
+    Ok(())
+}
+
+fn tell(done: &Status) {
+    println!(
+        "{:?}: {}",
+        done.state,
+        done.message.as_deref().unwrap_or("no problems")
+    );
 }
 
 fn answer(rt: &tokio::runtime::Runtime, asked: Option<&Request>) -> anyhow::Result<()> {
@@ -79,37 +89,34 @@ fn answer(rt: &tokio::runtime::Runtime, asked: Option<&Request>) -> anyhow::Resu
     let _lock = store.lock()?;
 
     if let Some(done) = run::recover(&stack, &store)? {
-        println!("finished an interrupted update: {:?}", done.state);
-        publish(&store, &stack, &config)?;
+        println!("finished what was interrupted");
+        tell(&done);
     }
-    let Some(asked) = asked else {
-        return Ok(());
-    };
-    println!("asked to update to {}", asked.version);
-
-    let index = rt
-        .block_on(index::fetch(BuildInfo::current().version))
-        .map_err(|e| anyhow::anyhow!("the release list could not be checked: {e}"))?;
-    store.fresh(index.issued_at)?;
-    let done = run::update(
-        &stack,
-        &store,
-        &index,
-        asked.id,
-        &asked.version,
-        config.layout,
-    )?;
-    println!(
-        "{:?}: {}",
-        done.state,
-        done.message.as_deref().unwrap_or("no problems")
-    );
-    if done.state == State::Done {
-        if let Err(e) = rt.block_on(refresh(&index, &asked.version)) {
-            println!("the updater itself was not updated: {e}");
+    if let Some(asked) = asked {
+        println!("asked to update to {}", asked.version);
+        let index = rt
+            .block_on(index::fetch(BuildInfo::current().version))
+            .map_err(|e| anyhow::anyhow!("the release list could not be checked: {e}"))?;
+        store.fresh(index.issued_at)?;
+        let done = run::update(
+            &stack,
+            &store,
+            &index,
+            asked.id,
+            &asked.version,
+            config.layout,
+        )?;
+        tell(&done);
+        if done.state == State::Done {
+            if let Err(e) = rt.block_on(refresh(&index, &asked.version)) {
+                println!("the updater itself was not updated: {e}");
+            }
         }
     }
-    publish(&store, &stack, &config)
+    if let Err(e) = publish(&store, &stack, &config) {
+        println!("the panel could not be told about this machine: {e}");
+    }
+    Ok(())
 }
 
 async fn refresh(index: &Index, version: &str) -> anyhow::Result<()> {
@@ -123,7 +130,13 @@ async fn refresh(index: &Index, version: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("{version} has no build for this machine"))?;
     let bytes =
         daemon_selfupdate::install::fetch_verified(current, &candidate, release_host).await?;
-    daemon_selfupdate::install::swap(Path::new(BINARY), &bytes, version)?;
+    daemon_selfupdate::install::swap(
+        Path::new(BINARY),
+        &bytes,
+        version,
+        &[vec!["updater".into(), "status".into()]],
+        || Ok(()),
+    )?;
     Ok(())
 }
 
@@ -143,35 +156,54 @@ fn date(at: i64) -> String {
 
 fn describe(b: &Backup) -> String {
     format!(
-        "{}  {}  {} MB  version {}",
+        "{}  {}  {} MB  version {}{}",
         b.id,
         date(b.at),
         b.bytes >> 20,
-        b.from
+        b.from,
+        match (b.before_update(), &b.extra) {
+            (false, _) => ", saved before a restore",
+            (true, None) => "",
+            (true, Some(extra)) if extra.is_empty() => "",
+            (true, Some(_)) => ", already changed by a newer version",
+        }
     )
+}
+
+fn show(what: &str, s: Status) {
+    println!(
+        "{what}: {} to {}, {:?}, {}{}",
+        s.from,
+        s.to,
+        s.state,
+        date(s.started_at),
+        s.message
+            .map(|m| format!("\n           {m}"))
+            .unwrap_or_default()
+    );
 }
 
 pub fn status() -> anyhow::Result<()> {
     let (_, store, stack) = open()?;
     println!("installed: {}", stack.installed()?);
-    match store.status() {
-        Some(s) => println!(
-            "last run:  {} to {}, {:?}, {}{}",
-            s.from,
-            s.to,
-            s.state,
-            date(s.started_at),
-            s.message
-                .map(|m| format!("\n           {m}"))
-                .unwrap_or_default()
-        ),
-        None => println!("last run:  none"),
+    match (store.last_real_run(), store.status()) {
+        (Some(real), Some(latest)) if latest.id != real.id => {
+            show("last run ", real);
+            show("refused  ", latest);
+        }
+        (real, latest) => match latest.or(real) {
+            Some(s) => show("last run ", s),
+            None => println!("last run : none"),
+        },
+    }
+    if let Some(plan) = store.plan() {
+        println!("restoring: {:?}", plan.phase);
     }
     let backups = store.list_backups();
     if backups.is_empty() {
-        println!("backups:   none");
+        println!("backups  : none");
     } else {
-        println!("backups:");
+        println!("backups  :");
         for b in &backups {
             println!("  {}", describe(b));
         }
@@ -179,13 +211,31 @@ pub fn status() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn restore(id: Option<Uuid>) -> anyhow::Result<()> {
+pub fn retry() -> anyhow::Result<()> {
+    root()?;
+    Store::new(STATE_DIR).clear_tries()?;
+    println!("versions that failed here can be tried again from the panel");
+    Ok(())
+}
+
+pub fn repair() -> anyhow::Result<()> {
     let (config, store, stack) = open()?;
     let _lock = store.lock()?;
-    let backups = store.list_backups();
+    let version = run::repair(&stack, &store)?;
+    publish(&store, &stack, &config)?;
+    println!("the panel runs {version}");
+    Ok(())
+}
+
+pub fn restore(id: Option<Uuid>) -> anyhow::Result<()> {
+    let (_, store, stack) = open()?;
+    anyhow::ensure!(
+        !store.unfinished(),
+        "an update or restore is not finished yet. See: imperium-updater status"
+    );
     let backup = match id {
-        Some(id) => backups.iter().find(|b| b.id == id),
-        None => backups.iter().find(|b| b.from != b.to),
+        Some(id) => store.list_backups().into_iter().find(|b| b.id == id),
+        None => store.best_to_restore(),
     }
     .ok_or_else(|| anyhow::anyhow!("there is no such backup. See: imperium-updater status"))?;
 
@@ -200,7 +250,14 @@ pub fn restore(id: Option<Uuid>) -> anyhow::Result<()> {
         "Game servers and their files are not touched. The panel goes back to {}.",
         backup.from
     );
-    println!("The database as it is now is saved first, next to the other backups.\n");
+    println!("The database as it is now is saved first, next to the other backups.");
+    if backup.before_update() && !backup.clean() {
+        println!(
+            "\nThis backup may already hold database changes from a newer version than {}. There is no untouched one.",
+            backup.from
+        );
+    }
+    println!();
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
         "a person has to confirm this in a terminal"
@@ -211,11 +268,35 @@ pub fn restore(id: Option<Uuid>) -> anyhow::Result<()> {
     std::io::stdin().lock().read_line(&mut typed)?;
     anyhow::ensure!(typed.trim() == "restore", "nothing was changed");
 
-    let done = run::restore(&stack, &store, backup)?;
-    publish(&store, &stack, &config)?;
-    match done.state {
-        State::Restored => println!("\nDone. The panel runs {} again.", done.from),
-        _ => anyhow::bail!("{}", done.message.unwrap_or_default()),
+    {
+        let _lock = store.lock()?;
+        store.save_plan(&Plan {
+            backup: backup.id,
+            safety: None,
+            current: stack.installed()?,
+            phase: Phase::Asked,
+            started_at: crate::now(),
+            why: None,
+        })?;
     }
+    println!("Restoring. It goes on by itself if this window closes.");
+    for _ in 0..5 {
+        let started = std::process::Command::new("systemctl")
+            .args(["start", SERVICE])
+            .status()?;
+        if store.plan().is_none() {
+            break;
+        }
+        anyhow::ensure!(
+            started.success(),
+            "it is not done yet and is tried again every minute. See: journalctl -u {SERVICE}"
+        );
+    }
+    let outcome = store
+        .outcome()
+        .filter(|_| store.plan().is_none())
+        .ok_or_else(|| anyhow::anyhow!("it is not done yet. See: journalctl -u {SERVICE}"))?;
+    anyhow::ensure!(outcome.ok, "{}", outcome.message);
+    println!("{}", outcome.message);
     Ok(())
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const KEEP: usize = 64 * 1024;
 
-fn collect(mut from: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+fn collect(mut from: impl Read + Send + 'static, keep: usize) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -15,7 +15,7 @@ fn collect(mut from: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
             if n == 0 {
                 break;
             }
-            let room = KEEP - kept.len();
+            let room = keep - kept.len();
             kept.extend_from_slice(&chunk[..n.min(room)]);
         }
         kept
@@ -64,8 +64,8 @@ pub fn output(what: &str, command: &mut Command, timeout: Duration) -> anyhow::R
         .process_group(0)
         .spawn()
         .map_err(|e| anyhow::anyhow!("{what} could not start: {e}"))?;
-    let out = collect(child.stdout.take().expect("piped"));
-    let err = collect(child.stderr.take().expect("piped"));
+    let out = collect(child.stdout.take().expect("piped"), KEEP);
+    let err = collect(child.stderr.take().expect("piped"), KEEP);
     let ok = wait(&mut child, timeout);
     let out = out.join().unwrap_or_default();
     finish(what, ok, err)?;
@@ -94,7 +94,7 @@ pub fn to_file(
         .spawn()
         .map_err(|e| anyhow::anyhow!("{what} could not start: {e}"))?;
     let from = child.stdout.take().expect("piped");
-    let err = collect(child.stderr.take().expect("piped"));
+    let err = collect(child.stderr.take().expect("piped"), KEEP);
     let copy = std::thread::spawn(move || -> std::io::Result<u64> {
         let mut from = from.take(limit.saturating_add(1));
         let bytes = std::io::copy(&mut from, &mut file)?;
@@ -119,18 +119,22 @@ pub fn from_file(
     what: &str,
     command: &mut Command,
     path: &Path,
+    keep: usize,
     timeout: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let mut child = command
         .stdin(Stdio::from(std::fs::File::open(path)?))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| anyhow::anyhow!("{what} could not start: {e}"))?;
-    let err = collect(child.stderr.take().expect("piped"));
+    let out = collect(child.stdout.take().expect("piped"), keep);
+    let err = collect(child.stderr.take().expect("piped"), KEEP);
     let ok = wait(&mut child, timeout);
-    finish(what, ok, err)
+    let out = out.join().unwrap_or_default();
+    finish(what, ok, err)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
@@ -188,6 +192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("in");
         std::fs::write(&path, "ok").unwrap();
-        from_file("read", &mut sh("test \"$(cat)\" = ok"), &path, SOON).unwrap();
+        let got = from_file("read", &mut sh("cat; echo more"), &path, 4, SOON).unwrap();
+        assert_eq!(got, "okmo");
     }
 }

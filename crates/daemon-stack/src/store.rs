@@ -12,6 +12,9 @@ use crate::PROTOCOL;
 
 pub const API_USER: u32 = 10001;
 pub const KEEP_BACKUPS: usize = 3;
+pub const TRIES_PER_VERSION: usize = 2;
+pub const FAILURES_PER_DAY: usize = 3;
+const DAY: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -44,10 +47,58 @@ pub struct Passed {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Backup {
     pub id: Uuid,
+    pub run: Uuid,
     pub at: i64,
     pub bytes: u64,
     pub from: String,
     pub to: String,
+    #[serde(default)]
+    pub migrations: Vec<String>,
+    #[serde(default)]
+    pub extra: Option<Vec<String>>,
+}
+
+impl Backup {
+    pub fn clean(&self) -> bool {
+        self.extra.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    pub fn before_update(&self) -> bool {
+        self.from != self.to
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Asked,
+    Saving,
+    Loading,
+    Undoing,
+    Starting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Plan {
+    pub backup: Uuid,
+    pub safety: Option<Uuid>,
+    pub current: String,
+    pub phase: Phase,
+    pub started_at: i64,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Try {
+    version: String,
+    at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,11 +130,6 @@ pub struct Helper {
     pub layout: u32,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Seen {
-    issued_at: i64,
-}
-
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -107,6 +153,10 @@ impl Store {
         self.root.join("inbox")
     }
 
+    pub fn taken(&self) -> PathBuf {
+        self.root.join("taken")
+    }
+
     pub fn backups(&self) -> PathBuf {
         self.root.join("backups")
     }
@@ -119,6 +169,7 @@ impl Store {
         for (dir, mode) in [
             (self.root.clone(), 0o700),
             (self.inbox(), 0o700),
+            (self.taken(), 0o700),
             (self.backups(), 0o700),
             (self.status_dir(), 0o755),
         ] {
@@ -145,7 +196,71 @@ impl Store {
     }
 
     pub fn save_status(&self, status: &Status) -> anyhow::Result<()> {
+        if status.finished_at.is_some() && status.step > Step::Check {
+            let _ = write(&self.root.join("last.json"), status, 0o600);
+        }
         write(&self.status_dir().join("status.json"), status, 0o644)
+    }
+
+    pub fn last_real_run(&self) -> Option<Status> {
+        read(&self.root.join("last.json"))
+    }
+
+    pub fn plan(&self) -> Option<Plan> {
+        read(&self.root.join("restore.json"))
+    }
+
+    pub fn save_plan(&self, plan: &Plan) -> anyhow::Result<()> {
+        write(&self.root.join("restore.json"), plan, 0o600)
+    }
+
+    pub fn end_plan(&self, outcome: &Outcome) {
+        let _ = write(&self.root.join("restore-result.json"), outcome, 0o600);
+        let _ = std::fs::remove_file(self.root.join("restore.json"));
+    }
+
+    pub fn outcome(&self) -> Option<Outcome> {
+        read(&self.root.join("restore-result.json"))
+    }
+
+    pub fn unfinished(&self) -> bool {
+        self.plan().is_some() || self.status().is_some_and(|s| s.state == State::Running)
+    }
+
+    fn tries(&self) -> Vec<Try> {
+        read(&self.root.join("tries.json")).unwrap_or_default()
+    }
+
+    pub fn may_try(&self, version: &str, now: i64) -> anyhow::Result<()> {
+        let tries = self.tries();
+        anyhow::ensure!(
+            tries.iter().filter(|t| t.version == version).count() < TRIES_PER_VERSION,
+            "{version} has failed here {TRIES_PER_VERSION} times, so it is not tried again. To allow it, run on the machine: sudo imperium-updater retry"
+        );
+        anyhow::ensure!(
+            tries.iter().filter(|t| t.at > now - DAY).count() < FAILURES_PER_DAY,
+            "updates have failed here {FAILURES_PER_DAY} times in a day. Wait until tomorrow, or run on the machine: sudo imperium-updater retry"
+        );
+        Ok(())
+    }
+
+    pub fn add_try(&self, version: &str, now: i64) -> anyhow::Result<()> {
+        let mut tries = self.tries();
+        tries.push(Try {
+            version: version.into(),
+            at: now,
+        });
+        write(&self.root.join("tries.json"), &tries, 0o600)
+    }
+
+    pub fn it_worked(&self, version: &str) {
+        let mut tries = self.tries();
+        tries.retain(|t| t.version != version);
+        let _ = write(&self.root.join("tries.json"), &tries, 0o600);
+    }
+
+    pub fn clear_tries(&self) -> anyhow::Result<()> {
+        write(&self.root.join("tries.json"), &Vec::<Try>::new(), 0o600)
     }
 
     pub fn save_helper(
@@ -166,13 +281,10 @@ impl Store {
     }
 
     pub fn fresh(&self, issued_at: i64) -> anyhow::Result<()> {
-        let path = self.root.join("seen.json");
-        let seen: Seen = read(&path).unwrap_or_default();
-        anyhow::ensure!(
-            issued_at >= seen.issued_at,
-            "the release list that was downloaded is older than one seen before, so it was not used"
-        );
-        write(&path, &Seen { issued_at }, 0o600)
+        Ok(daemon_selfupdate::index::not_older_than_seen(
+            &self.root.join("seen.json"),
+            issued_at,
+        )?)
     }
 
     pub fn dump_path(&self, id: Uuid) -> PathBuf {
@@ -185,20 +297,6 @@ impl Store {
             backup,
             0o600,
         )
-    }
-
-    pub fn save_migrations(&self, id: Uuid, names: &[String]) -> anyhow::Result<()> {
-        write(
-            &self.root.join("migrations.json"),
-            &(id, names.to_vec()),
-            0o600,
-        )
-    }
-
-    pub fn migrations_before(&self, id: Uuid) -> Option<Vec<String>> {
-        read::<(Uuid, Vec<String>)>(&self.root.join("migrations.json"))
-            .filter(|(of, _)| *of == id)
-            .map(|(_, names)| names)
     }
 
     pub fn list_backups(&self) -> Vec<Backup> {
@@ -228,12 +326,51 @@ impl Store {
         }
     }
 
+    pub fn clean_backup_of(&self, version: &str) -> Option<Backup> {
+        self.list_backups()
+            .into_iter()
+            .find(|b| b.before_update() && b.from == version && b.clean())
+    }
+
+    pub fn best_to_restore(&self) -> Option<Backup> {
+        let all = self.list_backups();
+        let mut before = all.iter().filter(|b| b.before_update());
+        before
+            .clone()
+            .find(|b| b.clean())
+            .or_else(|| before.next())
+            .cloned()
+    }
+
     pub fn prune_backups(&self) {
-        for old in self.list_backups().into_iter().skip(KEEP_BACKUPS) {
+        let all = self.list_backups();
+        let keep = worth_keeping(&all);
+        for old in all.iter().filter(|b| !keep.contains(&b.id)) {
             let _ = std::fs::remove_file(self.dump_path(old.id));
             let _ = std::fs::remove_file(self.backups().join(format!("{}.json", old.id)));
         }
     }
+}
+
+fn worth_keeping(newest_first: &[Backup]) -> Vec<Uuid> {
+    let mut keep: Vec<Uuid> = newest_first
+        .iter()
+        .take(KEEP_BACKUPS)
+        .map(|b| b.id)
+        .collect();
+    let mut versions: Vec<&str> = Vec::new();
+    for b in newest_first.iter().filter(|b| b.before_update()) {
+        if !versions.contains(&b.from.as_str()) {
+            versions.push(&b.from);
+        }
+    }
+    for version in versions.into_iter().take(2) {
+        let of = || newest_first.iter().rev().filter(|b| b.from == version);
+        if let Some(b) = of().find(|b| b.clean()).or_else(|| of().next()) {
+            keep.push(b.id);
+        }
+    }
+    keep
 }
 
 #[cfg(test)]
@@ -250,10 +387,13 @@ mod tests {
     fn backup(at: i64) -> Backup {
         Backup {
             id: Uuid::new_v4(),
+            run: Uuid::new_v4(),
             at,
             bytes: 1,
             from: "1.0.0".into(),
             to: "1.1.0".into(),
+            migrations: Vec::new(),
+            extra: Some(Vec::new()),
         }
     }
 
@@ -267,18 +407,96 @@ mod tests {
         assert!(store.fresh(100).is_err());
     }
 
+    fn keep(store: &Store, b: Backup) -> Uuid {
+        std::fs::write(store.dump_path(b.id), "x").unwrap();
+        store.save_backup(&b).unwrap();
+        b.id
+    }
+
+    fn dirty(at: i64) -> Backup {
+        Backup {
+            extra: Some(vec!["0099_new.sql".into()]),
+            ..backup(at)
+        }
+    }
+
     #[test]
-    fn only_the_newest_backups_stay() {
+    fn the_first_backup_of_a_version_outlives_later_ones() {
         let (_dir, store) = store();
-        for at in 1..=5 {
-            let b = backup(at);
-            std::fs::write(store.dump_path(b.id), "x").unwrap();
-            store.save_backup(&b).unwrap();
+        let first = keep(&store, backup(1));
+        for at in 2..=6 {
+            keep(&store, dirty(at));
         }
         store.save_backup(&backup(9)).unwrap();
         store.prune_backups();
         let left: Vec<_> = store.list_backups().iter().map(|b| b.at).collect();
-        assert_eq!(left, [5, 4, 3]);
+        assert_eq!(left, [6, 5, 4, 1]);
+        assert_eq!(store.best_to_restore().unwrap().id, first);
+        assert_eq!(store.clean_backup_of("1.0.0").unwrap().id, first);
+        assert!(store.clean_backup_of("1.1.0").is_none());
+    }
+
+    #[test]
+    fn a_clean_backup_wins_over_the_oldest_and_unknown_is_not_clean() {
+        let (_dir, store) = store();
+        keep(
+            &store,
+            Backup {
+                extra: None,
+                ..backup(1)
+            },
+        );
+        assert!(!store.best_to_restore().unwrap().clean());
+        let clean = keep(&store, backup(2));
+        for at in 3..=6 {
+            keep(&store, dirty(at));
+        }
+        store.prune_backups();
+        assert_eq!(store.best_to_restore().unwrap().id, clean);
+    }
+
+    #[test]
+    fn a_version_that_keeps_failing_is_left_alone_until_someone_says_so() {
+        let (_dir, store) = store();
+        let now = 1_000_000;
+        store.may_try("1.1.0", now).unwrap();
+        store.add_try("1.1.0", now).unwrap();
+        store.may_try("1.1.0", now).unwrap();
+        store.add_try("1.1.0", now).unwrap();
+        assert!(store.may_try("1.1.0", now + 10 * DAY).is_err());
+        store.may_try("1.2.0", now).unwrap();
+        store.add_try("1.2.0", now).unwrap();
+        assert!(store.may_try("1.3.0", now).is_err());
+        store.may_try("1.3.0", now + DAY + 1).unwrap();
+        store.it_worked("1.2.0");
+        store.may_try("1.3.0", now).unwrap();
+        store.clear_tries().unwrap();
+        store.may_try("1.1.0", now).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_does_not_hide_the_last_real_run() {
+        let (_dir, store) = store();
+        let status = |state, step| Status {
+            id: Uuid::new_v4(),
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            state,
+            step,
+            steps: Vec::new(),
+            message: None,
+            migrations: Vec::new(),
+            backup: None,
+            started_at: 1,
+            finished_at: Some(2),
+        };
+        let real = status(State::RolledBack, Step::Rollback);
+        store.save_status(&real).unwrap();
+        store
+            .save_status(&status(State::Failed, Step::Check))
+            .unwrap();
+        assert_eq!(store.last_real_run().unwrap(), real);
+        assert_eq!(store.status().unwrap().state, State::Failed);
     }
 
     #[test]

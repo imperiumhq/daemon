@@ -9,6 +9,8 @@ pub enum UpdaterCommand {
     Setup,
     Serve,
     Status,
+    Retry,
+    Repair,
     Restore { backup: Option<uuid::Uuid> },
 }
 
@@ -17,6 +19,8 @@ pub fn run(command: UpdaterCommand) -> anyhow::Result<()> {
         UpdaterCommand::Setup => service::setup(),
         UpdaterCommand::Serve => service::serve(&super::runtime()?),
         UpdaterCommand::Status => service::status(),
+        UpdaterCommand::Retry => service::retry(),
+        UpdaterCommand::Repair => service::repair(),
         UpdaterCommand::Restore { backup } => service::restore(backup),
     }
 }
@@ -28,7 +32,7 @@ pub fn args(given: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         .and_then(|a| Path::new(a).file_name())
         .is_some_and(|n| n == "imperium-updater");
     let own = args.get(1).is_some_and(|a| {
-        ["setup", "serve", "status", "restore"]
+        ["setup", "serve", "status", "retry", "repair", "restore"]
             .iter()
             .any(|c| a == c)
     });

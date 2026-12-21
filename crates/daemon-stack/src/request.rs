@@ -16,18 +16,29 @@ pub struct Request {
     pub version: String,
 }
 
-pub fn take(inbox: &Path) -> anyhow::Result<Option<Request>> {
+pub fn take(inbox: &Path, taken: &Path) -> anyhow::Result<Option<Request>> {
     let path = inbox.join(FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    if std::fs::symlink_metadata(&path).is_err() {
         return Ok(None);
-    };
-    let read = read(&path);
-    if meta.is_dir() {
-        std::fs::remove_dir_all(&path)?;
-    } else {
-        std::fs::remove_file(&path)?;
     }
-    read.map(Some)
+    let private = taken.join(Uuid::new_v4().to_string());
+    std::fs::rename(&path, &private)?;
+    let request = read(&private);
+    clear(taken);
+    request.map(Some)
+}
+
+fn clear(taken: &Path) {
+    for path in std::fs::read_dir(taken)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+    {
+        if std::fs::remove_file(&path).is_err() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn read(path: &Path) -> anyhow::Result<Request> {
@@ -66,9 +77,12 @@ mod tests {
     #[test]
     fn a_plain_request_is_read_once() {
         let dir = tempfile::tempdir().unwrap();
+        let taken = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), GOOD).unwrap();
-        assert_eq!(take(dir.path()).unwrap().unwrap().version, "0.6.0-beta.1");
-        assert!(take(dir.path()).unwrap().is_none());
+        let first = take(dir.path(), taken.path()).unwrap().unwrap();
+        assert_eq!(first.version, "0.6.0-beta.1");
+        assert!(take(dir.path(), taken.path()).unwrap().is_none());
+        assert_eq!(std::fs::read_dir(taken.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -90,27 +104,48 @@ mod tests {
     #[test]
     fn links_folders_pipes_and_long_files_are_refused_and_cleared() {
         let dir = tempfile::tempdir().unwrap();
+        let taken = tempfile::tempdir().unwrap();
+        let taken = taken.path();
         let path = dir.path().join(FILE);
         let secret = dir.path().join("secret");
         std::fs::write(&secret, GOOD).unwrap();
 
         std::os::unix::fs::symlink(&secret, &path).unwrap();
-        assert!(take(dir.path()).is_err());
+        assert!(take(dir.path(), taken).is_err());
         assert!(secret.exists());
 
         std::fs::hard_link(&secret, &path).unwrap();
-        assert!(take(dir.path()).is_err());
+        assert!(take(dir.path(), taken).is_err());
         assert!(secret.exists());
 
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("x"), "x").unwrap();
-        assert!(take(dir.path()).is_err());
+        assert!(take(dir.path(), taken).is_err());
 
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        assert!(take(dir.path()).is_err());
+        assert!(take(dir.path(), taken).is_err());
 
         std::fs::write(&path, vec![b' '; 5000]).unwrap();
-        assert!(take(dir.path()).is_err());
+        assert!(take(dir.path(), taken).is_err());
         assert!(std::fs::symlink_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn a_folder_that_can_not_be_deleted_still_leaves_the_inbox() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let taken = tempfile::tempdir().unwrap();
+        let stuck = dir.path().join(FILE).join("inner");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("x"), "x").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(take(dir.path(), taken.path()).is_err());
+        assert!(!dir.path().join(FILE).exists());
+        for left in std::fs::read_dir(taken.path()).unwrap().flatten() {
+            let inner = left.path().join("inner");
+            let _ = std::fs::set_permissions(inner, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::write(dir.path().join(FILE), GOOD).unwrap();
+        assert!(take(dir.path(), taken.path()).unwrap().is_some());
     }
 }

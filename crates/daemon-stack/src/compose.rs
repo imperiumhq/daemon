@@ -11,12 +11,61 @@ const QUICK: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(30 * 60);
 const DATABASE: &str = "imperium";
 const TOO_MANY_RESTARTS: u64 = 5;
+const LISTING: usize = 16 * 1024 * 1024;
+const WAY_BACK: &str = ".env.before-update";
 
 pub struct Compose {
     dir: PathBuf,
     plugin: bool,
     registry: String,
     backups: PathBuf,
+    secrets: Vec<String>,
+}
+
+pub fn secrets_in(env: &str) -> Vec<String> {
+    env.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| {
+            let k = k.to_ascii_uppercase();
+            ["KEY", "PASS", "SECRET", "TOKEN", "DSN", "URL"]
+                .iter()
+                .any(|w| k.contains(w))
+        })
+        .map(|(_, v)| v.trim().trim_matches(['"', '\'']).to_string())
+        .filter(|v| v.len() >= 6 && !v.starts_with("http"))
+        .collect()
+}
+
+pub fn without_secrets(message: String, secrets: &[String]) -> String {
+    let tells = message.contains(".env")
+        || message.contains("variable")
+        || secrets.iter().any(|s| message.contains(s.as_str()));
+    if tells {
+        "Docker Compose could not read the settings in .env or compose.yml. Run on the machine to see why: cd /opt/imperium && sudo docker compose config --quiet".into()
+    } else {
+        message
+    }
+}
+
+pub fn plugin_owners(listing: &str) -> Vec<String> {
+    let mut owners: Vec<String> = listing
+        .lines()
+        .filter(|l| !l.starts_with(';'))
+        .filter_map(|l| l.split_whitespace().last())
+        .filter(|o| {
+            o.strip_prefix("plugin_").is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.len() <= 56
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+        .map(String::from)
+        .collect();
+    owners.sort();
+    owners.dedup();
+    owners
 }
 
 fn tool(program: &str) -> Command {
@@ -95,7 +144,53 @@ impl Compose {
             plugin,
             registry,
             backups,
+            secrets: secrets_in(&text),
         })
+    }
+
+    fn told(&self, e: anyhow::Error) -> anyhow::Error {
+        let said = e.to_string();
+        let shown = without_secrets(said.clone(), &self.secrets);
+        if shown != said {
+            println!("Docker Compose failed; its message was kept out of the panel");
+        }
+        anyhow::Error::msg(shown)
+    }
+
+    fn run(&self, what: &str, command: &mut Command, timeout: Duration) -> anyhow::Result<String> {
+        command::output(what, command, timeout).map_err(|e| self.told(e))
+    }
+
+    fn admin_query(&self, what: &str, sql: &str) -> anyhow::Result<String> {
+        self.run(
+            what,
+            &mut self.postgres(&["psql", "-U", "postgres", "-d", "postgres", "-tAc", sql]),
+            QUICK,
+        )
+    }
+
+    fn make_plugin_roles(&self, dump: &Path) -> anyhow::Result<()> {
+        let listing = command::from_file(
+            "reading the backup",
+            &mut self.postgres(&["pg_restore", "-l"]),
+            dump,
+            LISTING,
+            LONG,
+        )
+        .map_err(|e| self.told(e))?;
+        for owner in plugin_owners(&listing) {
+            let there = self.admin_query(
+                "looking up a plugin's database user",
+                &format!("select 1 from pg_roles where rolname = '{owner}'"),
+            )?;
+            if there.trim().is_empty() {
+                self.admin_query(
+                    "making a plugin's database user",
+                    &format!("create role \"{owner}\" nologin"),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn compose(&self) -> Command {
@@ -117,7 +212,7 @@ impl Compose {
     }
 
     fn query(&self, what: &str, sql: &str) -> anyhow::Result<String> {
-        command::output(
+        self.run(
             what,
             &mut self.postgres(&["psql", "-U", "postgres", "-d", DATABASE, "-tAc", sql]),
             QUICK,
@@ -144,7 +239,7 @@ impl Compose {
     }
 
     fn look(&self, service: &str) -> anyhow::Result<Option<Seen>> {
-        let id = command::output(
+        let id = self.run(
             "finding the container",
             self.compose().args(["ps", "-a", "-q", service]),
             QUICK,
@@ -168,7 +263,7 @@ impl Compose {
     fn wait_for_database(&self) -> anyhow::Result<()> {
         let until = Instant::now() + QUICK;
         loop {
-            let ready = command::output(
+            let ready = self.run(
                 "the database",
                 &mut self.postgres(&["pg_isready", "-U", "postgres", "-d", "postgres"]),
                 QUICK,
@@ -196,7 +291,7 @@ impl Stack for Compose {
     }
 
     fn services(&self) -> anyhow::Result<Vec<String>> {
-        let text = command::output(
+        let text = self.run(
             "reading the compose file",
             self.compose().args(["config", "--services"]),
             QUICK,
@@ -217,13 +312,18 @@ impl Stack for Compose {
         free(&self.backups)
     }
 
-    fn database_bytes(&self) -> anyhow::Result<u64> {
-        let text = self.query(
+    fn database_bytes(&self) -> anyhow::Result<Option<u64>> {
+        self.wait_for_database()?;
+        let text = self.admin_query(
             "measuring the database",
-            "select pg_database_size(current_database())",
+            "select pg_database_size(oid) from pg_database where datname = 'imperium'",
         )?;
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
         text.trim()
             .parse()
+            .map(Some)
             .map_err(|_| anyhow::anyhow!("the database did not say how big it is"))
     }
 
@@ -233,6 +333,29 @@ impl Stack for Compose {
             "select name from schema_migrations order by name",
         )
         .map(|t| migration_names(&t))
+    }
+
+    fn shipped(&self, version: &str) -> anyhow::Result<Vec<String>> {
+        let text = command::output(
+            "reading which database changes a version has",
+            tool("docker").args([
+                "run",
+                "--rm",
+                "--pull",
+                "never",
+                "--network",
+                "none",
+                "--read-only",
+                "--entrypoint",
+                "ls",
+                &self.name("api", version),
+                "db/migrations",
+            ]),
+            QUICK,
+        )?;
+        let names = migration_names(&text);
+        anyhow::ensure!(!names.is_empty(), "{version} lists no database changes");
+        Ok(names)
     }
 
     fn pull(&self, image: &str, digest: &str, version: &str) -> anyhow::Result<()> {
@@ -259,7 +382,7 @@ impl Stack for Compose {
     }
 
     fn stop(&self, services: &[String]) -> anyhow::Result<()> {
-        command::output(
+        self.run(
             "stopping the API",
             self.compose().arg("stop").args(services),
             QUICK,
@@ -275,10 +398,13 @@ impl Stack for Compose {
             limit,
             LONG,
         )
+        .map_err(|e| self.told(e))
     }
 
     fn load(&self, from: &Path) -> anyhow::Result<()> {
-        command::output(
+        self.wait_for_database()?;
+        self.make_plugin_roles(from)?;
+        self.run(
             "removing the old database",
             &mut self.postgres(&[
                 "dropdb",
@@ -290,7 +416,7 @@ impl Stack for Compose {
             ]),
             QUICK,
         )?;
-        command::output(
+        self.run(
             "making an empty database",
             &mut self.postgres(&["createdb", "-U", "postgres", DATABASE]),
             QUICK,
@@ -303,33 +429,56 @@ impl Stack for Compose {
                 "postgres",
                 "-d",
                 DATABASE,
-                "--no-owner",
                 "--exit-on-error",
                 "--single-transaction",
             ]),
             from,
+            0,
             LONG,
         )
+        .map(drop)
+        .map_err(|e| self.told(e))
+    }
+
+    fn prepare_way_back(&self) -> anyhow::Result<()> {
+        let text = std::fs::read_to_string(self.dir.join(".env"))?;
+        env::replace(&self.dir.join(WAY_BACK), text.as_bytes(), 0o600)?;
+        Ok(())
     }
 
     fn set_version(&self, version: &str) -> anyhow::Result<()> {
         anyhow::ensure!(valid_version(version), "{version:?} is not a version");
         let path = self.dir.join(".env");
+        let way_back = self.dir.join(WAY_BACK);
+        let is_it = |text: &str| env::get(text, "IMPERIUM_VERSION").as_deref() == Some(version);
         let text = std::fs::read_to_string(&path)?;
-        env::write(&path, &env::set(&text, "IMPERIUM_VERSION", version))?;
+        if is_it(&text) {
+            return Ok(());
+        }
+        let Err(e) = env::write(&path, &env::set(&text, "IMPERIUM_VERSION", version)) else {
+            return Ok(());
+        };
+        let kept = std::fs::read_to_string(&way_back).unwrap_or_default();
+        anyhow::ensure!(is_it(&kept), "{} could not be saved: {e}", path.display());
+        std::fs::rename(&way_back, &path)?;
         Ok(())
     }
 
-    fn up(&self, services: &[String]) -> anyhow::Result<()> {
+    fn up(&self, services: &[String], version: &str) -> anyhow::Result<()> {
         self.wait_for_database()?;
-        command::output(
+        self.run(
             "starting the containers",
             self.compose()
+                .env("IMPERIUM_VERSION", version)
                 .args(["up", "-d", "--no-deps", "--pull", "never"])
                 .args(services),
             LONG,
         )
         .map(drop)
+    }
+
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
     }
 
     fn wait(&self, service: &str, version: &str, timeout: Duration) -> anyhow::Result<()> {
@@ -389,6 +538,52 @@ mod tests {
         assert_eq!(
             migration_names("0001_accounts.sql\n<b>x</b>\n\n 0002_a-b.sql \n"),
             ["0001_accounts.sql", "0002_a-b.sql"]
+        );
+    }
+
+    #[test]
+    fn secrets_never_reach_the_status_file() {
+        let env = "IMPERIUM_VERSION=1.0.0\nAPP_KEY=c2VjcmV0c2VjcmV0\nPOSTGRES_PASSWORD='hunter22'\nPANEL_URL=https://panel.example\n";
+        let secrets = secrets_in(env);
+        assert_eq!(secrets, ["c2VjcmV0c2VjcmV0", "hunter22"]);
+        for leak in [
+            "failed to read /opt/imperium/.env: line 4: unexpected character",
+            "starting failed: password hunter22 is wrong",
+            "The \"hunter\" variable is not set",
+        ] {
+            let shown = without_secrets(leak.into(), &secrets);
+            assert!(shown.starts_with("Docker Compose could not read"), "{leak}");
+        }
+        let plain = "port 80 is already allocated";
+        assert_eq!(without_secrets(plain.into(), &secrets), plain);
+    }
+
+    #[test]
+    fn plugin_database_users_are_found_in_a_listing() {
+        let listing = ";\n; Archive created at 2026-12-21\n;     dbname: plugin_x\n5; 2615 16500 SCHEMA - plugin_acme_notes plugin_acme_notes\n215; 1259 16400 TABLE plugin_acme_notes notes plugin_acme_notes\n216; 1259 16401 TABLE public users postgres\n217; 1259 1 TABLE public x plugin_bad\"name\n";
+        assert_eq!(plugin_owners(listing), ["plugin_acme_notes"]);
+    }
+
+    #[test]
+    fn a_full_disk_does_not_stop_the_way_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let stack = Compose {
+            dir: dir.path().into(),
+            plugin: true,
+            registry: "ghcr.io/imperiumhq".into(),
+            backups: dir.path().into(),
+            secrets: Vec::new(),
+        };
+        let env = dir.path().join(".env");
+        std::fs::write(&env, "IMPERIUM_VERSION=1.0.0\nAPP_KEY=x\n").unwrap();
+        stack.prepare_way_back().unwrap();
+        stack.set_version("1.1.0").unwrap();
+        std::fs::create_dir(dir.path().join(".env.updating")).unwrap();
+        assert!(stack.set_version("1.2.0").is_err());
+        stack.set_version("1.0.0").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&env).unwrap(),
+            "IMPERIUM_VERSION=1.0.0\nAPP_KEY=x\n"
         );
     }
 
