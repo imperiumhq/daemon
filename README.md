@@ -27,7 +27,7 @@ pairs the machine with your panel. Copy the command from the panel under
 Admin, Nodes, Add node:
 
 ```
-curl -fsSL rcon.sh | sudo sh -s -- --token=TOKEN --panel=https://panel.example.com
+curl -fsSL https://rcon.sh | sudo sh -s -- --token=TOKEN --panel=https://panel.example.com
 ```
 
 It downloads the static binary for the machine from the GitHub release,

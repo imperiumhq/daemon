@@ -224,7 +224,7 @@ fn check<'i, S: Stack>(
     store.may_try(version, now())?;
     anyhow::ensure!(
         release.layout <= layout,
-        "{version} changes how Imperium is set up on this machine. Run the installer again to get it: curl -fsSL rcon.sh | sudo sh"
+        "{version} changes how Imperium is set up on this machine. Run the installer again to get it: curl -fsSL https://rcon.sh | sudo sh"
     );
     for service in services {
         let image = image_of(service).unwrap_or_default();

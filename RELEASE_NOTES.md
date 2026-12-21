@@ -7,7 +7,7 @@ The first beta of the Imperium daemon that the installer sets up. It is a beta: 
 On the machine that should run game servers, copy the command from your panel under Admin, Nodes, Add node. It looks like this:
 
 ```sh
-curl -fsSL rcon.sh | sudo sh -s -- --token=TOKEN --panel=https://panel.example.com
+curl -fsSL https://rcon.sh | sudo sh -s -- --token=TOKEN --panel=https://panel.example.com
 ```
 
 The installer installs Docker when it is missing, downloads the binary for the machine, checks it against `SHA256SUMS`, installs the `imperiumd` systemd service and pairs the node with the panel. See https://imperiumpanel.com/docs/install.

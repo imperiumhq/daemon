@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Imperium daemon installer.
 #
-#   curl -fsSL rcon.sh | sh
+#   curl -fsSL https://rcon.sh | sh
 #
 # or, with the details from the panel:
 #
