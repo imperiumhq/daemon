@@ -204,6 +204,7 @@ fn main() {
                     token_file,
                     backups_kept,
                     sftp_listen,
+                    servers: None,
                 },
             )
         }

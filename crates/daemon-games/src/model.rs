@@ -24,6 +24,26 @@ pub struct ServerSpec {
     pub egg: Option<EggRuntime>,
     #[serde(default)]
     pub crash: CrashSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mount {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSpec {
+    #[serde(default)]
+    pub force_outgoing_ip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +93,56 @@ pub struct Limits {
     pub cpu_percent: u64,
     #[serde(default)]
     pub disk_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_mb: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_killer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<i64>,
+}
+
+impl Limits {
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn cpuset(&self) -> Option<String> {
+        self.threads
+            .as_deref()
+            .map(|t| t.split_whitespace().collect::<String>())
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn weight(&self) -> Option<u16> {
+        self.io_weight.filter(|w| *w > 0)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.weight().is_some_and(|w| !(10..=1000).contains(&w)) {
+            return Err("the IO weight goes from 10 to 1000".into());
+        }
+        if self.swap_mb.is_some_and(|s| s < -1) {
+            return Err("swap is -1 for no limit, 0 for none, or a size".into());
+        }
+        if self.cpuset().is_some_and(|t| !cpu_list(&t)) {
+            return Err("CPU threads look like 0-3 or 0,2,5".into());
+        }
+        Ok(())
+    }
+}
+
+fn cpu_list(list: &str) -> bool {
+    list.split(',').all(|part| match part.split_once('-') {
+        Some((from, to)) => match (from.parse::<u16>(), to.parse::<u16>()) {
+            (Ok(from), Ok(to)) => from <= to,
+            _ => false,
+        },
+        None => part.parse::<u16>().is_ok(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -148,6 +218,31 @@ impl ServerState {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Ready,
+    NodeStarting,
+    DockerDown,
+    Installing,
+    InstallFailed,
+    InstallInterrupted,
+    Suspended,
+    Moving,
+    Restoring,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Install {
+    #[default]
+    Unknown,
+    Running,
+    Done,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerAction {
     Start,
@@ -180,7 +275,7 @@ impl ServerSpec {
                 return Err(format!("bad bind address {:?}", port.ip));
             }
         }
-        Ok(())
+        self.limits.validate()
     }
 
     pub fn container_name(&self) -> String {
@@ -191,6 +286,9 @@ impl ServerSpec {
         let mut vars = self.env.clone();
         if self.limits.memory_mb > 0 {
             vars.insert("SERVER_MEMORY".into(), self.limits.memory_mb.to_string());
+        } else {
+            vars.entry("SERVER_MEMORY".into())
+                .or_insert_with(|| "0".into());
         }
         if let Some(first) = self.ports.first() {
             vars.entry("SERVER_IP".into())
@@ -326,6 +424,52 @@ mod tests {
         .unwrap();
         assert_eq!(stop.method, StopMethod::Command("stop".into()));
         assert_eq!(stop.timeout_secs, 30);
+    }
+
+    #[test]
+    fn a_spec_from_an_older_panel_leaves_the_new_fields_empty() {
+        let spec = spec();
+        assert!(!spec.suspended);
+        assert!(spec.mounts.is_empty());
+        assert_eq!(spec.limits.swap_mb, None);
+        assert_eq!(spec.limits.oom_killer, None);
+        let sent = serde_json::to_value(&spec).unwrap();
+        for key in ["suspended", "mounts", "network"] {
+            assert!(sent.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn reads_and_checks_the_new_limits() {
+        let mut spec = spec();
+        spec.limits = serde_json::from_value(serde_json::json!({
+            "memory_mb": 1024, "swap_mb": -1, "io_weight": 500,
+            "threads": "0-1, 3", "oom_killer": false, "pids": 256
+        }))
+        .unwrap();
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.limits.cpuset().as_deref(), Some("0-1,3"));
+        spec.limits.threads = Some(String::new());
+        assert_eq!(spec.limits.cpuset(), None);
+        assert!(spec.validate().is_ok());
+        for bad in ["3-1", "a", "0,,1", "1-"] {
+            spec.limits.threads = Some(bad.into());
+            assert!(spec.validate().is_err(), "{bad}");
+        }
+        spec.limits.threads = None;
+        spec.limits.io_weight = Some(5);
+        assert!(spec.validate().is_err());
+        spec.limits.io_weight = Some(0);
+        assert!(spec.validate().is_ok());
+        spec.limits.swap_mb = Some(-2);
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn no_memory_limit_still_fills_the_placeholder() {
+        let mut spec = spec();
+        spec.env.remove("SERVER_MEMORY");
+        assert_eq!(spec.rendered_startup(), "java -Xmx0M -jar server.jar");
     }
 
     #[test]

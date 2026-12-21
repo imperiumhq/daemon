@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,86 @@ pub struct Settings {
     pub backups_kept: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sftp_listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Node>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverDisk {
+    #[default]
+    Stop,
+    Warn,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Node {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub network: String,
+    pub servers_can_reach_each_other: bool,
+    pub dns: Vec<String>,
+    pub pids_limit: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_overhead_percent: Option<u64>,
+    pub read_only_root: bool,
+    pub tmp_mb: u64,
+    pub log_mb: u64,
+    pub refresh_images_hours: u64,
+    pub allowed_mounts: Vec<PathBuf>,
+    pub over_disk: OverDisk,
+    pub disk_check_secs: u64,
+    pub trash_days: u64,
+    pub upload_limit_mb: usize,
+    pub start_on_boot: bool,
+    pub start_at_once: usize,
+    pub install_memory_mb: u64,
+    pub install_cpu_percent: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub registries: BTreeMap<String, Registry>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Node {
+            user: None,
+            network: crate::network::OWN.into(),
+            servers_can_reach_each_other: false,
+            dns: Vec::new(),
+            pids_limit: 2048,
+            memory_overhead_percent: None,
+            read_only_root: true,
+            tmp_mb: 100,
+            log_mb: 5,
+            refresh_images_hours: 6,
+            allowed_mounts: Vec::new(),
+            over_disk: OverDisk::Stop,
+            disk_check_secs: 150,
+            trash_days: 7,
+            upload_limit_mb: 4096,
+            start_on_boot: true,
+            start_at_once: 3,
+            install_memory_mb: 2048,
+            install_cpu_percent: 200,
+            registries: BTreeMap::new(),
+        }
+    }
 }
 
 fn parsed<T: std::str::FromStr>(name: &str, value: Option<String>) -> Result<Option<T>> {
@@ -58,6 +139,7 @@ impl Settings {
                 .map(PathBuf::from),
             backups_kept: parsed("IMPERIUM_GAMES_BACKUPS_KEPT", var("BACKUPS_KEPT"))?,
             sftp_listen: parsed("IMPERIUM_GAMES_SFTP_LISTEN", var("SFTP_LISTEN"))?,
+            servers: None,
         })
     }
 
@@ -69,6 +151,7 @@ impl Settings {
             token_file: self.token_file.or(base.token_file),
             backups_kept: self.backups_kept.or(base.backups_kept),
             sftp_listen: self.sftp_listen.or(base.sftp_listen),
+            servers: self.servers.or(base.servers),
         }
     }
 
@@ -85,6 +168,10 @@ impl Settings {
 
     pub fn backups_kept(&self) -> usize {
         self.backups_kept.unwrap_or(DEFAULT_BACKUPS_KEPT)
+    }
+
+    pub fn node(&self) -> Node {
+        self.servers.clone().unwrap_or_default()
     }
 
     pub fn to_toml(&self) -> Result<String> {
@@ -159,6 +246,22 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.listen(), DEFAULT_LISTEN.parse().unwrap());
         assert_eq!(defaults.backups_kept(), DEFAULT_BACKUPS_KEPT);
+    }
+
+    #[test]
+    fn the_servers_table_fills_in_what_it_leaves_out() {
+        let text = "listen = \"0.0.0.0:8090\"\n\n[servers]\npids_limit = 512\nover_disk = \"warn\"\nallowed_mounts = [\"/srv/shared\"]\n\n[servers.registries.\"ghcr.io\"]\nusername = \"me\"\npassword = \"hidden\"\n";
+        let settings: Settings = toml::from_str(text).unwrap();
+        let node = settings.node();
+        assert_eq!(node.pids_limit, 512);
+        assert_eq!(node.over_disk, OverDisk::Warn);
+        assert_eq!(node.tmp_mb, Node::default().tmp_mb);
+        assert_eq!(node.registries["ghcr.io"].username, "me");
+        assert!(!format!("{node:?}").contains("hidden"));
+        let again: Settings = toml::from_str(&settings.to_toml().unwrap()).unwrap();
+        assert_eq!(again, settings);
+        assert!(toml::from_str::<Settings>("[servers]\npid_limit = 1\n").is_err());
+        assert_eq!(Settings::default().node(), Node::default());
     }
 
     #[test]
