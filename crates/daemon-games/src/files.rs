@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use daemon_capability::PermittedRoots;
 use daemon_files::{Entry, FileError, Files};
 
+use crate::within::{self, Last, Spot};
 use crate::{Error, Result};
 
 pub struct VolumeFiles {
@@ -79,6 +80,47 @@ impl VolumeFiles {
         self
     }
 
+    pub fn at(&self, real: &Path) -> std::io::Result<Spot> {
+        let inside = real
+            .strip_prefix(&self.root)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        within::spot(&self.root, inside)
+    }
+
+    pub fn folder(&self, real: &Path) -> std::io::Result<daemon_core::safefs::Dir> {
+        let inside = real
+            .strip_prefix(&self.root)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        within::folder(&self.root, inside)
+    }
+
+    pub fn there(&self, real: &Path) -> bool {
+        self.at(real).is_ok_and(|spot| spot.exists())
+    }
+
+    pub fn find(&self, requested: &str, last: Last) -> Result<PathBuf> {
+        let path = self.path(requested)?;
+        let asked = path.strip_prefix(&self.root).unwrap_or(Path::new(""));
+        let inside = within::resolve(&self.root, asked, last).map_err(|e| {
+            Error::Invalid(match e.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("{requested} is outside the server's files")
+                }
+                _ => format!("{requested} does not exist"),
+            })
+        })?;
+        let real = match inside.as_os_str().is_empty() {
+            true => self.root.clone(),
+            false => self.root.join(inside),
+        };
+        if self.denied(&real) {
+            return Err(Error::Invalid(format!(
+                "{requested} is locked on this server"
+            )));
+        }
+        Ok(real)
+    }
+
     pub fn denied(&self, path: &Path) -> bool {
         let Some(deny) = &self.deny else {
             return false;
@@ -141,40 +183,36 @@ impl VolumeFiles {
     }
 
     pub fn list(&self, dir: &str) -> Result<Vec<Entry>> {
-        let path = self.path(dir)?;
+        let path = self.find(dir, Last::Follow)?;
         let mut entries = self.files.list(&path).map_err(|e| self.error(e))?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 
     pub fn read(&self, file: &str) -> Result<Vec<u8>> {
-        let path = self.path(file)?;
+        let path = self.find(file, Last::Follow)?;
         self.files.read(&path).map_err(|e| self.error(e))
     }
 
     pub fn read_range(&self, file: &str, offset: u64, length: u64) -> Result<(u64, Vec<u8>)> {
-        let path = self.path(file)?;
+        let path = self.find(file, Last::Follow)?;
         self.files
             .read_range(&path, offset, length)
             .map_err(|e| self.error(e))
     }
 
     pub fn write(&self, file: &str, content: &[u8]) -> Result<()> {
-        let path = self.path(file)?;
+        let path = self.find(file, Last::Follow)?;
         if path == self.root {
             return Err(Error::Invalid(
                 "can't write over the server's folder".into(),
             ));
         }
-        if let Some(parent) = path.parent()
-            && parent != self.root
-            && std::fs::symlink_metadata(parent).is_err()
-        {
-            let shown = self.shown(parent);
-            let real = self.real_new(&shown)?;
-            self.make_dirs(&real)?;
+        if let Some(parent) = path.parent() {
+            self.make_dirs(parent)?;
         }
-        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let spot = self.at(&path)?;
+        let before = spot.bytes();
         let size = content.len() as u64;
         self.grow(size.saturating_sub(before))?;
         let written = self
@@ -185,12 +223,10 @@ impl VolumeFiles {
             self.shrink(size.saturating_sub(before));
         }
         if let Some(copy) = written? {
-            let _ = std::fs::remove_file(copy);
+            let _ = self.at(&copy).and_then(|copy| copy.remove_file());
         }
         self.shrink(before.saturating_sub(size));
-        if let Ok(real) = std::fs::canonicalize(&path) {
-            self.hand_over(&real);
-        }
+        self.hand_over(&path);
         Ok(())
     }
 
@@ -200,7 +236,7 @@ impl VolumeFiles {
             if name.contains('/') || name == ".." || name == "." || name.is_empty() {
                 return Err(Error::Invalid(format!("bad file name {name:?}")));
             }
-            let path = self.path(&format!("{}/{name}", root.trim_end_matches('/')))?;
+            let path = self.real(&format!("{}/{name}", root.trim_end_matches('/')))?;
             self.files.delete(&path).map_err(|e| self.error(e))?;
         }
         Ok(())
@@ -210,13 +246,9 @@ impl VolumeFiles {
         if name.contains('/') || name == ".." || name == "." || name.is_empty() {
             return Err(Error::Invalid(format!("bad folder name {name:?}")));
         }
-        let parent = self.path(parent)?;
-        let real = self
-            .files
-            .resolve(&parent.join(name))
-            .map_err(|e| self.error(e))?;
+        let real = self.real(&format!("{}/{name}", parent.trim_end_matches('/')))?;
         self.writable()?;
-        std::fs::create_dir(&real)?;
+        self.at(&real)?.make_dir(0o755)?;
         self.hand_over(&real);
         Ok(())
     }

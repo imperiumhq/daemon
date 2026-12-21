@@ -460,14 +460,6 @@ pub fn append(root: &Path, inside: &Path) -> Result<File> {
     spot(root, inside)?.append()
 }
 
-pub fn make_dir(root: &Path, inside: &Path, mode: u32) -> Result<()> {
-    spot(root, inside)?.make_dir(mode)
-}
-
-pub fn link(root: &Path, inside: &Path, target: &Path) -> Result<()> {
-    spot(root, inside)?.link_to(target)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

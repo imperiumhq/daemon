@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::files::VolumeFiles;
+use crate::within::{Last, Order, Spot, walk};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,65 +43,30 @@ pub fn fresh(path: &Path) -> std::io::Result<std::fs::File> {
 
 impl VolumeFiles {
     pub fn real(&self, requested: &str) -> Result<PathBuf> {
-        let path = self.path(requested)?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::Invalid("can't use the server's folder itself".into()))?;
-        let real_parent = std::fs::canonicalize(parent)
+        let path = self.find(requested, Last::Keep)?;
+        let Some(parent) = path.parent().filter(|_| path != self.root()) else {
+            return Err(Error::Invalid(
+                "can't use the server's folder itself".into(),
+            ));
+        };
+        self.folder(parent)
             .map_err(|_| Error::Invalid(format!("{} does not exist", self.inside(parent))))?;
-        if !real_parent.starts_with(self.root()) {
-            return Err(Error::Invalid(format!(
-                "{requested} is outside the server's files"
-            )));
-        }
-        let name = path
-            .file_name()
-            .ok_or_else(|| Error::Invalid("bad path".into()))?;
-        Ok(real_parent.join(name))
+        Ok(path)
     }
 
     pub fn real_dir(&self, requested: &str) -> Result<PathBuf> {
-        let path = self.path(requested)?;
-        let real = std::fs::canonicalize(&path)
-            .map_err(|_| Error::Invalid(format!("{requested} does not exist")))?;
-        if !real.starts_with(self.root()) {
-            return Err(Error::Invalid(format!(
-                "{requested} is outside the server's files"
-            )));
+        let real = self.find(requested, Last::Follow)?;
+        if self.folder(&real).is_ok() {
+            return Ok(real);
         }
-        if !real.is_dir() {
-            return Err(Error::Invalid(format!("{requested} isn't a folder")));
-        }
-        Ok(real)
+        Err(Error::Invalid(match self.there(&real) {
+            true => format!("{requested} isn't a folder"),
+            false => format!("{requested} does not exist"),
+        }))
     }
 
     pub fn real_new(&self, requested: &str) -> Result<PathBuf> {
-        let path = self.path(requested)?;
-        let mut existing = path.clone();
-        let mut rest = Vec::new();
-        while std::fs::symlink_metadata(&existing).is_err() {
-            let Some(name) = existing.file_name() else {
-                break;
-            };
-            rest.push(name.to_os_string());
-            if !existing.pop() {
-                break;
-            }
-        }
-        if rest.is_empty() {
-            return self.real(requested);
-        }
-        let mut real = std::fs::canonicalize(&existing)
-            .map_err(|_| Error::Invalid(format!("{requested} is outside the server's files")))?;
-        if !real.starts_with(self.root()) {
-            return Err(Error::Invalid(format!(
-                "{requested} is outside the server's files"
-            )));
-        }
-        for name in rest.into_iter().rev() {
-            real.push(name);
-        }
-        Ok(real)
+        self.find(requested, Last::Keep)
     }
 
     pub fn inside(&self, path: &Path) -> String {
@@ -117,13 +83,13 @@ impl VolumeFiles {
             if from == self.root() || to == self.root() {
                 return Err(Error::Invalid("can't move the server's folder".into()));
             }
-            if std::fs::symlink_metadata(&from).is_err() {
+            if !self.there(&from) {
                 return Err(Error::Invalid(format!(
                     "{} does not exist",
                     self.inside(&from)
                 )));
             }
-            if std::fs::symlink_metadata(&to).is_ok() {
+            if self.there(&to) {
                 return Err(Error::Conflict(format!(
                     "{} already exists",
                     self.inside(&to)
@@ -132,7 +98,7 @@ impl VolumeFiles {
             if let Some(parent) = to.parent() {
                 self.make_dirs(parent)?;
             }
-            std::fs::rename(&from, &to)?;
+            self.at(&from)?.rename(&self.at(&to)?)?;
             done += 1;
         }
         Ok(done)
@@ -141,90 +107,74 @@ impl VolumeFiles {
     pub fn copy(&self, location: &str) -> Result<String> {
         self.writable()?;
         let from = self.real(location)?;
-        let meta = std::fs::symlink_metadata(&from)
+        let spot = self.at(&from)?;
+        let stat = spot
+            .stat()
             .map_err(|_| Error::Invalid(format!("{location} does not exist")))?;
-        if !meta.is_file() && !meta.is_dir() {
+        if !stat.is_file() && !stat.is_dir() {
             return Err(Error::Invalid(format!(
                 "{location} isn't a file or a folder"
             )));
         }
-        let name = from
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = spot.name.to_string_lossy().into_owned();
         let (stem, ext) = match name.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() && meta.is_file() => {
+            Some((stem, ext)) if !stem.is_empty() && stat.is_file() => {
                 (stem.to_string(), format!(".{ext}"))
             }
             _ => (name.clone(), String::new()),
         };
-        let parent = from.parent().unwrap_or(self.root()).to_path_buf();
         let mut n = 0;
         let target = loop {
             let candidate = match n {
                 0 => format!("{stem} copy{ext}"),
                 n => format!("{stem} copy {n}{ext}"),
             };
-            let path = parent.join(&candidate);
-            if std::fs::symlink_metadata(&path).is_err() {
-                break path;
+            let target = spot.beside(candidate)?;
+            if !target.exists() {
+                break target;
             }
             n += 1;
             if n > 50 {
                 return Err(Error::Conflict("too many copies already".into()));
             }
         };
-        let size = crate::trash::size_of(&from);
+        let size = spot.size();
         self.grow(size)?;
-        if let Err(e) = self.copy_tree(&from, &target) {
-            let _ = match meta.is_dir() {
-                true => std::fs::remove_dir_all(&target),
-                false => std::fs::remove_file(&target),
-            };
+        if let Err(e) = self.copy_tree(&from, &spot, &target) {
+            let _ = target.remove_all();
             self.shrink(size);
             return Err(e);
         }
-        Ok(self.inside(&target))
+        Ok(self.inside(&from.with_file_name(&target.name)))
     }
 
-    fn copy_tree(&self, from: &Path, to: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let within = |path: &Path| {
-            path.strip_prefix(self.root())
-                .map(Path::to_path_buf)
-                .map_err(|_| Error::Invalid("bad path".into()))
-        };
-        let mut todo = vec![(from.to_path_buf(), to.to_path_buf())];
-        while let Some((from, to)) = todo.pop() {
-            if self.denied(&from) {
-                continue;
-            }
-            self.writable()?;
-            let meta = std::fs::symlink_metadata(&from)?;
-            let mode = meta.permissions().mode() & 0o777;
-            let made = within(&to)?;
-            if meta.is_dir() {
-                crate::within::make_dir(self.root(), &made, mode | 0o700)?;
-                for entry in std::fs::read_dir(&from)? {
-                    let entry = entry?;
-                    todo.push((entry.path(), to.join(entry.file_name())));
-                }
-            } else if meta.file_type().is_symlink() {
-                crate::within::link(self.root(), &made, &std::fs::read_link(&from)?)?;
-            } else if meta.is_file() {
-                let mut source = crate::within::read(self.root(), &within(&from)?)?;
-                if !source.metadata()?.is_file() {
-                    continue;
-                }
-                let mut copy = crate::within::create(self.root(), &made, mode | 0o600)?;
-                std::io::copy(&mut source, &mut copy)?;
-            } else {
-                continue;
-            }
-            self.hand_over(&to);
+    fn copy_tree(&self, path: &Path, from: &Spot, to: &Spot) -> Result<()> {
+        let owner = crate::owner::for_new(self.root());
+        if self.denied(path) {
+            return Ok(());
         }
-        Ok(())
+        copy_one(from, to, owner)?;
+        if !from.is_dir() {
+            return Ok(());
+        }
+        let (source, into) = (from.folder()?, to.folder()?);
+        let mut trouble = None;
+        walk(&source, Order::Any, &mut |seen| {
+            if self.denied(&path.join(seen.inside)) {
+                return Ok(false);
+            }
+            if let Err(e) = self.writable() {
+                trouble = Some(e);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let one = Spot {
+                dir: seen.dir.try_clone()?,
+                name: seen.name.to_os_string(),
+            };
+            copy_one(&one, &Spot::below(&into, seen.inside)?, owner)?;
+            Ok(true)
+        })
+        .map_err(|e| trouble.unwrap_or(Error::Io(e)))
     }
 
     pub fn delete_all(&self, root: &str, names: &[String]) -> Result<usize> {
@@ -233,20 +183,18 @@ impl VolumeFiles {
         for name in names {
             plain_name(name)?;
             let path = self.real(&join(root, name))?;
+            let spot = self.at(&path)?;
+            if !spot.exists() {
+                return Err(Error::Invalid(format!(
+                    "{} does not exist",
+                    self.inside(&path)
+                )));
+            }
             let bytes = match self.room() {
-                Some(_) => crate::trash::size_of(&path),
+                Some(_) => spot.size(),
                 None => 0,
             };
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path)?,
-                Ok(_) => std::fs::remove_file(&path)?,
-                Err(_) => {
-                    return Err(Error::Invalid(format!(
-                        "{} does not exist",
-                        self.inside(&path)
-                    )));
-                }
-            }
+            spot.remove_all()?;
             self.shrink(bytes);
             done += 1;
         }
@@ -254,8 +202,6 @@ impl VolumeFiles {
     }
 
     pub fn chmod(&self, root: &str, changes: &[Chmod]) -> Result<usize> {
-        use std::os::unix::fs::PermissionsExt;
-
         self.writable()?;
         let mut done = 0;
         for change in changes {
@@ -264,15 +210,25 @@ impl VolumeFiles {
                 .filter(|m| *m <= 0o777)
                 .ok_or_else(|| Error::Invalid(format!("bad mode {:?}", change.mode)))?;
             let path = self.real(&join(root, &change.file))?;
-            let meta = std::fs::symlink_metadata(&path)
+            let spot = self.at(&path)?;
+            let stat = spot
+                .stat()
                 .map_err(|_| Error::Invalid(format!("{} does not exist", self.inside(&path))))?;
-            if meta.file_type().is_symlink() {
+            if stat.is_symlink() {
                 return Err(Error::Invalid(format!("{} is a link", self.inside(&path))));
             }
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            spot.chmod(mode)?;
             done += 1;
         }
         Ok(done)
+    }
+}
+
+fn copy_one(from: &Spot, to: &Spot, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+    from.copy_one(to)?;
+    match owner {
+        Some(owner) if to.exists() => to.chown(owner),
+        _ => Ok(()),
     }
 }
 
@@ -356,16 +312,70 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_file_takes_the_place_of_a_link() {
+    fn links_inside_the_server_lead_to_its_own_files() {
+        let (_dir, files) = volume();
+        let link = |to: &str, name: &str| {
+            std::os::unix::fs::symlink(to, files.root().join(name)).unwrap();
+        };
+        link("plugins/a", "rel");
+        link("/home/container/plugins/a", "game");
+        link("plugins/a/new.yml", "later");
+        for folder in ["rel", "game"] {
+            assert_eq!(files.read(&format!("{folder}/x.yml")).unwrap(), b"x");
+            assert_eq!(files.list(folder).unwrap().len(), 1);
+        }
+        files.write("later", b"now").unwrap();
+        let there = files.root().join("plugins/a/new.yml");
+        assert_eq!(std::fs::read(&there).unwrap(), b"now");
+        assert_eq!(files.delete_all("/", &["rel".into()]).unwrap(), 1);
+        assert_eq!(files.delete_all("/game", &["x.yml".into()]).unwrap(), 1);
+        assert!(there.exists() && !files.root().join("plugins/a/x.yml").exists());
+    }
+
+    #[test]
+    fn a_locked_file_is_locked_behind_a_link_too() {
+        let (_dir, files) = volume();
+        std::os::unix::fs::symlink("server.jar", files.root().join("other")).unwrap();
+        let files = files.with_denylist(&["server.jar".into()]);
+        assert!(files.read("other").is_err());
+        assert!(files.write("other", b"x").is_err());
+        assert!(files.list("/").is_ok());
+    }
+
+    #[test]
+    fn a_path_that_was_looked_up_is_opened_without_links() {
         let (dir, files) = volume();
-        let elsewhere = dir.path().join("elsewhere");
-        let name = files.root().join(".a.upload");
-        std::os::unix::fs::symlink(&elsewhere, &name).unwrap();
-        fresh(&name).unwrap();
-        assert!(!elsewhere.exists());
-        assert!(std::fs::symlink_metadata(&name).unwrap().is_file());
-        std::fs::write(&name, b"old").unwrap();
-        assert_eq!(fresh(&name).unwrap().metadata().unwrap().len(), 0);
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(base.join("outside")).unwrap();
+        std::fs::write(base.join("outside/x.yml"), b"host").unwrap();
+        let path = files.real("plugins/a/x.yml").unwrap();
+        std::fs::rename(files.root().join("plugins/a"), files.root().join("b")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), files.root().join("plugins/a")).unwrap();
+        assert!(files.at(&path).is_err());
+        assert!(files.folder(path.parent().unwrap()).is_err());
+        assert!(files.make_dirs(path.parent().unwrap()).is_err());
+        assert_eq!(std::fs::read(base.join("outside/x.yml")).unwrap(), b"host");
+    }
+
+    #[test]
+    fn only_the_link_itself_is_moved_or_deleted() {
+        let (dir, files) = volume();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"s").unwrap();
+        std::os::unix::fs::symlink(&secret, files.root().join("link")).unwrap();
+        let moves = vec![Rename {
+            from: "link".into(),
+            to: "moved".into(),
+        }];
+        files.rename("/", &moves).unwrap();
+        let mode = Chmod {
+            file: "moved".into(),
+            mode: "777".into(),
+        };
+        assert!(files.chmod("/", &[mode]).is_err());
+        assert!(files.copy("moved").is_err());
+        files.delete_all("/", &["moved".into()]).unwrap();
+        assert_eq!(std::fs::read(&secret).unwrap(), b"s");
     }
 
     #[test]

@@ -1,10 +1,10 @@
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use bollard::models::SystemInfo;
-use nix::fcntl::{AtFlags, OFlag, OpenHow, ResolveFlag, openat2};
-use nix::unistd::{Gid, Uid, fchownat};
+use daemon_core::safefs::{Dir, Stat};
+
+use crate::within::{self, Order, Spot, walk};
 
 pub const USUAL: (u32, u32) = (988, 988);
 const LOOKED_AT: usize = 1000;
@@ -125,130 +125,79 @@ pub fn identity(
     }
 }
 
-fn give(root: &Path, inside: &Path, owner: (u32, u32), ours_only: bool) -> std::io::Result<bool> {
-    let top = std::fs::File::open(root)?;
-    let relative = if inside.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        inside
-    };
-    let how = OpenHow::new()
-        .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
-    let opened = match openat2(top.as_raw_fd(), relative, how) {
-        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
-        Err(nix::errno::Errno::ENOSYS | nix::errno::Errno::EPERM) => {
-            return give_by_path(root, inside, owner, ours_only);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let meta = std::fs::File::from(opened.try_clone()?).metadata()?;
-    if !wrong(&meta, owner, ours_only) {
-        return Ok(false);
-    }
-    fchownat(
-        Some(opened.as_raw_fd()),
-        "",
-        Some(Uid::from_raw(owner.0)),
-        Some(Gid::from_raw(owner.1)),
-        AtFlags::AT_EMPTY_PATH,
-    )?;
-    Ok(true)
+fn wrong(stat: &Stat, owner: (u32, u32), ours_only: bool) -> bool {
+    (stat.uid, stat.gid) != owner && (!ours_only || stat.uid == me().0)
 }
 
-fn give_by_path(
-    root: &Path,
-    inside: &Path,
-    owner: (u32, u32),
-    ours_only: bool,
-) -> std::io::Result<bool> {
-    let path = root.join(inside);
-    if !inside.as_os_str().is_empty()
-        && let Some(parent) = path.parent()
-        && !std::fs::canonicalize(parent)?.starts_with(std::fs::canonicalize(root)?)
-    {
-        return Err(std::io::Error::from_raw_os_error(18));
+fn give(spot: &Spot, owner: (u32, u32), ours_only: bool) -> std::io::Result<bool> {
+    let turn = wrong(&spot.stat()?, owner, ours_only);
+    if turn {
+        spot.chown(owner)?;
     }
-    let meta = std::fs::symlink_metadata(&path)?;
-    if !wrong(&meta, owner, ours_only) {
-        return Ok(false);
-    }
-    std::os::unix::fs::lchown(&path, Some(owner.0), Some(owner.1))?;
-    Ok(true)
+    Ok(turn)
 }
 
-fn wrong(meta: &std::fs::Metadata, owner: (u32, u32), ours_only: bool) -> bool {
-    (meta.uid(), meta.gid()) != owner && (!ours_only || meta.uid() == me().0)
+pub fn for_new(root: &Path) -> Option<(u32, u32)> {
+    of(root).filter(|owner| running_as_root() && *owner != (0, 0))
 }
 
 pub fn hand_over(root: &Path, path: &Path) {
-    if !running_as_root() {
-        return;
-    }
-    let Some(owner) = of(root).filter(|o| *o != (0, 0)) else {
+    let Some(owner) = for_new(root) else {
         return;
     };
     let Ok(inside) = path.strip_prefix(root) else {
         return;
     };
-    if let Err(e) = give(root, inside, owner, true) {
+    if let Err(e) = within::spot(root, inside).and_then(|spot| give(&spot, owner, true)) {
         tracing::debug!(path = %path.display(), error = %e, "couldn't hand a file over");
     }
 }
 
 pub fn make_dirs(root: &Path, dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
+    let inside = dir
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    if within::folder(root, inside).is_ok() {
         return Ok(());
     }
-    let mut missing = Vec::new();
-    let mut at = dir;
-    while std::fs::symlink_metadata(at).is_err() {
-        missing.push(at.to_path_buf());
-        match at.parent() {
-            Some(parent) => at = parent,
-            None => break,
-        }
-    }
-    std::fs::create_dir_all(dir)?;
-    for made in missing.iter().rev() {
-        hand_over(root, made);
-    }
-    Ok(())
+    Dir::open(root)?
+        .descend_or_create(inside, for_new(root))
+        .map(|_| ())
 }
 
 pub fn looks_right(root: &Path, owner: (u32, u32)) -> bool {
     if of(root) != Some(owner) {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(dir) = Dir::open(root) else {
         return false;
     };
-    entries
-        .flatten()
-        .take(LOOKED_AT)
-        .all(|e| of(&e.path()) == Some(owner))
+    dir.names().is_ok_and(|names| {
+        names
+            .iter()
+            .take(LOOKED_AT)
+            .filter_map(|name| dir.stat(name).ok())
+            .all(|stat| (stat.uid, stat.gid) == owner)
+    })
 }
 
 pub fn settle(root: &Path, owner: (u32, u32)) -> std::io::Result<usize> {
     let mut changed = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            let Ok(inside) = path.strip_prefix(root) else {
-                continue;
-            };
-            match give(root, inside, owner, false) {
-                Ok(did) => changed += usize::from(did),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+    let top = Dir::open(root)?;
+    walk(&top, Order::Any, &mut |seen| {
+        if wrong(&seen.stat, owner, false) {
+            match seen.dir.chown(seen.name, owner.0, owner.1) {
+                Ok(()) => changed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                stack.push(path);
-            }
         }
+        Ok(true)
+    })?;
+    if top.owner()? != owner {
+        top.set_owner(owner.0, owner.1)?;
+        changed += 1;
     }
-    changed += usize::from(give(root, Path::new(""), owner, false)?);
     Ok(changed)
 }
 
@@ -354,8 +303,16 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(dir.path().join("secret"), b"x").unwrap();
         std::os::unix::fs::symlink(dir.path(), root.join("up")).unwrap();
-        let mine = me();
-        assert!(give(&root, Path::new("up/secret"), mine, false).is_err());
-        assert!(give(&root, Path::new("../secret"), mine, false).is_err());
+        assert!(within::spot(&root, Path::new("up/secret")).is_err());
+        assert!(within::spot(&root, Path::new("../secret")).is_err());
+        let before = of(&dir.path().join("secret"));
+        assert_eq!(settle(&root, of(&root).unwrap()).unwrap(), 0);
+        assert!(make_dirs(&root, &root.join("up/new")).is_err());
+        assert!(!dir.path().join("new").exists());
+        if running_as_root() {
+            assert_eq!(settle(&root, (4000, 4000)).unwrap(), 2);
+            assert_eq!(of(&root.join("up")), Some((4000, 4000)));
+        }
+        assert_eq!(of(&dir.path().join("secret")), before);
     }
 }
