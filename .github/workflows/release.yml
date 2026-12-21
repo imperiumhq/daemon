@@ -118,7 +118,7 @@ jobs:
             ../target/release/imperium-release manifest \
               --version "$TAG" \
               --channel "$CHANNEL" \
-              --url "https://releases.imperiumpanel.com/$TAG/$f" \
+              --url "https://github.com/$REPOSITORY/releases/download/$TAG/$f" \
               --file "$f" --key ../release.key \
               --notes-url "https://github.com/$REPOSITORY/releases/tag/$TAG" \
               > "manifest-$arch.json"
