@@ -53,9 +53,9 @@ machine with a real panel yet.
 | Activity log | `server/activity.rs` | done* (last 1000 per server on the node. SFTP changes, crash restarts and full disks go to the panel, which writes down its own actions itself) |
 | Permissions | `server/permissions.rs`, `routes/api/permissions` | partial (the panel checks them for the API. The node checks them for the console and SFTP) |
 | Schedules in the daemon | `server/schedule/*` | partial* (cron in any time zone, commands, power, backups and deleting files with delays. No conditions or event triggers) |
-| Transfers between nodes | `server/transfer.rs`, `routes/api/transfers` | done* (one-time token, sha256 checked, the old copy goes only after the new node confirmed it. Everything is packed to a file first, so both nodes need room for a second copy) |
+| Transfers between nodes | `server/transfer.rs`, `routes/api/transfers` | done* (one-time token, sha256 checked, the old copy goes only after the new node confirmed it. Files are unpacked while they arrive, so no node needs room for a second copy) |
 | Env overrides | `config.rs` | done (`IMPERIUM_GAMES_*` over `games.toml`) |
-| Import files from another host over SFTP, FTP and FTPS | new | done* (public addresses only, any SSH host key is accepted, FTPS needs a valid certificate) |
+| Import files from another host over SFTP, FTP and FTPS | new | done* (public addresses only, an SSH host key has to be accepted once and a changed one is refused, FTPS needs a valid certificate) |
 
 ## Containers
 
@@ -82,8 +82,8 @@ machine with a real panel yet.
 | Feature | wings-rs path | Status |
 | --- | --- | --- |
 | List, read, write, delete, mkdir, jailed | `routes/api/servers/_server_/files/*` | done |
-| Rename, copy, copy many, symlink, stat, chmod | same | partial (rename, copy, chmod, recursive delete) |
-| Compress and extract (zip, tar, gz, xz, zstd, 7z, rar) | `server/filesystem/archive` | partial (zip, tar, tar.gz, tar.zst, tar.xz, tar.bz2; 7z opens only; rar n/a: unrar's licence forbids it in AGPL code) |
+| Rename, copy, copy many, symlink, stat, chmod | same | partial (rename, copy of files and folders, chmod, recursive delete) |
+| Compress and extract (zip, tar, gz, xz, zstd, 7z, rar) | `server/filesystem/archive` | partial (zip, tar, tar.gz, tar.zst, tar.xz, tar.bz2; 7z and single gz files open only; rar n/a: unrar's licence forbids it in AGPL code) |
 | Pull from URL | `server/filesystem/pull` | done (private addresses refused, redirects checked, sha256 and sha512 verified) |
 | Trash | `server/filesystem/trash.rs` | done (list, restore, delete, empty, emptied after a set number of days) |
 | Diff and revisions | `server/diff`, `files/revisions` | todo |

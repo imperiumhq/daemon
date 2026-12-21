@@ -125,18 +125,55 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 | `GET /api/servers/{uuid}/logs?size=100` | The last console lines |
 | `POST /api/servers/{uuid}/reinstall` | Run the install script again |
 | `GET /api/servers/{uuid}/ws` | Console, status and stats as they happen |
-| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy`, `chmod`, `compress`, `decompress`, `pull`, `search`, `directory-sizes`, `trash`. `pull` takes `sha256` and `sha512` and deletes a file that does not match; `bytes` reads part of a file as base64 |
-| `GET /api/servers/{uuid}/tasks/{id}?wait=20` | How a job is going. `?background=true` on `files/pull`, `files/compress`, `files/decompress`, `backup` and `backups/{id}/restore` answers at once with a job |
+| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy` (files and folders), `chmod`, `compress`, `decompress` (zip, tar, 7z and single gz files), `pull`, `search`, `directory-sizes`, `trash`. `decompress` and `pull` leave files alone that are there with `"overwrite": false`. `pull` takes `sha256` and `sha512` and deletes a file that does not match; `bytes` reads part of a file as base64 |
+| `GET /api/servers/{uuid}/tasks/{id}?wait=20` | How a job is going. `?background=true` on `files/pull`, `files/copy`, `files/compress`, `files/decompress`, `backup` and `backups/{id}/restore` answers at once with a job |
+| `/api/servers/{uuid}/uploads` | Big uploads in parts: `POST {"path", "size"}` starts one, `POST .../{id}?offset=` adds up to 32 MiB, `GET` says where it is, `DELETE` stops it. Unfinished ones go after a day |
+| `POST /api/servers/{uuid}/remote/list`, `/remote/import` | Look at and copy a folder from another host over SFTP, FTP or FTPS |
 | `POST /api/servers/{uuid}/query` | Ask the game itself: `{"protocol": "minecraft", "port": 25565}` |
 | `GET /api/servers/{uuid}/crashes` | The last crash reports, with the console lines before each |
 | `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
 | `POST /api/servers/{uuid}/install/abort` | Stop an install that's still running |
 | `/api/servers/{uuid}/sftp/users` | Add, change and remove SFTP users |
 | `POST /api/servers/{uuid}/tokens` | Sign a one-time download, upload or console link |
-| `/api/servers/{uuid}/schedules` | Cron schedules that send commands, change power or back up |
+| `/api/servers/{uuid}/schedules` | Cron schedules that send commands, change power, back up or delete files |
 | `GET /api/servers/{uuid}/activity` | Who changed what, newest first (`x-imperium-user` names the user) |
 | `POST /api/servers/{uuid}/ws/deny`, `/ws/permissions`, `/ws/broadcast` | Revoke console tokens, change a user's permissions live, message open consoles |
 | `POST /api/transfers/token`, `POST /api/servers/{uuid}/transfer` | Move a server and its files to another node |
+
+### Copying from another host
+
+`POST /api/servers/{uuid}/remote/list` takes a `source` with `protocol` (`sftp`,
+`ftp` or `ftps`), `host`, `port`, `username`, `password` or `private_key`, and
+`path`. An SFTP host has to be known first: without `host_key`, or when it
+differs, the answer is `{"files": [], "stranger": {"fingerprint", "kind"}}` and
+nothing was sent to the host. Send the fingerprint back as `host_key` to go on.
+`remote/import` with the same `source`, a `root` and `overwrite` answers with a
+job that has `progress`. `DELETE` on the job stops it. Only public addresses work.
+
+### Settings of a node
+
+`[servers]` in `games.toml` changes how servers run. Everything has a default:
+
+| Name | Default | What it does |
+| --- | --- | --- |
+| `user` | none | Run servers as this `uid:gid` when their files have no owner yet. Otherwise 988 |
+| `network` | the daemon's own | The Docker network of the servers |
+| `servers_can_reach_each_other` | `false` | Let servers on this machine talk to each other directly |
+| `dns` | Docker's | DNS servers for the containers |
+| `pids_limit` | `2048` | Processes and threads of a server without a limit of its own |
+| `memory_overhead_percent` | 15, 10 or 5 | Extra memory on top of the limit, less for bigger servers |
+| `read_only_root` | `true` | Only the server's files and `/tmp` can be written |
+| `tmp_mb` | `100` | Size of `/tmp` |
+| `log_mb` | `5` | Size of the container log |
+| `refresh_images_hours` | `6` | How often a start looks for a newer image |
+| `allowed_mounts` | none | Folders that servers may get as a mount. `/api/system` lists them |
+| `over_disk` | `"stop"` | Stop a server that stays over its disk limit for a minute, or only `"warn"` |
+| `disk_check_secs` | `150` | How often the files of a running server are measured |
+| `trash_days` | `7` | Days that deleted files are kept, `0` for no end |
+| `upload_limit_mb` | `4096` | Most bytes of an upload in one go |
+| `start_on_boot`, `start_at_once` | `true`, `3` | Start servers again after a reboot, and how many at a time |
+| `install_memory_mb`, `install_cpu_percent` | `2048`, `200` | Limits of an install script |
+| `[servers.registries."host"]` | none | `username` and `password` for private images |
 
 ### Pterodactyl eggs
 
@@ -214,7 +251,9 @@ sftp -P 2022 steve.${UUID:0:8}@node.example.com
 ```
 
 Each user only sees their server's files. Passwords are stored as argon2
-hashes, and OpenSSH public keys work too.
+hashes, and OpenSSH public keys work too. This list is for nodes without a
+panel. A paired node asks the panel about every sign-in instead, with the user
+name `<panel user>.<server id>`.
 
 ### Links and schedules
 
@@ -227,11 +266,14 @@ work the same way; a websocket token carries the permissions the user has
 To move a server, ask the receiving node for a token with
 `POST /api/transfers/token {"server": "<uuid>"}`, then tell the sending node
 `POST /api/servers/{uuid}/transfer {"url": "https://node-b:8090", "token": "…"}`.
-It stops the server, packs everything, checks the sha256 on arrival and
-removes the server from the sender once the receiver has it.
+It stops the server, sends its files while they are packed and unpacks them
+while they arrive, so neither node needs room for a packed copy. The receiver
+adds the server only when the sha256 fits, and the sender removes its own after
+that. A receiver from before beta.2 gets one packed file instead.
 `GET /api/servers/{uuid}/transfer` shows how far it got.
 
-Schedules use five field cron (`*/15 * * * *`, `@daily`), in UTC:
+Schedules use five field cron (`*/15 * * * *`, `@daily`), in the time zone of
+their `timezone`, such as `Europe/Berlin`, or in UTC without one:
 
 ```json
 {"name": "nightly restart", "cron": "0 4 * * *", "only_when_online": true,
