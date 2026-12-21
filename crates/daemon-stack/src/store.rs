@@ -309,7 +309,7 @@ impl Store {
             .filter_map(|e| read(&e.path()))
             .filter(|b: &Backup| self.dump_path(b.id).exists())
             .collect();
-        all.sort_by_key(|b| std::cmp::Reverse(b.at));
+        all.sort_by_key(|b| std::cmp::Reverse((b.at, b.extra.as_ref().map_or(0, Vec::len))));
         all
     }
 
