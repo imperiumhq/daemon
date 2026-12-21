@@ -274,9 +274,7 @@ pub async fn pull_with(
         )));
     }
     if let Some(room) = files.room() {
-        let size = response.content_length().unwrap_or(0);
-        room.take(size)?;
-        room.give(size);
+        room.fits(response.content_length().unwrap_or(0))?;
     }
     let header = response
         .headers()

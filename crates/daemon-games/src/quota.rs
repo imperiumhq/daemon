@@ -30,6 +30,8 @@ pub struct Gate {
     suspended: AtomicBool,
     held: AtomicBool,
     stale: AtomicBool,
+    lenient: AtomicBool,
+    freed: AtomicU64,
 }
 
 fn change(atom: &AtomicU64, next: impl Fn(u64) -> Option<u64>) -> std::result::Result<u64, u64> {
@@ -79,6 +81,24 @@ impl Gate {
         self.held.load(Ordering::Relaxed)
     }
 
+    pub fn set_lenient(&self, on: bool) {
+        self.lenient.store(on, Ordering::Relaxed);
+    }
+
+    pub fn full(&self) -> bool {
+        self.usage().over && !self.lenient.load(Ordering::Relaxed)
+    }
+
+    pub fn take_freed(&self) -> u64 {
+        self.freed.swap(0, Ordering::Relaxed)
+    }
+
+    fn trash_gone(&self, bytes: u64) {
+        self.untrashed(bytes);
+        self.give(bytes);
+        self.freed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub fn measured(&self, files: u64, trash: u64, at: u64, took: Duration) {
         self.used
             .store(files.saturating_add(trash), Ordering::Relaxed);
@@ -103,6 +123,7 @@ impl Gate {
         let at = self.measured_at.load(Ordering::Relaxed);
         let slow = self.took_ms.load(Ordering::Relaxed) / 1000 * 20;
         at == 0
+            || now < at
             || self.stale.load(Ordering::Relaxed)
             || now.saturating_sub(at) >= every_secs.max(slow)
     }
@@ -120,16 +141,30 @@ impl Gate {
         }
     }
 
+    fn counts(&self) -> bool {
+        self.limit() > 0 && self.known() && !self.lenient.load(Ordering::Relaxed)
+    }
+
+    fn short(&self, bytes: u64) -> u64 {
+        match self.counts() {
+            true => {
+                let after = self.used.load(Ordering::Relaxed).saturating_add(bytes);
+                after.saturating_sub(self.limit())
+            }
+            false => 0,
+        }
+    }
+
     fn take(&self, bytes: u64) -> std::result::Result<(), u64> {
         let limit = self.limit();
-        let counts = limit > 0 && self.known();
+        let counts = self.counts();
         let result = change(&self.used, |used| {
             let after = used.saturating_add(bytes);
             (bytes == 0 || !counts || after <= limit).then_some(after)
         });
         result
             .map(|_| ())
-            .map_err(|used| used.saturating_add(bytes) - limit)
+            .map_err(|used| used.saturating_add(bytes).saturating_sub(limit))
     }
 
     pub fn give(&self, bytes: u64) {
@@ -189,20 +224,45 @@ impl Room {
         Ok(())
     }
 
+    fn on_disk(&self, bytes: u64) -> Result<()> {
+        if free(&self.volume).is_some_and(|free| free < bytes.saturating_add(KEEP_FREE)) {
+            return Err(Error::Full("this node's disk is full".into()));
+        }
+        Ok(())
+    }
+
+    pub fn fits(&self, bytes: u64) -> Result<()> {
+        self.writable()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.on_disk(bytes)?;
+        let short = self.gate.short(bytes);
+        match short > 0 && self.trash.bytes() < short {
+            true => Err(self.full()),
+            false => Ok(()),
+        }
+    }
+
+    pub fn free_trash(&self, bytes: u64) -> u64 {
+        let freed = self.trash.free(bytes);
+        self.gate.trash_gone(freed);
+        freed
+    }
+
     pub fn take(&self, bytes: u64) -> Result<()> {
         self.writable()?;
         if bytes == 0 {
             return Ok(());
         }
-        if free(&self.volume).is_some_and(|free| free < bytes.saturating_add(KEEP_FREE)) {
-            return Err(Error::Full("this node's disk is full".into()));
-        }
+        self.on_disk(bytes)?;
         let Err(short) = self.gate.take(bytes) else {
             return Ok(());
         };
-        let freed = self.trash.free(short);
-        self.gate.untrashed(freed);
-        self.gate.give(freed);
+        if self.trash.bytes() < short {
+            return Err(self.full());
+        }
+        self.free_trash(short);
         self.gate.take(bytes).map_err(|_| self.full())
     }
 
@@ -398,6 +458,53 @@ mod tests {
         assert!(room.trash.list().is_empty());
         let usage = room.gate.usage();
         assert_eq!((usage.used_bytes, usage.trash_bytes), (80, 0));
+    }
+
+    #[test]
+    fn trash_stays_when_it_would_not_make_enough_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(dir.path(), 100);
+        let files = crate::files::VolumeFiles::new(room.volume.canonicalize().unwrap());
+        for name in ["one", "two"] {
+            std::fs::write(room.volume.join(name), vec![0u8; 20]).unwrap();
+            room.trash.put(&files, "/", &[name.into()]).unwrap();
+        }
+        room.gate.measured(50, 40, 5, Duration::ZERO);
+        assert!(matches!(room.take(500), Err(Error::Full(_))));
+        assert!(matches!(room.fits(51), Err(Error::Full(_))));
+        room.fits(50).unwrap();
+        assert_eq!(room.trash.list().len(), 2);
+        assert_eq!(room.gate.usage().trash_bytes, 40);
+        room.take(25).unwrap();
+        assert_eq!(room.trash.list().len(), 1);
+        assert_eq!(room.gate.take_freed(), 20);
+        assert_eq!(room.gate.take_freed(), 0);
+    }
+
+    #[test]
+    fn a_lenient_limit_refuses_nothing_and_keeps_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(dir.path(), 100);
+        std::fs::write(room.volume.join("old"), vec![0u8; 60]).unwrap();
+        let files = crate::files::VolumeFiles::new(room.volume.canonicalize().unwrap());
+        room.trash.put(&files, "/", &["old".into()]).unwrap();
+        room.gate.measured(150, 60, 5, Duration::ZERO);
+        room.gate.set_lenient(true);
+        room.fits(500).unwrap();
+        room.take(500).unwrap();
+        assert!(room.gate.usage().over && !room.gate.full());
+        assert_eq!(room.trash.list().len(), 1);
+        room.gate.set_lenient(false);
+        assert!(room.gate.full());
+        assert!(room.take(1).is_err());
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_does_not_stop_measuring() {
+        let gate = Gate::default();
+        gate.measured(1, 0, 5000, Duration::ZERO);
+        assert!(!gate.due(5001, 150));
+        assert!(gate.due(1000, 150));
     }
 
     #[test]

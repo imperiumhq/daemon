@@ -104,8 +104,7 @@ impl<'a> Upload<'a> {
             )));
         }
         if let Some(room) = files.room() {
-            room.take(size)?;
-            room.give(size);
+            room.fits(size)?;
         }
         let parent = target.parent().unwrap_or(files.root());
         files.make_dirs(parent)?;
