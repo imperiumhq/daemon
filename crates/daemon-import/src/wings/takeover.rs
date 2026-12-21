@@ -284,9 +284,22 @@ async fn report(panel: &Http, state: &str, journal: &Journal, message: Option<&s
         .map(|(id, e)| (id.to_string(), json!({"state": e.place, "note": e.note})))
         .collect();
     let body = json!({"state": state, "servers": servers, "message": message});
-    if let Err(e) = panel.post("/api/import/takeover/report", &body).await {
+    const PATH: &str = "/api/import/takeover/report";
+    let Err(e) = panel.post(PATH, &body).await else {
+        return;
+    };
+    let own = match own_voice(journal) {
+        Some(own) => own.post(PATH, &body).await.is_ok(),
+        None => false,
+    };
+    if !own {
         eprintln!("  the panel could not be told how it goes: {e}");
     }
+}
+
+fn own_voice(journal: &Journal) -> Option<Http> {
+    let key = format!("{}.{}", journal.node, journal.key);
+    Http::new(&journal.panel, &key, "the panel", false).ok()
 }
 
 fn saved_settings(paths: &Paths) -> anyhow::Result<Settings> {
@@ -367,6 +380,7 @@ async fn install(paths: &Paths, options: &Options, r: &Ready) -> anyhow::Result<
     let journal = Journal {
         panel: options.panel.clone(),
         token: options.token.clone(),
+        key: paired.token.clone(),
         node: paired.node_uuid,
         wings_config: options.config.clone(),
         port: options.port,

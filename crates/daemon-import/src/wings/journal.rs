@@ -25,6 +25,7 @@ pub struct Entry {
 pub struct Journal {
     pub panel: String,
     pub token: String,
+    pub key: String,
     pub node: Uuid,
     pub wings_config: PathBuf,
     pub port: u16,
@@ -82,6 +83,7 @@ mod tests {
         let mut j = Journal {
             panel: "https://panel.example.com".into(),
             token: "t".into(),
+            key: "k".into(),
             node: Uuid::from_u128(1),
             wings_config: "/etc/pterodactyl/config.yml".into(),
             port: 8090,
