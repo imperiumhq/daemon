@@ -1,7 +1,10 @@
 use compact_str::ToCompactString;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::within::{self, Last, Spot};
 
 pub mod ini;
 pub mod json;
@@ -642,28 +645,22 @@ pub fn from_egg(files: &serde_json::Value) -> Vec<ServerConfigurationFile> {
 }
 
 fn inside(volume: &Path, file: &str) -> Option<PathBuf> {
-    let mut path = volume.to_path_buf();
-    for part in Path::new(file.trim_start_matches('/')).components() {
-        match part {
-            Component::Normal(p) => path.push(p),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    let root = volume.canonicalize().ok()?;
-    let mut probe = path.parent()?.to_path_buf();
-    while !probe.exists() {
-        probe = probe.parent()?.to_path_buf();
-    }
-    if !probe.canonicalize().ok()?.starts_with(&root) {
+    let file = Path::new(file.trim_start_matches('/'));
+    let plain = |part: Component| matches!(part, Component::Normal(_) | Component::CurDir);
+    if !file.components().all(plain) {
         return None;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
-    {
-        return None;
-    }
-    Some(path)
+    within::resolve(volume, file, Last::Follow)
+        .ok()
+        .filter(|inside| !inside.as_os_str().is_empty())
+}
+
+fn read(spot: &Spot) -> std::io::Result<String> {
+    let mut content = String::new();
+    spot.read()?
+        .take(MAX_CONFIGURATION_FILE_SIZE + 1)
+        .read_to_string(&mut content)?;
+    Ok(content)
 }
 
 pub fn apply(
@@ -677,13 +674,14 @@ pub fn apply(
             tracing::warn!(server = %server.uuid, file = %config.file, "configuration file is outside the server");
             continue;
         };
-        let content = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                if meta.len() > MAX_CONFIGURATION_FILE_SIZE {
+        let there = within::spot(volume, &path);
+        let content = match there.as_ref().map(|spot| (spot, spot.stat())) {
+            Ok((spot, Ok(stat))) if stat.is_file() => {
+                if stat.size > MAX_CONFIGURATION_FILE_SIZE {
                     tracing::warn!(server = %server.uuid, file = %config.file, "configuration file is too big to edit");
                     continue;
                 }
-                match std::fs::read_to_string(&path) {
+                match read(spot) {
                     Ok(content) => content,
                     Err(err) => {
                         tracing::warn!(server = %server.uuid, file = %config.file, error = %err, "configuration file can't be read");
@@ -717,11 +715,14 @@ pub fn apply(
                 toml::TomlFileParser::process_file(&content, config, server)?
             }
         };
-        if let Some(parent) = path.parent() {
+        let full = volume.join(&path);
+        if let Some(parent) = full.parent() {
             crate::owner::make_dirs(volume, parent)?;
         }
-        std::fs::write(&path, updated)?;
-        crate::owner::hand_over(volume, &path);
+        within::spot(volume, &path)?
+            .overwrite(0o644)?
+            .write_all(&updated)?;
+        crate::owner::hand_over(volume, &full);
         written.push(config.file.to_string());
     }
     Ok(written)

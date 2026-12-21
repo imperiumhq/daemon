@@ -80,7 +80,7 @@ impl Backups {
     }
 
     pub async fn take(&self, uuid: Uuid, volume: PathBuf, reason: &str) -> Result<Manifest> {
-        let estimate = du(&volume);
+        let estimate = crate::quota::measure(&volume);
         let strategy = Strategy::Files {
             paths: vec![volume.clone()],
         };
@@ -151,19 +151,6 @@ impl Backups {
 
 fn failed(f: Failure) -> Error {
     Error::Runtime(format!("{}: {}", f.phase, f.message))
-}
-
-fn du(path: &std::path::Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_dir() {
-        std::fs::read_dir(path)
-            .map(|entries| entries.flatten().map(|e| du(&e.path())).sum())
-            .unwrap_or(0)
-    } else {
-        meta.len()
-    }
 }
 
 #[cfg(test)]
