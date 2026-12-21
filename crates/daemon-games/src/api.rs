@@ -281,25 +281,36 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn features(api: &Api) -> Vec<&'static str> {
+    let mut on = vec![
+        "backup-upload",
+        "mounts",
+        "suspend",
+        "disk-limit",
+        "install-state",
+        "server-status",
+    ];
+    let known = api.manager.runtime.known();
+    if known.is_none_or(|facts| facts.support.any()) {
+        on.push("limits");
+    }
+    if api.updates.supported() {
+        on.push("self-update");
+    }
+    on.extend(api.reporter.features());
+    on.extend(crate::jobs::FEATURES);
+    on.extend(crate::host::FEATURES);
+    on.extend(crate::logs::FEATURES);
+    on
+}
+
 async fn system(State(api): Shared) -> Json<Value> {
     let runtime = api.manager.runtime.ping().await.is_ok();
-    let mut features = vec!["backup-upload", "limits", "suspend", "server-status"];
-    if api.updates.supported() {
-        features.push("self-update");
-    }
-    for more in [
-        crate::report::FEATURES,
-        crate::jobs::FEATURES,
-        crate::host::FEATURES,
-        crate::logs::FEATURES,
-    ] {
-        features.extend_from_slice(more);
-    }
     let mut shown = json!({
         "version": api.version,
         "servers": api.manager.list().len(),
         "container_runtime": runtime,
-        "features": features,
+        "features": features(&api),
         "update": api.updates.progress(),
     });
     for (key, value) in crate::host::system(&api).await {

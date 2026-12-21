@@ -52,6 +52,10 @@ impl Support {
             oom: info.oom_kill_disable.unwrap_or(true) && !second,
         }
     }
+
+    pub fn any(self) -> bool {
+        self.memory || self.cpu || self.pids
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
