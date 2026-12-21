@@ -9,6 +9,7 @@ use crate::crash::CrashReport;
 use crate::manager::done_lines;
 use crate::model::{Install, PowerAction, ServerState};
 use crate::server::Server;
+use crate::upkeep::GRACE_HOURS;
 use crate::{Manager, Result, stats};
 
 const LOOK_AGAIN: Duration = Duration::from_secs(3);
@@ -35,8 +36,12 @@ impl Manager {
                 server.set_state(ServerState::Installing);
                 self.resume_install(&server);
             } else if !known {
-                self.note(&server, |r| r.install = Install::Done);
+                self.note(&server, |r| {
+                    r.install = Install::Done;
+                    r.disk_grace_hours = GRACE_HOURS;
+                });
             }
+            server.gate.set_lenient(self.lenient(&server));
         }
         if let Err(e) = self.runtime.check().await {
             warn!(error = %e, "Docker isn't ready, servers wait for it");

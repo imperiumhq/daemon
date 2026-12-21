@@ -105,7 +105,7 @@ pub struct Link {
     states: Mutex<States>,
     holds: Mutex<Holds>,
     health: Mutex<Health>,
-    modern: AtomicBool,
+    modern: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -128,7 +128,7 @@ impl Link {
             }),
             holds: Mutex::default(),
             health: Mutex::default(),
-            modern: AtomicBool::new(modern),
+            modern: Arc::new(AtomicBool::new(modern)),
         })
     }
 
@@ -138,6 +138,10 @@ impl Link {
 
     pub fn modern(&self) -> bool {
         self.modern.load(Ordering::Relaxed)
+    }
+
+    pub fn follow_modern(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.modern)
     }
 
     fn set_modern(&self, on: bool) {

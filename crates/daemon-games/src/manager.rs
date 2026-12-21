@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use daemon_protocol::StreamFrame;
@@ -29,6 +30,7 @@ pub struct Manager {
     frames: Option<mpsc::Sender<StreamFrame>>,
     pub(crate) starting: Semaphore,
     pub(crate) measuring: Semaphore,
+    panel: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Manager {
@@ -45,7 +47,18 @@ impl Manager {
             frames,
             starting: Semaphore::new(at_once),
             measuring: Semaphore::new(1),
+            panel: OnceLock::new(),
         })
+    }
+
+    pub fn follow_panel(&self, modern: Arc<AtomicBool>) {
+        let _ = self.panel.set(modern);
+    }
+
+    pub(crate) fn panel_shows_disks(&self) -> bool {
+        self.panel
+            .get()
+            .is_none_or(|modern| modern.load(Ordering::Relaxed))
     }
 
     pub fn node(&self) -> &Node {
@@ -508,7 +521,7 @@ impl Manager {
                 "this node's disk is full, so servers can't start".into(),
             ));
         }
-        if server.gate.limit() == 0 {
+        if server.gate.limit() == 0 || self.lenient(server) {
             return Ok(());
         }
         let due = server
@@ -520,8 +533,7 @@ impl Manager {
         }
         let stops = self.node().over_disk == crate::settings::OverDisk::Stop;
         if stops && server.gate.usage().over {
-            let trash = self.store.trash(server.uuid);
-            let _ = tokio::task::spawn_blocking(move || trash.empty()).await;
+            self.free_trash_for(server).await;
             let _ = tokio::time::timeout(MEASURE_WAIT, self.measure(server)).await;
             if server.gate.usage().over {
                 return Err(self.store.room(server.uuid).full());

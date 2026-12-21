@@ -69,6 +69,7 @@ impl Reporter {
 
     pub fn start(&self, manager: &Arc<Manager>) {
         if let Some(link) = &self.link {
+            manager.follow_panel(link.follow_modern());
             let watch = Watch::new(Arc::clone(manager), Arc::clone(link), crate::crash::now());
             tokio::spawn(watch.run());
             tokio::spawn(Arc::clone(link).run());

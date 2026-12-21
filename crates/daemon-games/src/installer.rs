@@ -180,7 +180,7 @@ impl Manager {
         if crate::quota::free(self.store.root()).is_some_and(|f| f < crate::quota::KEEP_FREE) {
             return Err(Error::Full("this node's disk is full".into()));
         }
-        if server.gate.usage().over {
+        if server.gate.full() {
             return Err(room.full());
         }
         self.fetch(server, &install.image, "install").await?;

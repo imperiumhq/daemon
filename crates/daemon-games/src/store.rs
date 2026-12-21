@@ -23,6 +23,7 @@ pub struct Record {
     pub install_error: Option<String>,
     pub files_changed: bool,
     pub applied: Option<ServerSpec>,
+    pub disk_grace_hours: u32,
 }
 
 impl Store {

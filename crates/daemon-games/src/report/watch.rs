@@ -259,6 +259,9 @@ impl Watch {
                 event
                     .properties
                     .insert("limitMiB".into(), json!(mib(usage.limit_bytes)));
+                if let grace @ 1.. = server.record().disk_grace_hours {
+                    event.properties.insert("graceHours".into(), json!(grace));
+                }
                 full.push(shown(&event, now));
             }
             seen.over = usage.over;
