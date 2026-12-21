@@ -103,7 +103,7 @@ pub fn to_file(
         Ok(bytes)
     });
     let ok = wait(&mut child, timeout);
-    let copied = copy.join().unwrap_or_else(|_| Ok(0));
+    let copied = copy.join().unwrap_or(Ok(0));
     let done = match copied {
         Ok(bytes) if bytes > limit => Err(anyhow::anyhow!("{what} needs more room than is free")),
         Ok(bytes) => finish(what, ok, err).map(|()| bytes),
