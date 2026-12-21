@@ -18,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const NO_ANSWER: &str = "the server did not answer";
 const UNEXPECTED: &str = "the server sent an unexpected reply";
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// Minecraft Java's server list ping.
@@ -63,6 +63,43 @@ pub struct Status {
     pub ping: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    pub players: u32,
+    pub slots: Option<u32>,
+}
+
+const COUNT_TIMEOUT: Duration = Duration::from_secs(4);
+const COUNT_TRIES: u32 = 2;
+
+pub fn address(spec: &crate::ServerSpec, port: u16) -> Option<SocketAddr> {
+    let binding = spec.ports.iter().find(|p| p.port == port)?;
+    let ip = match binding.ip.parse::<std::net::IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() => ip,
+        _ => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+pub async fn count(protocol: Protocol, address: SocketAddr) -> Option<Count> {
+    let asked = async {
+        for _ in 0..COUNT_TRIES {
+            let answer = match protocol {
+                Protocol::Source => source_info(address).await,
+                other => query(other, address).await,
+            };
+            if let Ok(status) = answer {
+                return status.players.map(|players| Count {
+                    players,
+                    slots: status.max.filter(|max| *max > 0),
+                });
+            }
+        }
+        None
+    };
+    timeout(COUNT_TIMEOUT, asked).await.ok().flatten()
+}
+
 pub async fn query(protocol: Protocol, address: SocketAddr) -> Result<Status, anyhow::Error> {
     match protocol {
         Protocol::Minecraft => minecraft(address).await,
@@ -78,6 +115,13 @@ static NULL: serde_json::Value = serde_json::Value::Null;
 /// A field of a JSON object, or null.
 fn at<'a>(value: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
     value.get(key).unwrap_or(&NULL)
+}
+
+fn amount(value: &serde_json::Value) -> Option<u32> {
+    let number = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
+    u32::try_from(number).ok()
 }
 
 fn elapsed(started: Instant) -> u64 {
@@ -211,9 +255,9 @@ async fn minecraft(address: SocketAddr) -> Result<Status, anyhow::Error> {
         if varint_from(&reply, &mut offset)? != 0 {
             return Err(anyhow::anyhow!(UNEXPECTED));
         }
-        let size = varint_from(&reply, &mut offset)? as usize;
+        let size = usize::try_from(varint_from(&reply, &mut offset)?)?;
         let body = reply
-            .get(offset..offset + size)
+            .get(offset..offset.saturating_add(size))
             .ok_or_else(|| anyhow::anyhow!(UNEXPECTED))?;
 
         serde_json::from_slice(body).map_err(|_| anyhow::anyhow!(UNEXPECTED))
@@ -230,8 +274,8 @@ async fn minecraft(address: SocketAddr) -> Result<Status, anyhow::Error> {
             "description",
         )))),
         version: at(at(&json, "version"), "name").as_str().map(String::from),
-        players: Some(at(players, "online").as_u64().unwrap_or(0) as u32),
-        max: Some(at(players, "max").as_u64().unwrap_or(0) as u32),
+        players: amount(at(players, "online")),
+        max: amount(at(players, "max")),
         list: at(players, "sample")
             .as_array()
             .map(|sample| {
@@ -308,8 +352,8 @@ async fn bedrock(address: SocketAddr) -> Result<Status, anyhow::Error> {
         )),
         map: field(7),
         version: field(3),
-        players: Some(fields.get(4).and_then(|f| f.parse().ok()).unwrap_or(0)),
-        max: Some(fields.get(5).and_then(|f| f.parse().ok()).unwrap_or(0)),
+        players: fields.get(4).and_then(|f| f.trim().parse().ok()),
+        max: fields.get(5).and_then(|f| f.trim().parse().ok()),
         ping: elapsed(started),
         ..Default::default()
     })
@@ -359,6 +403,12 @@ fn keyword(keywords: &str, prefix: &str) -> Option<u32> {
 }
 
 async fn source(address: SocketAddr) -> Result<Status, anyhow::Error> {
+    let mut status = source_info(address).await?;
+    status.list = source_players(address).await;
+    Ok(status)
+}
+
+async fn source_info(address: SocketAddr) -> Result<Status, anyhow::Error> {
     let started = Instant::now();
     let reply = a2s(address, b"\xFF\xFF\xFF\xFFTSource Engine Query\x00", true).await?;
     let ping = elapsed(started);
@@ -372,6 +422,9 @@ async fn source(address: SocketAddr) -> Result<Status, anyhow::Error> {
     cstring(&reply, &mut offset); // folder
     let game = cstring(&reply, &mut offset);
     offset += 2; // app id
+    if reply.len() < offset + 3 {
+        return Err(anyhow::anyhow!(UNEXPECTED));
+    }
     let mut players = byte(&reply, &mut offset) as u32;
     let mut max = byte(&reply, &mut offset) as u32;
     let bots = byte(&reply, &mut offset) as u32;
@@ -404,7 +457,7 @@ async fn source(address: SocketAddr) -> Result<Status, anyhow::Error> {
         players: Some(players.saturating_sub(bots)),
         bots: Some(bots),
         max: Some(max),
-        list: source_players(address).await,
+        list: Vec::new(),
         ping,
     })
 }
@@ -474,10 +527,16 @@ async fn cfx(address: SocketAddr) -> Result<Status, anyhow::Error> {
         .filter(|i| i.is_object())
         .ok_or_else(|| anyhow::anyhow!(NO_ANSWER))?;
     let ping = elapsed(started);
-    let players = get("players.json")
+    let listed = get("players.json")
         .await
-        .and_then(|p| p.as_array().cloned())
-        .unwrap_or_default();
+        .and_then(|p| p.as_array().cloned());
+    let count = match &listed {
+        Some(players) => u32::try_from(players.len()).ok(),
+        None => get("dynamic.json")
+            .await
+            .and_then(|d| amount(at(&d, "clients"))),
+    };
+    let players = listed.unwrap_or_default();
     let vars = at(&info, "vars");
     let name = at(vars, "sv_projectName")
         .as_str()
@@ -490,14 +549,8 @@ async fn cfx(address: SocketAddr) -> Result<Status, anyhow::Error> {
         name,
         map: at(vars, "mapname").as_str().map(String::from),
         version: at(&info, "server").as_str().map(String::from),
-        players: Some(players.len() as u32),
-        max: Some(
-            at(vars, "sv_maxClients")
-                .as_str()
-                .and_then(|m| m.parse().ok())
-                .or_else(|| at(vars, "sv_maxClients").as_u64().map(|m| m as u32))
-                .unwrap_or(0),
-        ),
+        players: count,
+        max: amount(at(vars, "sv_maxClients")),
         list: players
             .iter()
             .filter(|p| p.is_object())
@@ -546,6 +599,7 @@ async fn http_json(address: SocketAddr, path: &str) -> Option<serde_json::Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn varints_round_trip() {
@@ -575,6 +629,117 @@ mod tests {
         assert_eq!(keyword("mp300,cp42,v2500", "cp"), Some(42));
         assert_eq!(keyword("mp300,cp42", "mp"), Some(300));
         assert_eq!(keyword("cp", "cp"), None);
+    }
+
+    async fn minecraft_that_says(json: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let length = read_varint(&mut stream).await.unwrap();
+                let mut skip = vec![0; length as usize + 2];
+                stream.read_exact(&mut skip).await.unwrap();
+                let mut body = vec![0x00];
+                body.extend(varint(json.len() as i32));
+                body.extend(json.as_bytes());
+                let mut packet = varint(body.len() as i32);
+                packet.extend(body);
+                stream.write_all(&packet).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn players_the_game_does_not_tell_are_unknown_and_not_zero() {
+        let quiet = minecraft_that_says(r#"{"version":{"name":"Paper"}}"#).await;
+        let status = query(Protocol::Minecraft, quiet).await.unwrap();
+        assert_eq!((status.players, status.max), (None, None));
+        assert_eq!(count(Protocol::Minecraft, quiet).await, None);
+        let empty = minecraft_that_says(r#"{"players":{"online":0,"max":20}}"#).await;
+        assert_eq!(
+            count(Protocol::Minecraft, empty).await,
+            Some(Count {
+                players: 0,
+                slots: Some(20)
+            })
+        );
+        assert_eq!(count(Protocol::Tcp, empty).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_game_that_is_not_there_has_no_count() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        assert_eq!(count(Protocol::Minecraft, address).await, None);
+        assert_eq!(count(Protocol::Cfx, address).await, None);
+    }
+
+    async fn cfx_with(pages: &'static [(&'static str, &'static str)]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = vec![0; 1024];
+                let size = stream.read(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..size]).into_owned();
+                let page = pages
+                    .iter()
+                    .find(|(path, _)| head.starts_with(&format!("GET /{path} ")));
+                let reply = match page {
+                    Some((_, body)) => format!("HTTP/1.0 200 OK\r\n\r\n{body}"),
+                    None => "HTTP/1.0 404 Not Found\r\n\r\n".to_string(),
+                };
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn fivem_players_come_from_the_list_or_the_counter() {
+        const INFO: (&str, &str) = ("info.json", r#"{"vars":{"sv_maxClients":"48"}}"#);
+        let listed = cfx_with(&[INFO, ("players.json", r#"[{"name":"a"},{"name":"b"}]"#)]).await;
+        let counted = cfx_with(&[INFO, ("dynamic.json", r#"{"clients":5}"#)]).await;
+        let silent = cfx_with(&[INFO]).await;
+        let slots = Some(48);
+        assert_eq!(
+            count(Protocol::Cfx, listed).await,
+            Some(Count { players: 2, slots })
+        );
+        assert_eq!(
+            count(Protocol::Cfx, counted).await,
+            Some(Count { players: 5, slots })
+        );
+        assert_eq!(count(Protocol::Cfx, silent).await, None);
+    }
+
+    #[tokio::test]
+    async fn half_an_answer_from_a_source_game_is_no_count() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 1400];
+            while let Ok((_, from)) = socket.recv_from(&mut buffer).await {
+                let reply = b"\xFF\xFF\xFF\xFFI\x11name\0map\0dir\0game\0";
+                socket.send_to(reply, from).await.unwrap();
+            }
+        });
+        assert_eq!(count(Protocol::Source, address).await, None);
+    }
+
+    #[test]
+    fn only_ports_of_the_server_are_asked() {
+        let spec: crate::ServerSpec = serde_json::from_value(serde_json::json!({
+            "uuid": uuid::Uuid::new_v4(), "image": "a", "startup": "x",
+            "ports": [{"ip": "0.0.0.0", "port": 25565}, {"ip": "10.0.0.5", "port": 27016}]
+        }))
+        .unwrap();
+        let shown = |port| address(&spec, port).map(|a| a.to_string());
+        assert_eq!(shown(25565).as_deref(), Some("127.0.0.1:25565"));
+        assert_eq!(shown(27016).as_deref(), Some("10.0.0.5:27016"));
+        assert_eq!(shown(22), None);
     }
 
     #[tokio::test]
