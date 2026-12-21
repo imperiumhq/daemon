@@ -131,6 +131,7 @@ pub fn router(api: Arc<Api>) -> Router {
             "/api/transfers",
             post(crate::transfer::receive).layer(DefaultBodyLimit::disable()),
         )
+        .merge(crate::wings::public())
         .with_state(Arc::clone(&api));
 
     Router::new()
@@ -147,6 +148,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .merge(crate::jobs::routes())
         .merge(crate::host::routes())
         .merge(crate::logs::routes())
+        .merge(crate::wings::routes())
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
         .with_state(Arc::clone(&api))

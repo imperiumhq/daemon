@@ -41,6 +41,7 @@ pub mod transfer;
 pub mod trash;
 pub mod update;
 pub mod upload;
+pub mod wings;
 pub mod ws_control;
 
 pub use manager::Manager;
