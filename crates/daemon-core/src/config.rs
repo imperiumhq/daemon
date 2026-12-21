@@ -139,7 +139,12 @@ impl Default for UpdateConfig {
             pinned_version: None,
             automatic: true,
             check_interval_secs: 6 * 60 * 60,
-            allowed_hosts: vec![".imperiumpanel.com".into()],
+            allowed_hosts: vec![
+                ".imperiumpanel.com".into(),
+                "github.com".into(),
+                "objects.githubusercontent.com".into(),
+                "release-assets.githubusercontent.com".into(),
+            ],
         }
     }
 }
@@ -572,6 +577,9 @@ mod tests {
         assert!(updates.permits_host("panel.example", "panel.example"));
         assert!(updates.permits_host("panel.example", "releases.imperiumpanel.com"));
         assert!(updates.permits_host("panel.example", "imperiumpanel.com"));
+        assert!(updates.permits_host("panel.example", "github.com"));
+        assert!(updates.permits_host("panel.example", "release-assets.githubusercontent.com"));
+        assert!(!updates.permits_host("panel.example", "raw.githubusercontent.com"));
         assert!(!updates.permits_host("panel.example", "evil.example"));
         assert!(!updates.permits_host("panel.example", "notimperiumpanel.com"));
 
