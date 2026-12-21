@@ -5,7 +5,10 @@ the ArticNodes fork of Calagopus wings-rs (MIT). Ported code keeps its
 copyright in [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES).
 
 Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
-(won't port, with the reason).
+(won't port, with the reason). "Done" means the whole way works, from the
+panel to the node and back. A row says so when only the node does its part.
+Rows marked with * are written and have tests, but have not run on a real
+machine with a real panel yet.
 
 ## Pterodactyl eggs
 
@@ -18,13 +21,13 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 | Variable rules (required, string, integer, in, regex, max, between…) | panel side in Wings | done |
 | `config.files` parsers: properties, yaml, json, ini, xml, toml, file | `server/configuration/process/*` | done (ported) |
 | `*`, dotted and array keys in `config.files` | `server/configuration/process/mod.rs` | done (ported) |
-| Placeholders `{{server.build.*}}`, `{{env.X}}`, `{{config.docker.interface}}` | `server/configuration/process/mod.rs` | done (ported) |
+| Placeholders `{{server.build.*}}`, `{{env.X}}`, `{{config.docker.interface}}` | `server/configuration/process/mod.rs` | done* (ported, the interface is the real gateway of the servers' network) |
 | `config.startup.done` (string or array) | `server/mod.rs` | done |
 | `config.stop`: `^C`, `^^C`, `^X` signals or a command | `server/executor/docker` | done |
-| `config.logs`, `file_denylist` | `server/filesystem` | done (denylisted paths are locked in the files API and SFTP) |
+| `config.logs`, `file_denylist` | `server/filesystem` | partial (denylisted paths are locked in the files API and SFTP. `config.logs` is read and not used, the console comes from the container) |
 | `features` (eula, java_version, pid_limit…) passed to the panel | `server/configuration` | done (in `/api/eggs/parse` and the spec) |
 | `scripts.installation` with `/mnt/server` | `server/installation.rs` | done |
-| `/home/container`, uid 988, `STARTUP`, `SERVER_*`, `P_SERVER_*`, `TZ` | `server/executor/docker` | done (the volume goes to the egg's numeric user before each start, when running as root) |
+| `/home/container`, uid 988, `STARTUP`, `SERVER_*`, `P_SERVER_*`, `TZ` | `server/executor/docker` | done* (the node picks the user, an admin can set one per template. Files are handed over after installs, uploads, unpacking, restores and moves) |
 | Egg import endpoint and CLI | new | done (`POST /api/servers/from-egg`, `imperiumd games egg`) |
 | End to end: Paper, Rust, FiveM (txAdmin), Garry's Mod | new | done (`tests/eggs_live.rs`) |
 
@@ -35,20 +38,35 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 | Create, list, delete servers | `routes/api/servers` | done |
 | Power: start, stop, restart, kill | `routes/api/servers/_server_/power.rs` | done |
 | Commands | `.../commands.rs` | done |
-| Reinstall, install abort, install logs | `.../reinstall.rs`, `install/`, `logs/` | done (`POST /{uuid}/install/abort`) |
-| Sync from the panel | `.../sync.rs` | todo |
-| Utilization, version | `.../utilization.rs`, `version.rs` | partial (stats only) |
+| Reinstall, install abort, install logs | `.../reinstall.rs`, `install/`, `logs/` | done* (`POST /{uuid}/install/abort`, how it went survives a restart and is told to the panel) |
+| Start again after a reboot, wait for Docker | `server/state.rs` | done* |
+| Suspended servers | `server/mod.rs` | done* (no starts, commands, schedules, SFTP or uploads) |
+| Sync from the panel | `.../sync.rs` | n/a (the panel pushes every change and sends again what a node missed) |
+| Utilization, version | `.../utilization.rs`, `version.rs` | done* (live numbers on the console socket, one sample a minute to the panel) |
+| Reports to the panel: usage, states, crashes, activity, installs, moves, schedule runs | `remote/*` | done* (kept in a queue on disk while the panel is away, 32 MiB at most) |
 | Logs | `.../logs` | done |
 | Script run | `.../script.rs`, `server/script.rs` | todo |
-| Game queries: Minecraft Java and Bedrock, A2S, FiveM/RedM, TCP | `server/query.rs` (ArticNodes) | done (ported, `POST /{uuid}/query`) |
+| Game queries: Minecraft Java and Bedrock, A2S, FiveM/RedM, TCP | `server/query.rs` (ArticNodes) | done* (ported, `POST /{uuid}/query`. Players and slots go to the panel every minute, unknown when the game does not answer) |
 | Crash reports: last 40 lines without colours, auto-restart flag | `server/mod.rs` (ArticNodes) | done (restarts unless it crashed again within 60s) |
-| Crash history database | `server/state.rs` | done (last 20 per server, `GET /{uuid}/crashes`) |
+| Crash history database | `server/state.rs` | done* (last 20 per server, `GET /{uuid}/crashes`, each one told to the panel) |
 | Clean exit counts as a crash | `server/mod.rs` | done (unless the stop command was sent; `crash.clean_exit_is_crash`) |
-| Activity log | `server/activity.rs` | done (API changes, SFTP logins and changes, schedule runs; last 1000 per server) |
-| Permissions | `server/permissions.rs`, `routes/api/permissions` | todo |
-| Schedules in the daemon | `server/schedule/*` | partial (cron, command, power and backup tasks with delays; no conditions or event triggers yet) |
-| Transfers between nodes | `server/transfer.rs`, `routes/api/transfers` | done (one-time token from the receiver, sha256 checked, sender cleaned up) |
+| Activity log | `server/activity.rs` | done* (last 1000 per server on the node. SFTP changes, crash restarts and full disks go to the panel, which writes down its own actions itself) |
+| Permissions | `server/permissions.rs`, `routes/api/permissions` | partial (the panel checks them for the API. The node checks them for the console and SFTP) |
+| Schedules in the daemon | `server/schedule/*` | partial* (cron in any time zone, commands, power, backups and deleting files with delays. No conditions or event triggers) |
+| Transfers between nodes | `server/transfer.rs`, `routes/api/transfers` | done* (one-time token, sha256 checked, the old copy goes only after the new node confirmed it. Everything is packed to a file first, so both nodes need room for a second copy) |
 | Env overrides | `config.rs` | done (`IMPERIUM_GAMES_*` over `games.toml`) |
+| Import files from another host over SFTP, FTP and FTPS | new | done* (public addresses only, any SSH host key is accepted, FTPS needs a valid certificate) |
+
+## Containers
+
+| Feature | wings-rs path | Status |
+| --- | --- | --- |
+| Memory with overhead, CPU, swap, IO weight, threads, OOM switch, process limit | `server/executor/docker` | done* (memory and CPU change on a running server. What a machine can not do is listed in `unmet`) |
+| Mounts with an allow list | `server/configuration` | done* (`allowed_mounts` in `games.toml`) |
+| Dropped capabilities, no new privileges, read-only root, small `/tmp` | `server/executor/docker` | done* |
+| Own network, forced outgoing address, servers kept apart | `server/executor/docker` | done* |
+| Capped container logs | `server/executor/docker` | done* |
+| Image refresh and registry logins | `server/executor/docker` | done* |
 
 ## Console
 
@@ -67,14 +85,14 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 | Rename, copy, copy many, symlink, stat, chmod | same | partial (rename, copy, chmod, recursive delete) |
 | Compress and extract (zip, tar, gz, xz, zstd, 7z, rar) | `server/filesystem/archive` | partial (zip, tar, tar.gz, tar.zst, tar.xz, tar.bz2; 7z opens only; rar n/a: unrar's licence forbids it in AGPL code) |
 | Pull from URL | `server/filesystem/pull` | done (private addresses refused, redirects checked, sha256 and sha512 verified) |
-| Trash | `server/filesystem/trash.rs` | done (list, restore, delete, empty) |
+| Trash | `server/filesystem/trash.rs` | done (list, restore, delete, empty, emptied after a set number of days) |
 | Diff and revisions | `server/diff`, `files/revisions` | todo |
 | Search, match counting, ignore matches | `files/search.rs`, `ignore_matches.rs` | partial (names and contents with match counts) |
 | Directory sizes, largest directories, fingerprints, lines | `files/*` | partial (directory sizes) |
 | SQLite query on server files | `server/filesystem/sqlite` | todo |
 | Upload and download tokens | `routes/upload`, `routes/download` | done (one-time signed links for files, uploads and backups) |
 | Msgpack transmission mode | `routes` | todo |
-| Disk limiters: btrfs, xfs, zfs, fuse quota | `server/filesystem/limiter` | todo |
+| Disk limiters: btrfs, xfs, zfs, fuse quota | `server/filesystem/limiter` | partial* (the node measures and refuses writes over the limit, and stops a server that stays over. No filesystem quotas, so a game can go over for a moment) |
 | Disk limiter migration command | `commands/migrate_disk_limiter.rs` | todo |
 
 ## Backups
@@ -103,19 +121,21 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 
 | Feature | wings-rs path | Status |
 | --- | --- | --- |
-| SFTP | `ssh/sftp` | done (argon2 passwords and keys, jailed per server, read-only users) |
+| SFTP | `ssh/sftp` | done* (the panel decides about every login with a password or key, rights per person, revoked within seconds, closed after 5 minutes without the panel. A node without a panel uses its own list of users) |
 | Shell, exec | `ssh/shell.rs`, `ssh/exec.rs` | todo |
-| Connection limiter | `ssh/limiter.rs` | done (address cooldown after 10 bad logins, 6 sessions a user, 256 connections) |
+| Connection limiter | `ssh/limiter.rs` | done (address cooldown after 10 bad logins, 120 offered keys a minute, 6 sessions a user, 256 connections) |
 | `.wings` CLI over SSH | `ssh/cli` | todo |
 
 ## Node
 
 | Feature | wings-rs path | Status |
 | --- | --- | --- |
-| System overview, stats websocket, logs | `routes/api/system` | partial (`/api/system`) |
+| System overview, stats websocket, logs | `routes/api/system` | partial* (`/api/system` with the machine's real numbers, `/api/system/logs` with the daemon's own log. No stats websocket) |
 | Collaborative editing | `server/collab` | todo |
 | Self-upgrade | `routes/api/system/upgrade` | done (daemon-selfupdate, signed) |
 | Diagnostics | `commands/diagnostics.rs` | partial (`imperiumd doctor`) |
-| Service install | `commands/service_install.rs` | done (`imperiumd enrol` writes the unit) |
-| Configure command | `commands/configure.rs` | done (`imperiumd games init`) |
+| Service install | `commands/service_install.rs` | done (the rcon.sh installer writes the unit for `imperiumd games serve`. `imperiumd enrol` writes one for `imperiumd run`, which is something else) |
+| Configure command | `commands/configure.rs` | done (`imperiumd games init`, pairing with a panel is done by the installer) |
+| Take over a machine that runs Wings | new | partial (`imperiumd wings`, see `scripts/wings.sh`) |
+| TLS for the node's API | `tls.rs` | todo (put a proxy in front, or keep the panel and node on a private network) |
 | Shell completions | `commands/completions.rs` | todo |
