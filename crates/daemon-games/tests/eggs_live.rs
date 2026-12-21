@@ -125,7 +125,6 @@ async fn paper_installs_and_boots() {
         "minecraft/egg-paper.json",
         serde_json::json!({
             "image": "Java 25",
-            "user": "0",
             "limits": {"memory_mb": 2048},
             "ports": [{"ip": "127.0.0.1", "port": 25599}]
         }),
@@ -147,7 +146,6 @@ async fn fivem_with_txadmin_installs_and_boots() {
         &live,
         "gta/egg-pterodactyl-five-m.json",
         serde_json::json!({
-            "user": "0",
             "variables": {"FIVEM_LICENSE": "cfxk_imperium_live_test", "TXADMIN_ENABLE": "1"},
             "limits": {"memory_mb": 4096},
             "ports": [{"ip": "127.0.0.1", "port": 30120, "protocol": "both"}, {"ip": "127.0.0.1", "port": 40120}]
@@ -170,7 +168,6 @@ async fn garrys_mod_installs_and_boots() {
         &live,
         "source-engine/egg-garrys-mod.json",
         serde_json::json!({
-            "user": "0",
             "limits": {"memory_mb": 4096},
             "ports": [{"ip": "127.0.0.1", "port": 27515, "protocol": "both"}]
         }),
@@ -192,7 +189,6 @@ async fn rust_installs_and_boots() {
         &live,
         "rust/egg-rust.json",
         serde_json::json!({
-            "user": "0",
             "variables": {"RCON_PASS": "imperiumlive", "WORLD_SIZE": "1000"},
             "limits": {"memory_mb": 12288},
             "ports": [{"ip": "127.0.0.1", "port": 28515, "protocol": "both"}]

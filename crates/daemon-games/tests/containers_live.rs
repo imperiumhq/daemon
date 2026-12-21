@@ -189,6 +189,197 @@ async fn a_daemon_restart_picks_running_servers_back_up() {
 }
 
 #[tokio::test]
+async fn a_start_goes_on_when_the_caller_leaves() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    let left = tokio::time::timeout(
+        Duration::from_millis(1),
+        manager.power(uuid, PowerAction::Start),
+    )
+    .await;
+    assert!(left.is_err());
+    let mut state = server.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        state.wait_for(|s| *s == ServerState::Running),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_kill_cuts_a_slow_stop_short() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec("while true; do sleep 1; done");
+    spec.install = None;
+    spec.stop.timeout_secs = 300;
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    let going = manager.power_soon(uuid, PowerAction::Restart).await;
+    assert_eq!(going.unwrap(), ServerState::Stopping);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let began = std::time::Instant::now();
+    manager.power(uuid, PowerAction::Kill).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(20));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.state(), ServerState::Offline);
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_was_running_comes_back_and_a_stopped_one_does_not() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = manager(dir.path()).await;
+    let mut uuids = Vec::new();
+    for _ in 0..2 {
+        let mut spec = spec(ECHO);
+        spec.install = None;
+        uuids.push(spec.uuid);
+        first.create(spec).await.unwrap();
+    }
+    let (running, stopped) = (uuids[0], uuids[1]);
+    for uuid in &uuids {
+        first.power(*uuid, PowerAction::Start).await.unwrap();
+    }
+    first.power(stopped, PowerAction::Stop).await.unwrap();
+    first.shutdown().await;
+    let saved = std::fs::read(dir.path().join(format!("states/{running}.json"))).unwrap();
+    first.power(running, PowerAction::Kill).await.unwrap();
+    std::fs::write(dir.path().join(format!("states/{running}.json")), saved).unwrap();
+
+    let second = manager(dir.path()).await;
+    second.load().await.unwrap();
+    let mut state = second.get(running).unwrap().watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        state.wait_for(|s| *s == ServerState::Running),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(second.get(stopped).unwrap().state(), ServerState::Offline);
+    for uuid in uuids {
+        second.delete(uuid).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn limits_change_while_the_server_runs() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    spec.limits.memory_mb = 256;
+    let uuid = spec.uuid;
+    let server = manager.create(spec.clone()).await.unwrap();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    spec.limits.memory_mb = 512;
+    spec.limits.cpu_percent = 50;
+    spec.startup = "sleep 1".into();
+    manager.update(spec).await.unwrap();
+    let shown = server.summary();
+    assert_eq!(shown.pending_restart, ["startup"], "{:?}", shown.unmet);
+    manager.power(uuid, PowerAction::Kill).await.unwrap();
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn suspending_stops_the_server_and_keeps_it_off() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    let uuid = spec.uuid;
+    let server = manager.create(spec.clone()).await.unwrap();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    spec.suspended = true;
+    manager.update(spec).await.unwrap();
+    let mut state = server.watch_state();
+    tokio::time::timeout(Duration::from_secs(30), state.wait_for(|s| !s.is_up()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manager.power(uuid, PowerAction::Start).await.is_err());
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_game_server_can_write_its_own_files() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec("true");
+    spec.egg = Some(Default::default());
+    spec.image = std::env::var("IMPERIUM_LIVE_YOLK")
+        .unwrap_or_else(|_| "ghcr.io/pterodactyl/yolks:debian".into());
+    spec.startup = "echo more >> installed.txt && touch made && echo written && sleep 30".into();
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    let mut state = server.watch_state();
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        state.wait_for(|s| *s == ServerState::Offline),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(server.install_error(), None);
+    let mut events = server.console.subscribe();
+    manager.power(uuid, PowerAction::Start).await.unwrap();
+    until(
+        &mut events,
+        |e| matches!(e, Event::Console(line) if line.trim() == "written"),
+    )
+    .await;
+    assert!(manager.store.volume(uuid).join("made").exists());
+    manager.power(uuid, PowerAction::Kill).await.unwrap();
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_image_says_so_and_leaves_the_server_off() {
+    if socket().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let mut spec = spec(ECHO);
+    spec.install = None;
+    spec.image = "ghcr.io/imperiumhq/there-is-no-such-image:1".into();
+    let uuid = spec.uuid;
+    let server = manager.create(spec).await.unwrap();
+    let e = manager.power(uuid, PowerAction::Start).await.unwrap_err();
+    assert!(e.to_string().contains("could not download"), "{e}");
+    assert_eq!(server.state(), ServerState::Offline);
+    manager.delete(uuid).await.unwrap();
+}
+
+#[tokio::test]
 async fn typing_the_stop_command_stops_and_a_clean_exit_crashes() {
     if socket().is_none() {
         return;
