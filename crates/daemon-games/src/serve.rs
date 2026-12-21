@@ -94,6 +94,7 @@ pub async fn serve(
         backups: backups.clone(),
         activity: Some(Arc::clone(&activity)),
     });
+    schedules.schedules.report_to(Arc::clone(&reporter));
     Arc::clone(&schedules).start();
 
     let api = Arc::new(Api {
@@ -110,6 +111,7 @@ pub async fn serve(
         updates: Arc::clone(&options.updates),
         reporter: Arc::clone(&reporter),
         sftp: desk,
+        logs: crate::logs::Logs::open(&options.token).await,
         jobs: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),

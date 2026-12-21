@@ -35,6 +35,7 @@ pub struct Api {
     pub updates: Arc<crate::update::Updates>,
     pub reporter: Arc<crate::report::Reporter>,
     pub sftp: Arc<crate::sftp::Desk>,
+    pub logs: crate::logs::Logs,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub token: String,
     pub version: String,
@@ -152,7 +153,6 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/eggs/parse", post(parse_egg))
         .merge(crate::sftp::routes())
         .merge(crate::jobs::routes())
-        .merge(crate::host::routes())
         .merge(crate::logs::routes())
         .merge(crate::wings::routes())
         .nest("/api/servers", servers)
@@ -300,8 +300,9 @@ fn features(api: &Api) -> Vec<&'static str> {
     }
     on.extend(api.reporter.features());
     on.extend(crate::jobs::FEATURES);
-    on.extend(crate::host::FEATURES);
-    on.extend(crate::logs::FEATURES);
+    if api.logs.works() {
+        on.push("logs");
+    }
     on
 }
 
@@ -897,17 +898,12 @@ async fn create_directory(
 async fn list_schedules(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
     api.manager.get(uuid)?;
     let all = api.schedules.schedules.list(uuid);
-    let now = time::OffsetDateTime::now_utc();
+    let now = crate::crash::now();
     let shown: Vec<Value> = all
         .into_iter()
         .map(|s| {
-            let next = crate::cron::Cron::parse(&s.cron)
-                .ok()
-                .filter(|_| s.enabled)
-                .and_then(|c| c.next_after(now))
-                .map(|t| t.unix_timestamp());
             let mut v = json!(s);
-            v["next_run_at"] = json!(next);
+            v["next_run_at"] = json!(s.next_run(now));
             v
         })
         .collect();
