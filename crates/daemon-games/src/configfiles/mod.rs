@@ -718,9 +718,10 @@ pub fn apply(
             }
         };
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::owner::make_dirs(volume, parent)?;
         }
         std::fs::write(&path, updated)?;
+        crate::owner::hand_over(volume, &path);
         written.push(config.file.to_string());
     }
     Ok(written)
