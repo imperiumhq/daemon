@@ -112,6 +112,14 @@ impl Schedules {
         self.dir.join(format!("{server}.json"))
     }
 
+    pub fn busy(&self) -> bool {
+        !self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub fn list(&self, server: Uuid) -> Vec<Schedule> {
         std::fs::read(self.file(server))
             .ok()

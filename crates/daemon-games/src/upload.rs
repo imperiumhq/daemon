@@ -647,6 +647,10 @@ impl Uploads {
         self.lock().get(&(server, id.to_string())).map(view)
     }
 
+    pub fn running(&self) -> bool {
+        self.lock().values().any(|s| s.outcome.is_none())
+    }
+
     pub fn cancel(&self, server: Uuid, id: &str) {
         if let Some(slot) = self.lock().remove(&(server, id.to_string()))
             && let Some(abort) = slot.abort

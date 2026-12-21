@@ -119,6 +119,10 @@ impl Tasks {
         Some(view(id, kind, &now, alive))
     }
 
+    pub fn running(&self) -> bool {
+        self.lock().values().any(Task::running)
+    }
+
     pub fn forget_server(&self, server: Uuid) {
         self.lock().retain(|_, task| {
             if task.server == server {

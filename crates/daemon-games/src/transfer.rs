@@ -70,6 +70,14 @@ impl Transfers {
         }
     }
 
+    pub fn running(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| !matches!(s.stage, Stage::Done | Stage::Failed))
+    }
+
     fn begin(&self, uuid: Uuid, target: &str) -> Result<()> {
         let mut all = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = all.get(&uuid)
