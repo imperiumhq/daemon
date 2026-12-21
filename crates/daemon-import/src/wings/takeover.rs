@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use daemon_core::{BuildInfo, Paths};
 use daemon_games::model::ServerSpec;
+use daemon_games::report::panel::Panel;
+use daemon_games::secure::{Channel, Files};
 use daemon_games::settings::{write_private, Settings};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -17,6 +19,7 @@ use super::roll::{hand_over, Outcome};
 
 const UNIT: &str = "imperiumd.service";
 const WINGS: &str = "wings.service";
+const TELL: Duration = Duration::from_secs(30);
 const NEEDED: [(&str, &str); 4] = [
     ("limits", "apply every limit"),
     ("mounts", "bind mounts"),
@@ -172,9 +175,12 @@ fn describe(r: &Ready, options: &Options) {
         println!("  warning:   {name} is not in Imperium. Sync the import again, or Wings has to keep running for it");
     }
     if options.panel.starts_with("http://") {
-        println!("  warning:   the panel is reached over http, so keys travel unencrypted");
+        println!("  warning:   the panel is reached over http, so others on the way can read the key it hands out here. The panel changes that key once it reaches this machine encrypted");
     }
-    println!("  note:      the panel talks to imperiumd over http. Keep port {} closed for everyone but the panel", options.port);
+    println!(
+        "  note:      the panel reaches imperiumd on port {} and encrypts that connection by itself, so the port has to be open for the panel",
+        options.port
+    );
 }
 
 pub async fn check(paths: &Paths, options: &Options) -> anyhow::Result<()> {
@@ -277,29 +283,44 @@ async fn forget(ours: &Ours, data: &Path, uuid: Uuid) -> anyhow::Result<()> {
     }
 }
 
-async fn report(panel: &Http, state: &str, journal: &Journal, message: Option<&str>) {
+async fn report(
+    panel: &Http,
+    own: Option<Panel>,
+    state: &str,
+    journal: &Journal,
+    message: Option<&str>,
+) {
     let servers: BTreeMap<String, Value> = journal
         .servers
         .iter()
         .map(|(id, e)| (id.to_string(), json!({"state": e.place, "note": e.note})))
         .collect();
     let body = json!({"state": state, "servers": servers, "message": message});
-    const PATH: &str = "/api/import/takeover/report";
-    let Err(e) = panel.post(PATH, &body).await else {
+    let Err(e) = panel.post("/api/import/takeover/report", &body).await else {
         return;
     };
-    let own = match own_voice(journal) {
-        Some(own) => own.post(PATH, &body).await.is_ok(),
+    let told = match own {
+        Some(own) => own
+            .post("/api/daemon/takeover", &body, TELL)
+            .await
+            .is_ok_and(|reply| reply.ok()),
         None => false,
     };
-    if !own {
+    if !told {
         eprintln!("  the panel could not be told how it goes: {e}");
     }
 }
 
-fn own_voice(journal: &Journal) -> Option<Http> {
-    let key = format!("{}.{}", journal.node, journal.key);
-    Http::new(&journal.panel, &key, "the panel", false).ok()
+fn own_voice(paths: &Paths) -> Option<Panel> {
+    let dir = &paths.config_dir;
+    let key = std::fs::read_to_string(dir.join("games.token")).ok()?;
+    let files = Files {
+        key: None,
+        conf: Some(dir.join("node.conf")),
+    };
+    Panel::load(dir, Channel::open(key.trim(), files).ok()?)
+        .ok()
+        .flatten()
 }
 
 fn saved_settings(paths: &Paths) -> anyhow::Result<Settings> {
@@ -466,11 +487,25 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
     systemctl(&["restart", UNIT])?;
     let here = ours(paths, journal.port)?;
     if let Err(e) = wait_for(&here).await {
-        report(&r.panel, "failed", &journal, Some(&e.to_string())).await;
+        report(
+            &r.panel,
+            own_voice(paths),
+            "failed",
+            &journal,
+            Some(&e.to_string()),
+        )
+        .await;
         return Err(e);
     }
     if let Err(e) = able(&here).await {
-        report(&r.panel, "failed", &journal, Some(&e.to_string())).await;
+        report(
+            &r.panel,
+            own_voice(paths),
+            "failed",
+            &journal,
+            Some(&e.to_string()),
+        )
+        .await;
         return Err(e);
     }
     let reach: Reach = r
@@ -483,7 +518,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
             journal.port,
             reach.why.unwrap_or_default()
         );
-        report(&r.panel, "failed", &journal, Some(&why)).await;
+        report(&r.panel, own_voice(paths), "failed", &journal, Some(&why)).await;
         anyhow::bail!("{why}");
     }
     println!("  the panel reaches this machine");
@@ -501,7 +536,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
     for (i, spec) in order.into_iter().enumerate() {
         journal.set(spec.uuid, Place::Moving, None);
         journal.save(&paths.state_dir)?;
-        report(&r.panel, "moving", &journal, None).await;
+        report(&r.panel, own_voice(paths), "moving", &journal, None).await;
         let outcome = match here.know(spec).await {
             Err(e) => Outcome::Kept(e.to_string()),
             Ok(()) if status.contains_key(&spec.uuid) => {
@@ -537,7 +572,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
         } else {
             format!("Wings still has {} servers that are not in Imperium, so it keeps running. Sync the import, then run the command again.", r.strangers.len())
         };
-        report(&r.panel, "partly", &journal, Some(&why)).await;
+        report(&r.panel, own_voice(paths), "partly", &journal, Some(&why)).await;
         println!("{why}");
         return Ok(());
     }
@@ -550,7 +585,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
     wait_for(&here).await?;
     journal.finished = true;
     journal.save(&paths.state_dir)?;
-    report(&r.panel, "done", &journal, None).await;
+    report(&r.panel, own_voice(paths), "done", &journal, None).await;
     println!("Done. Every server on this machine runs on Imperium. Wings is stopped, but still installed.");
     println!("To go back: sudo imperiumd wings rollback");
     Ok(())
@@ -585,7 +620,7 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
     }
     println!();
     let panel = Http::new(&journal.panel, &journal.token, "the panel", false)?;
-    report(&panel, "rolling_back", &journal, None).await;
+    report(&panel, own_voice(paths), "rolling_back", &journal, None).await;
     let here = ours(paths, journal.port)?;
     let mut settings = saved_settings(paths)?;
     if settings.sftp_listen.take().is_some() {
@@ -605,7 +640,7 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
     }
     if !up {
         let why = "Wings did not come back. Run 'journalctl -u wings' to see why. The servers still run on Imperium.";
-        report(&panel, "failed", &journal, Some(why)).await;
+        report(&panel, own_voice(paths), "failed", &journal, Some(why)).await;
         anyhow::bail!("{why}");
     }
     journal.finished = false;
@@ -635,13 +670,14 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
     if stuck > 0 {
         let why =
             format!("{stuck} servers could not go back. Look at them, then run the command again.");
-        report(&panel, "failed", &journal, Some(&why)).await;
+        report(&panel, own_voice(paths), "failed", &journal, Some(&why)).await;
         anyhow::bail!("{why}");
     }
     for id in &new {
         super::roll::Side::stop(&here, *id).await.ok();
     }
     systemctl(&["disable", "--now", UNIT])?;
+    let own = own_voice(paths);
     for id in &ids {
         let _ = std::fs::remove_file(prepare::spec_file(&data, *id));
     }
@@ -652,7 +688,7 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
         let _ = std::fs::remove_file(paths.config_dir.join(file));
     }
     systemctl(&["daemon-reload"])?;
-    report(&panel, "rolled_back", &journal, None).await;
+    report(&panel, own, "rolled_back", &journal, None).await;
     std::fs::remove_file(super::journal::path(&paths.state_dir))?;
     println!();
     println!("Done. Wings runs every server again, and SFTP is back on Wings.");
@@ -675,6 +711,23 @@ mod tests {
         assert_eq!(missing(&some).len(), 1);
         let all = json!({"features": ["limits", "mounts", "suspend", "sftp-panel", "x"]});
         assert!(missing(&all).is_empty());
+    }
+
+    #[test]
+    fn the_machine_speaks_with_the_key_it_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        assert!(own_voice(&paths).is_none());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_dir.join("games.token"), "new-key\n").unwrap();
+        assert!(own_voice(&paths).is_none());
+        std::fs::write(
+            paths.config_dir.join("node.conf"),
+            prepare::node_conf("https://panel.example.com", Uuid::new_v4(), "10.0.0.2"),
+        )
+        .unwrap();
+        let own = own_voice(&paths).unwrap();
+        assert_eq!(own.url(), "https://panel.example.com");
     }
 
     #[test]
