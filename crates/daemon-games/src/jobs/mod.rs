@@ -21,7 +21,7 @@ use self::ssh::{HostKey, Met, Ssh};
 use crate::api::{Api, Reply, Shared, volume};
 use crate::{Error, Result};
 
-pub const FEATURES: &[&str] = &["schedule-delete-files", "remote-import"];
+pub const FEATURES: &[&str] = &["schedule-delete-files", "remote-import", "keep-files"];
 const KIND: &str = "remote";
 const CONNECT: Duration = Duration::from_secs(15);
 const STALLED: Duration = Duration::from_secs(60);

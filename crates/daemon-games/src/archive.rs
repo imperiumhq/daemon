@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::files::VolumeFiles;
 use crate::quota::Metered;
@@ -26,6 +26,7 @@ pub enum Format {
     TarBz2,
     #[serde(rename = "7z", alias = "seven_z")]
     SevenZ,
+    Gz,
 }
 
 impl Format {
@@ -38,6 +39,7 @@ impl Format {
             Format::TarXz => "tar.xz",
             Format::TarBz2 => "tar.bz2",
             Format::SevenZ => "7z",
+            Format::Gz => "gz",
         }
     }
 
@@ -58,6 +60,8 @@ impl Format {
             Some(Format::Tar)
         } else if lower.ends_with(".zip") || lower.ends_with(".jar") {
             Some(Format::Zip)
+        } else if lower.ends_with(".gz") {
+            Some(Format::Gz)
         } else {
             None
         }
@@ -115,7 +119,7 @@ pub fn compress(
             if n.contains('/') || n == ".." {
                 return Err(Error::Invalid(format!("bad archive name {n:?}")));
             }
-            if Format::guess(n).is_some() {
+            if Format::guess(n).is_some_and(|f| f != Format::Gz) {
                 n.to_string()
             } else {
                 format!("{n}.{}", format.extension())
@@ -205,9 +209,9 @@ fn write_archive(
             let bz = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
             tar_into(base, paths, bz)?.finish()?.flush()?;
         }
-        Format::SevenZ => {
+        Format::SevenZ | Format::Gz => {
             return Err(Error::Invalid(
-                "7z archives can be opened but not made; pick zip or a tar format".into(),
+                "7z and gz files can be opened but not made; pick zip or a tar format".into(),
             ));
         }
     }
@@ -241,7 +245,24 @@ fn safe(rel: &Path) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Unpacked {
+    pub entries: usize,
+    pub skipped: usize,
+}
+
+struct Opening<'a> {
+    files: &'a VolumeFiles,
+    dest: PathBuf,
+    keep: bool,
+    done: Unpacked,
+}
+
 pub fn decompress(files: &VolumeFiles, root: &str, file: &str) -> Result<usize> {
+    unpack(files, root, file, true).map(|done| done.entries)
+}
+
+pub fn unpack(files: &VolumeFiles, root: &str, file: &str, overwrite: bool) -> Result<Unpacked> {
     let archive = files.real(&format!("{}/{}", root.trim_end_matches('/'), file))?;
     let format = Format::guess(file)
         .ok_or_else(|| Error::Invalid(format!("{file} isn't an archive this daemon can open")))?;
@@ -254,58 +275,191 @@ pub fn decompress(files: &VolumeFiles, root: &str, file: &str) -> Result<usize> 
         )));
     }
     files.writable()?;
-    let dest = files.real_dir(root)?;
+    let mut into = Opening {
+        files,
+        dest: files.real_dir(root)?,
+        keep: !overwrite,
+        done: Unpacked::default(),
+    };
     let reader = BufReader::new(File::open(&archive)?);
     let unpacked = match format {
-        Format::Zip => unzip(files, reader, &dest),
-        Format::Tar => untar(files, reader, &dest),
-        Format::TarGz => untar(files, flate2::read::GzDecoder::new(reader), &dest),
-        Format::TarZst => untar(files, zstd::Decoder::new(reader)?, &dest),
-        Format::TarXz => untar(files, lzma_rust2::XzReader::new(reader, true), &dest),
-        Format::TarBz2 => untar(files, bzip2::read::MultiBzDecoder::new(reader), &dest),
-        Format::SevenZ => un7z(files, File::open(&archive)?, &dest),
+        Format::Zip => into.unzip(reader),
+        Format::Tar => into.untar(reader),
+        Format::TarGz => into.untar(flate2::read::MultiGzDecoder::new(reader)),
+        Format::TarZst => into.untar(zstd::Decoder::new(reader)?),
+        Format::TarXz => into.untar(lzma_rust2::XzReader::new(reader, true)),
+        Format::TarBz2 => into.untar(bzip2::read::MultiBzDecoder::new(reader)),
+        Format::SevenZ => into.un7z(File::open(&archive)?),
+        Format::Gz => into.gunzip(&archive, flate2::read::MultiGzDecoder::new(reader)),
     };
-    unpacked.map_err(|e| quota(files, e))
+    unpacked.map_err(|e| quota(files, e))?;
+    Ok(into.done)
 }
 
-fn un7z(files: &VolumeFiles, file: File, dest: &Path) -> Result<usize> {
-    let mut archive = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
-        .map_err(|e| Error::Invalid(format!("couldn't read the 7z archive: {e}")))?;
-    let total: u64 = archive.archive().files.iter().map(|f| f.size()).sum();
-    if total > MAX_EXTRACTED {
-        return Err(Error::Invalid("the archive holds more than 50 GiB".into()));
+fn too_much() -> Error {
+    Error::Invalid("the archive holds more than 50 GiB".into())
+}
+
+impl Opening<'_> {
+    fn kept(&mut self, target: &Path) -> bool {
+        let kept = self.keep && std::fs::symlink_metadata(target).is_ok();
+        self.done.skipped += usize::from(kept);
+        kept
     }
-    let mut count = 0;
-    let mut failed = None;
-    archive
-        .for_each_entries(|entry, reader| {
-            let Some(rel) = safe(Path::new(entry.name())) else {
-                std::io::copy(reader, &mut std::io::sink())?;
-                return Ok(true);
-            };
-            let target = match place(files, dest, &rel) {
-                Ok(t) => t,
-                Err(e) => {
+
+    fn gunzip(&mut self, archive: &Path, reader: impl Read) -> Result<()> {
+        let name = archive.file_stem().unwrap_or_default();
+        let target = place(self.files, &self.dest, Path::new(name))?;
+        if self.kept(&target) {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            return Err(Error::Conflict(format!(
+                "{} is a folder",
+                self.files.inside(&target)
+            )));
+        }
+        let partial = self.dest.join(format!(".{}.part", uuid::Uuid::new_v4()));
+        let mut out = Metered::new(File::create_new(&partial)?, self.files.room());
+        let copied = std::io::copy(&mut reader.take(MAX_EXTRACTED + 1), &mut out);
+        let put = match copied {
+            Ok(bytes) if bytes > MAX_EXTRACTED => Err(too_much()),
+            Ok(_) => {
+                replace(self.files, &target);
+                std::fs::rename(&partial, &target).map_err(Error::Io)
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = put {
+            let _ = std::fs::remove_file(&partial);
+            self.files.shrink(out.taken);
+            return Err(e);
+        }
+        self.files.hand_over(&target);
+        self.done.entries = 1;
+        Ok(())
+    }
+
+    fn un7z(&mut self, file: File) -> Result<()> {
+        let mut archive =
+            sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
+                .map_err(|e| Error::Invalid(format!("couldn't read the 7z archive: {e}")))?;
+        let total: u64 = archive.archive().files.iter().map(|f| f.size()).sum();
+        if total > MAX_EXTRACTED {
+            return Err(too_much());
+        }
+        let mut failed = None;
+        archive
+            .for_each_entries(|entry, reader| {
+                let Some(rel) = safe(Path::new(entry.name())) else {
+                    std::io::copy(reader, &mut std::io::sink())?;
+                    return Ok(true);
+                };
+                let target = match place(self.files, &self.dest, &rel) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        failed = Some(e);
+                        return Ok(false);
+                    }
+                };
+                let put = if entry.is_directory() {
+                    self.files.make_dirs(&target)
+                } else if self.kept(&target) {
+                    std::io::copy(reader, &mut std::io::sink())?;
+                    return Ok(true);
+                } else {
+                    fill(self.files, &target, &mut reader.take(entry.size()))
+                };
+                if let Err(e) = put {
                     failed = Some(e);
                     return Ok(false);
                 }
+                self.done.entries += 1;
+                Ok(true)
+            })
+            .map_err(|e| Error::Invalid(format!("couldn't unpack the 7z archive: {e}")))?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn untar(&mut self, reader: impl Read) -> Result<()> {
+        let files = self.files;
+        let mut archive = tar::Archive::new(reader);
+        archive.set_preserve_permissions(true);
+        archive.set_overwrite(true);
+        let mut total = 0u64;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let Some(rel) = safe(&entry.path()?) else {
+                continue;
             };
-            let put = if entry.is_directory() {
-                files.make_dirs(&target)
-            } else {
-                fill(files, &target, &mut reader.take(entry.size()))
-            };
-            if let Err(e) = put {
-                failed = Some(e);
-                return Ok(false);
+            total = total.saturating_add(entry.size());
+            if total > MAX_EXTRACTED {
+                return Err(too_much());
             }
-            count += 1;
-            Ok(true)
-        })
-        .map_err(|e| Error::Invalid(format!("couldn't unpack the 7z archive: {e}")))?;
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(count),
+            let kind = entry.header().entry_type();
+            if kind.is_hard_link() {
+                continue;
+            }
+            let target = place(files, &self.dest, &rel)?;
+            if !kind.is_dir() && self.kept(&target) {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                files.make_dirs(parent)?;
+                let real_parent = std::fs::canonicalize(parent)?;
+                if !real_parent.starts_with(files.root()) {
+                    return Err(Error::Invalid(format!(
+                        "{} leads outside the server's files",
+                        rel.display()
+                    )));
+                }
+            }
+            if kind.is_file() {
+                replace(files, &target);
+            }
+            files.grow(entry.size())?;
+            entry.unpack_in(&self.dest)?;
+            files.hand_over(&target);
+            self.done.entries += 1;
+        }
+        Ok(())
+    }
+
+    fn unzip(&mut self, reader: impl Read + std::io::Seek) -> Result<()> {
+        let mut archive =
+            zip::ZipArchive::new(reader).map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut total = 0u64;
+        for i in 0..archive.len() {
+            let mut item = archive
+                .by_index(i)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let Some(rel) = item.enclosed_name().and_then(|n| safe(&n)) else {
+                continue;
+            };
+            total = total.saturating_add(item.size());
+            if total > MAX_EXTRACTED {
+                return Err(too_much());
+            }
+            let target = place(self.files, &self.dest, &rel)?;
+            if item.is_dir() {
+                self.files.make_dirs(&target)?;
+            } else if item.is_symlink() || self.kept(&target) {
+                continue;
+            } else {
+                let mode = item.unix_mode();
+                fill(self.files, &target, &mut item)?;
+                if let Some(mode) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::Permissions::from_mode(mode & 0o777);
+                    std::fs::set_permissions(&target, mode)?;
+                }
+            }
+            self.done.entries += 1;
+        }
+        Ok(())
     }
 }
 
@@ -338,80 +492,6 @@ fn place(files: &VolumeFiles, dest: &Path, rel: &Path) -> Result<PathBuf> {
     let target = dest.join(rel);
     let shown = files.inside(&target);
     files.real_new(&shown)
-}
-
-fn untar<R: Read>(files: &VolumeFiles, reader: R, dest: &Path) -> Result<usize> {
-    let mut archive = tar::Archive::new(reader);
-    archive.set_preserve_permissions(true);
-    archive.set_overwrite(true);
-    let mut count = 0;
-    let mut total = 0u64;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let Some(rel) = safe(&entry.path()?) else {
-            continue;
-        };
-        total = total.saturating_add(entry.size());
-        if total > MAX_EXTRACTED {
-            return Err(Error::Invalid("the archive holds more than 50 GiB".into()));
-        }
-        let kind = entry.header().entry_type();
-        if kind.is_hard_link() {
-            continue;
-        }
-        let target = place(files, dest, &rel)?;
-        if let Some(parent) = target.parent() {
-            files.make_dirs(parent)?;
-            let real_parent = std::fs::canonicalize(parent)?;
-            if !real_parent.starts_with(files.root()) {
-                return Err(Error::Invalid(format!(
-                    "{} leads outside the server's files",
-                    rel.display()
-                )));
-            }
-        }
-        if kind.is_file() {
-            replace(files, &target);
-        }
-        files.grow(entry.size())?;
-        entry.unpack_in(dest)?;
-        files.hand_over(&target);
-        count += 1;
-    }
-    Ok(count)
-}
-
-fn unzip<R: Read + std::io::Seek>(files: &VolumeFiles, reader: R, dest: &Path) -> Result<usize> {
-    let mut archive = zip::ZipArchive::new(reader).map_err(|e| Error::Invalid(e.to_string()))?;
-    let mut count = 0;
-    let mut total = 0u64;
-    for i in 0..archive.len() {
-        let mut item = archive
-            .by_index(i)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        let Some(rel) = item.enclosed_name().and_then(|n| safe(&n)) else {
-            continue;
-        };
-        total = total.saturating_add(item.size());
-        if total > MAX_EXTRACTED {
-            return Err(Error::Invalid("the archive holds more than 50 GiB".into()));
-        }
-        let target = place(files, dest, &rel)?;
-        if item.is_dir() {
-            files.make_dirs(&target)?;
-        } else if item.is_symlink() {
-            continue;
-        } else {
-            let mode = item.unix_mode();
-            fill(files, &target, &mut item)?;
-            if let Some(mode) = mode {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o777))?;
-            }
-        }
-        count += 1;
-    }
-    Ok(count)
 }
 
 #[cfg(test)]
@@ -553,10 +633,88 @@ mod tests {
         assert_eq!(Format::guess("x.tbz2"), Some(Format::TarBz2));
     }
 
+    fn gz(content: &[u8]) -> Vec<u8> {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        out.write_all(content).unwrap();
+        out.finish().unwrap()
+    }
+
+    #[test]
+    fn a_single_gz_file_opens_next_to_itself() {
+        let (_dir, files) = volume();
+        let root = files.root().to_path_buf();
+        std::fs::write(root.join("world/latest.log.gz"), gz(b"lines")).unwrap();
+        assert_eq!(decompress(&files, "/world", "latest.log.gz").unwrap(), 1);
+        assert_eq!(
+            std::fs::read(root.join("world/latest.log")).unwrap(),
+            b"lines"
+        );
+        assert!(root.join("world/latest.log.gz").exists());
+
+        std::fs::write(root.join("server.properties.gz"), &gz(b"other")[..8]).unwrap();
+        assert!(decompress(&files, "/", "server.properties.gz").is_err());
+        assert_eq!(
+            std::fs::read(root.join("server.properties")).unwrap(),
+            b"motd=hi"
+        );
+        std::fs::write(root.join("world.gz"), gz(b"x")).unwrap();
+        assert!(decompress(&files, "/", "world.gz").is_err());
+        assert!(root.join("world/level.dat").exists());
+        let hidden = |e: std::fs::DirEntry| e.file_name().to_string_lossy().ends_with(".part");
+        assert!(!std::fs::read_dir(&root).unwrap().flatten().any(hidden));
+        assert!(compress(&files, "/", &["world".into()], Format::Gz, None).is_err());
+        assert_eq!(Format::guess("x.tar.gz"), Some(Format::TarGz));
+    }
+
+    #[test]
+    fn files_that_are_there_can_be_kept() {
+        for format in [Format::Zip, Format::TarGz] {
+            let (_dir, files) = volume();
+            let root = files.root().to_path_buf();
+            let names = ["world".into(), "server.properties".into()];
+            let made = compress(&files, "/", &names, format, Some("snap")).unwrap();
+            std::fs::write(root.join("server.properties"), b"mine").unwrap();
+            std::fs::remove_file(root.join("world/level.dat")).unwrap();
+            let done = unpack(&files, "/", &made, false).unwrap();
+            assert_eq!(done.skipped, 2, "{format:?}");
+            assert_eq!(
+                std::fs::read(root.join("server.properties")).unwrap(),
+                b"mine"
+            );
+            assert_eq!(
+                std::fs::read(root.join("world/level.dat")).unwrap(),
+                b"level"
+            );
+            assert_eq!(unpack(&files, "/", &made, true).unwrap().skipped, 0);
+            assert_eq!(
+                std::fs::read(root.join("server.properties")).unwrap(),
+                b"motd=hi"
+            );
+        }
+        let (_dir, files) = volume();
+        let root = files.root().to_path_buf();
+        std::fs::write(root.join("server.properties"), b"mine").unwrap();
+        std::fs::write(root.join("sample.7z"), include_bytes!("testdata/sample.7z")).unwrap();
+        assert!(unpack(&files, "/", "sample.7z", false).unwrap().skipped >= 1);
+        assert_eq!(
+            std::fs::read(root.join("server.properties")).unwrap(),
+            b"mine"
+        );
+        std::fs::write(root.join("server.properties.gz"), gz(b"other")).unwrap();
+        let done = unpack(&files, "/", "server.properties.gz", false).unwrap();
+        assert_eq!((done.entries, done.skipped), (0, 1));
+        assert_eq!(
+            std::fs::read(root.join("server.properties")).unwrap(),
+            b"mine"
+        );
+    }
+
     #[test]
     fn unknown_archives_are_refused() {
         let (_dir, files) = volume();
         assert!(decompress(&files, "/", "server.properties").is_err());
+        std::fs::write(files.root().join("x.rar"), b"Rar!").unwrap();
+        assert!(decompress(&files, "/", "x.rar").is_err());
         assert_eq!(Format::guess("x.TGZ"), Some(Format::TarGz));
         assert_eq!(Format::guess("plugin.jar"), Some(Format::Zip));
     }

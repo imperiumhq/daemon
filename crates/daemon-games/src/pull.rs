@@ -220,6 +220,34 @@ pub async fn pull(
     max_bytes: u64,
     allow_private: bool,
 ) -> Result<Pulled> {
+    let limits = Limits {
+        max_bytes,
+        allow_private,
+        overwrite: true,
+    };
+    pull_with(files, root, url, file_name, expected, limits).await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_bytes: u64,
+    pub allow_private: bool,
+    pub overwrite: bool,
+}
+
+pub async fn pull_with(
+    files: &VolumeFiles,
+    root: &str,
+    url: &str,
+    file_name: Option<&str>,
+    expected: Expected,
+    limits: Limits,
+) -> Result<Pulled> {
+    let Limits {
+        max_bytes,
+        allow_private,
+        overwrite,
+    } = limits;
     let parsed = reqwest::Url::parse(url).map_err(|e| Error::Invalid(format!("bad url: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Error::Invalid("only http and https can be pulled".into()));
@@ -267,6 +295,11 @@ pub async fn pull(
     let target = dir.join(&name);
     let shown = files.inside(&target);
     let target = files.real_new(&shown)?;
+    let taken = || match !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+        true => Err(Error::Conflict(format!("{shown} is there already"))),
+        false => Ok(()),
+    };
+    taken()?;
     let partial = dir.join(format!(".{}.pull", uuid::Uuid::new_v4()));
     let mut out = tokio::fs::OpenOptions::new()
         .write(true)
@@ -295,6 +328,7 @@ pub async fn pull(
     }
     out.flush().await?;
     let verified = check.finish()?;
+    taken()?;
     let replaced = std::fs::symlink_metadata(&target)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -493,6 +527,29 @@ mod tests {
         );
         assert_eq!(left(&root), ["mod.jar"]);
         assert_eq!(std::fs::read(root.join("mod.jar")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_there_can_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        let url = serve(b"new", 3).await;
+        std::fs::write(root.join("mod.jar"), b"old").unwrap();
+        let mut limits = Limits {
+            max_bytes: 1024,
+            allow_private: true,
+            overwrite: false,
+        };
+        let kept = pull_with(&files, "/", &url, None, Expected::default(), limits).await;
+        assert!(matches!(kept, Err(Error::Conflict(_))));
+        assert_eq!(std::fs::read(root.join("mod.jar")).unwrap(), b"old");
+        assert_eq!(left(&root), ["mod.jar"]);
+        limits.overwrite = true;
+        pull_with(&files, "/", &url, None, Expected::default(), limits)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("mod.jar")).unwrap(), b"new");
     }
 
     #[tokio::test]

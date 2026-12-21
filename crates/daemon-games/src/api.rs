@@ -739,6 +739,12 @@ struct DecompressBody {
     #[serde(default)]
     root: String,
     file: String,
+    #[serde(default = "yes")]
+    overwrite: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 async fn decompress_file(
@@ -749,9 +755,8 @@ async fn decompress_file(
 ) -> Reply<Response> {
     let files = volume(&api, uuid)?;
     let work = async move {
-        let count =
-            blocking(move || crate::archive::decompress(&files, &body.root, &body.file)).await?;
-        Ok(json!({"entries": count}))
+        let unpack = move || crate::archive::unpack(&files, &body.root, &body.file, body.overwrite);
+        Ok(json!(blocking(unpack).await?))
     };
     now_or_later(&api, uuid, "decompress", &mode, work).await
 }
@@ -764,6 +769,8 @@ struct PullBody {
     file_name: Option<String>,
     sha256: Option<String>,
     sha512: Option<String>,
+    #[serde(default = "yes")]
+    overwrite: bool,
 }
 
 async fn pull_file(
@@ -775,14 +782,18 @@ async fn pull_file(
     let files = volume(&api, uuid)?;
     let expected = crate::pull::Expected::new(body.sha256.as_deref(), body.sha512.as_deref())?;
     let work = async move {
-        let pulled = crate::pull::pull(
+        let limits = crate::pull::Limits {
+            max_bytes: crate::pull::MAX_BYTES,
+            allow_private: false,
+            overwrite: body.overwrite,
+        };
+        let pulled = crate::pull::pull_with(
             &files,
             &body.root,
             &body.url,
             body.file_name.as_deref(),
             expected,
-            crate::pull::MAX_BYTES,
-            false,
+            limits,
         )
         .await?;
         Ok(json!({"path": pulled.path, "bytes": pulled.bytes, "verified": pulled.verified}))
