@@ -105,6 +105,10 @@ impl Runtime {
         &self.inner.node
     }
 
+    pub fn socket(&self) -> &str {
+        &self.inner.socket
+    }
+
     pub fn is_up(&self) -> bool {
         read(&self.inner.facts).is_some()
     }
