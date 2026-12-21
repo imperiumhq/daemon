@@ -34,6 +34,13 @@ pub struct Index {
     pub releases: Vec<Release>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Raw {
+    schema: u32,
+    issued_at: i64,
+    releases: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
@@ -285,8 +292,18 @@ pub fn open(keys: &[VerifyingKey], bytes: &[u8]) -> Result<Index, UpdateError> {
         return Err(UpdateError::BadSignature);
     }
 
-    let index: Index = serde_json::from_slice(&payload)
+    let raw: Raw = serde_json::from_slice(&payload)
         .map_err(|e| UpdateError::Refused(format!("the release index was not understood: {e}")))?;
+    let index = Index {
+        schema: raw.schema,
+        issued_at: raw.issued_at,
+        releases: raw
+            .releases
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<Release>(v).ok())
+            .filter(|r| r.check().is_ok())
+            .collect(),
+    };
     index.check()?;
     Ok(index)
 }
@@ -551,6 +568,42 @@ mod tests {
         }
         let versions: Vec<_> = index.releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, ["1.2.0", "1.1.0", "1.1.0-beta.1", "1.0.0"]);
+    }
+
+    #[test]
+    fn reads_the_same_lists_as_the_api() {
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/release-index.json")).unwrap();
+        let bytes: [u8; 32] = hex::decode(shared["key"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&bytes).unwrap();
+        for case in shared["cases"].as_array().unwrap() {
+            let got = open(&[key], case["envelope"].as_str().unwrap().as_bytes())
+                .ok()
+                .map(|i| {
+                    i.releases
+                        .into_iter()
+                        .map(|r| r.version)
+                        .collect::<Vec<_>>()
+                });
+            let want: Option<Vec<String>> =
+                serde_json::from_value(case["versions"].clone()).unwrap();
+            assert_eq!(got, want, "{}", case["name"]);
+        }
+        let list = |name: &str| shared[name].as_array().unwrap().clone();
+        for v in list("valid") {
+            assert!(valid_version(v.as_str().unwrap()), "{v}");
+        }
+        for v in list("invalid") {
+            assert!(!valid_version(v.as_str().unwrap()), "{v}");
+        }
+        for pair in list("newer") {
+            let (a, b) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
+            assert_eq!(compare_versions(a, b), Some(Ordering::Greater), "{a} {b}");
+            assert_eq!(compare_versions(b, a), Some(Ordering::Less), "{a} {b}");
+        }
     }
 
     #[test]
