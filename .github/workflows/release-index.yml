@@ -3,14 +3,27 @@ name: Release index
 on:
   workflow_dispatch:
     inputs:
+      action:
+        description: Publish this tag's version, or withdraw a version
+        type: choice
+        options: [publish, withdraw]
+        default: publish
       min_from:
-        description: Oldest version that can update straight to this one (empty for any)
-        required: false
+        description: "Publish: oldest version that can update straight to this one, like 1.2.3 (empty for any)"
         default: ""
       layout:
-        description: Installer layout this release needs
-        required: true
+        description: "Publish: installer layout this release needs"
         default: "1"
+      withdraw_version:
+        description: "Withdraw: the version, like 1.2.3 (empty for this tag's)"
+        default: ""
+      why:
+        description: "Withdraw: one sentence that admins get to read"
+        default: ""
+      first_list:
+        description: Start a new list. Only for the very first run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,74 +32,115 @@ concurrency:
   group: release-index
   cancel-in-progress: false
 
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+  REPOSITORY: ${{ github.repository }}
+  ACTION: ${{ inputs.action }}
+  MIN_FROM: ${{ inputs.min_from }}
+  LAYOUT: ${{ inputs.layout }}
+  WITHDRAW_VERSION: ${{ inputs.withdraw_version }}
+  WHY: ${{ inputs.why }}
+  FIRST_LIST: ${{ inputs.first_list }}
+
 jobs:
-  index:
-    name: sign and publish the index
+  facts:
+    name: collect what will be signed
     if: github.repository == 'imperiumhq/daemon' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: release
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
-      REPOSITORY: ${{ github.repository }}
+    outputs:
+      facts: ${{ steps.facts.outputs.facts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Collect the three releases
+      - name: Collect
+        id: facts
         run: |
           set -euo pipefail
-          version="${TAG#v}"
-          mkdir -p work/daemon work/api work/panel
-          gh release download "$TAG" --repo "$REPOSITORY" --dir work/daemon
-          (cd work/daemon && sha256sum -c SHA256SUMS)
-          : > work/notes.txt
-          for part in panel api; do
-            gh release download "$TAG" --repo "imperiumhq/$part" --pattern image.json --dir "work/$part"
-            jq -e --arg v "$version" --arg i "ghcr.io/imperiumhq/$part" '.version == $v and .image == $i' "work/$part/image.json" >/dev/null
-            want="$(jq -er .digest "work/$part/image.json")"
-            got="$(docker buildx imagetools inspect "ghcr.io/imperiumhq/$part:$version" --format '{{.Manifest.Digest}}')"
-            test "$want" = "$got" || { echo "$part:$version is $got in the registry, but its release says $want" >&2; exit 1; }
-            echo "$want" > "work/$part/digest"
-          done
-          for part in panel api daemon; do
-            gh release view "$TAG" --repo "imperiumhq/$part" --json body --jq .body >> work/notes.txt
-            printf '\n\n' >> work/notes.txt
-          done
-      - name: Fetch the current index
+          facts="$(scripts/release-facts.sh)"
+          echo "facts=$facts" >> "$GITHUB_OUTPUT"
+          cargo build --release -p imperium-release
+          {
+            if [ "$ACTION" = withdraw ]; then
+              echo "## Withdraw a version"
+              jq -r '"**\(.version)**: \(.why)"' <<<"$facts"
+            else
+              target/release/imperium-release check work/daemon/imperiumd-* >&2
+              jq -r '"## Publish \(.version)\n\n| | Digest | Commit | Built by |\n| --- | --- | --- | --- |",
+                (["api", "panel"][] as $p | .[$p] as $x | "| \($p) | `\($x.digest)` | [`\($x.commit)`](https://github.com/imperiumhq/\($p)/commit/\($x.commit)) | \($x.run) |"),
+                "| daemon amd64 | `\(.daemon.amd64)` | [`\(.daemon.commit)`](https://github.com/imperiumhq/daemon/commit/\(.daemon.commit)) | |",
+                "| daemon arm64 | `\(.daemon.arm64)` | | |",
+                "\nOldest version it updates from: \(if .min_from == "" then "any" else .min_from end). Installer layout: \(.layout)."' <<<"$facts"
+            fi
+            echo
+            echo "### The list now"
+            echo '```'
+            if [ -f work/previous/index.json ]; then target/release/imperium-release show --previous work/previous/index.json; else echo "none, this starts it"; fi
+            echo '```'
+            echo "Approve only if every commit is one you tagged and the list has every version you published."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sign:
+    name: sign and publish the list
+    needs: facts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Check that nothing changed since the approval
+        env:
+          APPROVED: ${{ needs.facts.outputs.facts }}
         run: |
           set -euo pipefail
-          if gh release view release-index --repo "$REPOSITORY" >/dev/null 2>&1; then
-            gh release download release-index --repo "$REPOSITORY" --pattern index.json --dir work/previous
+          now="$(scripts/release-facts.sh)"
+          if [ "$now" != "$APPROVED" ]; then
+            printf 'approved: %s\nnow:      %s\n' "$APPROVED" "$now" >&2
+            exit 1
+          fi
+          printf '%s' "$now" > facts.json
+          cargo build --release -p imperium-release
+          if [ "$ACTION" = publish ]; then
+            target/release/imperium-release check work/daemon/imperiumd-*
+            for part in panel api daemon; do
+              gh release view "$TAG" --repo "imperiumhq/$part" --json body --jq .body >> work/notes.txt
+              printf '\n\n' >> work/notes.txt
+            done
           fi
       - name: Sign
         env:
           RELEASE_KEY: ${{ secrets.IMPERIUM_RELEASE_KEY }}
-          PUBKEY: ${{ vars.IMPERIUM_RELEASE_PUBKEY }}
-          MIN_FROM: ${{ inputs.min_from }}
-          LAYOUT: ${{ inputs.layout }}
         run: |
           set -euo pipefail
-          cargo build --release -p imperium-release
           trap 'rm -f release.key' EXIT
           (umask 077 && printf '%s' "$RELEASE_KEY" > release.key)
-          test "$(target/release/imperium-release pubkey --key release.key)" = "$PUBKEY"
-          args=(--key release.key --version "${TAG#v}" --layout "$LAYOUT" --notes-file work/notes.txt
-            --image "api=$(cat work/api/digest)" --image "panel=$(cat work/panel/digest)"
-            --daemon-dir work/daemon --daemon-url "https://github.com/$REPOSITORY/releases/download/$TAG")
-          if [ -n "$MIN_FROM" ]; then args+=(--min-from "$MIN_FROM"); fi
-          if [ -f work/previous/index.json ]; then args+=(--previous work/previous/index.json); fi
+          fact() { jq -er "$1" facts.json; }
           mkdir -p out
-          target/release/imperium-release index "${args[@]}" > out/index.json
+          if [ "$ACTION" = withdraw ]; then
+            target/release/imperium-release withdraw --key release.key --previous work/previous/index.json \
+              --version "$(fact .version)" --why "$(fact .why)" > out/index.json
+          else
+            args=(--key release.key --version "$(fact .version)" --layout "$(fact .layout)" --notes-file work/notes.txt
+              --image "api=$(fact .api.digest)" --image "panel=$(fact .panel.digest)"
+              --daemon-dir work/daemon --daemon-url "https://github.com/$REPOSITORY/releases/download/$TAG")
+            if [ -n "$MIN_FROM" ]; then args+=(--min-from "$MIN_FROM"); fi
+            if [ -f work/previous/index.json ]; then args+=(--previous work/previous/index.json); fi
+            target/release/imperium-release index "${args[@]}" > out/index.json
+          fi
+          target/release/imperium-release show --previous out/index.json
       - name: Publish
         run: |
           set -euo pipefail
-          if ! gh release view release-index --repo "$REPOSITORY" >/dev/null 2>&1; then
+          if [ "$FIRST_LIST" = true ]; then
             gh release create release-index --repo "$REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "Release index" --notes "The signed list of Imperium releases that panels read to find updates."
+              --title "Release index" --notes "The signed list of Imperium releases that panels, nodes and the installer read."
           fi
           gh release upload release-index out/index.json --repo "$REPOSITORY" --clobber
