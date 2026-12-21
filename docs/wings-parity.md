@@ -137,5 +137,5 @@ machine with a real panel yet.
 | Service install | `commands/service_install.rs` | done (the rcon.sh installer writes the unit for `imperiumd games serve`. `imperiumd enrol` writes one for `imperiumd run`, which is something else) |
 | Configure command | `commands/configure.rs` | done (`imperiumd games init`, pairing with a panel is done by the installer) |
 | Take over a machine that runs Wings | new | partial (`imperiumd wings`, see `scripts/wings.sh`) |
-| TLS for the node's API | `tls.rs` | todo (put a proxy in front, or keep the panel and node on a private network) |
+| TLS for the node's API | `secure/` | done, with the node's own certificate that the panel pins, see [node connections](node-connections.md). Not run end to end yet |
 | Shell completions | `commands/completions.rs` | todo |
