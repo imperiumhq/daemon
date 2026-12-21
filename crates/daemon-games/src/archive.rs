@@ -230,7 +230,7 @@ pub fn decompress(files: &VolumeFiles, root: &str, file: &str) -> Result<usize> 
             files.inside(&archive)
         )));
     }
-    let dest = archive.parent().unwrap_or(files.root()).to_path_buf();
+    let dest = files.real_dir(root)?;
     let reader = BufReader::new(File::open(&archive)?);
     match format {
         Format::Zip => unzip(files, reader, &dest),
@@ -382,6 +382,24 @@ mod tests {
         std::fs::write(root.join("world/region/r.0.0.mca"), vec![7u8; 4096]).unwrap();
         std::fs::write(root.join("server.properties"), b"motd=hi").unwrap();
         (dir, VolumeFiles::new(root))
+    }
+
+    #[test]
+    fn archives_open_into_the_folder_that_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        files.write("/downloads/a.txt", b"a").unwrap();
+        compress(
+            &files,
+            "/downloads",
+            &["a.txt".into()],
+            Format::Zip,
+            Some("pack"),
+        )
+        .unwrap();
+        assert_eq!(decompress(&files, "/", "downloads/pack.zip").unwrap(), 1);
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a");
     }
 
     #[test]
