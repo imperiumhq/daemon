@@ -15,9 +15,11 @@ pub struct Egg {
     pub author: String,
     pub description: String,
     pub images: BTreeMap<String, String>,
+    pub default_image: String,
     pub startup: String,
     pub stop: StopMethod,
     pub done: Vec<String>,
+    pub strip_ansi: bool,
     pub config_files: Value,
     pub logs: Value,
     pub file_denylist: Vec<String>,
@@ -38,7 +40,7 @@ pub struct Variable {
     pub user_viewable: bool,
     #[serde(default = "yes", deserialize_with = "boolish")]
     pub user_editable: bool,
-    #[serde(default, deserialize_with = "stringish")]
+    #[serde(default, deserialize_with = "ruleish")]
     pub rules: String,
 }
 
@@ -49,9 +51,9 @@ impl Egg {
             .pointer("/meta/version")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !matches!(version, "PTDL_v1" | "PTDL_v2") {
+        if !matches!(version, "PTDL_v1" | "PTDL_v2") && !version.starts_with("PLCN_") {
             return Err(Error::Invalid(format!(
-                "not a Pterodactyl egg (meta.version is {version:?})"
+                "not a Pterodactyl or Pelican egg (meta.version is {version:?})"
             )));
         }
         let text = |key: &str| {
@@ -84,10 +86,12 @@ impl Egg {
         let config = raw.get("config").cloned().unwrap_or(Value::Null);
         let startup_config = embedded(config.get("startup"));
         let done = match startup_config.get("done") {
+            Some(Value::String(s)) if s.is_empty() => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(list)) => list
                 .iter()
                 .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect(),
             _ => Vec::new(),
@@ -115,8 +119,8 @@ impl Egg {
         });
 
         let variables: Vec<Variable> = match raw.get("variables") {
+            Some(Value::Null) | None => Vec::new(),
             Some(v) => serde_json::from_value(v.clone())?,
-            None => Vec::new(),
         };
         let strings = |key: &str| -> Vec<String> {
             raw.get(key)
@@ -134,10 +138,18 @@ impl Egg {
             name: text("name"),
             author: text("author"),
             description: text("description"),
+            default_image: first_image(json).unwrap_or_default(),
             images,
-            startup: text("startup"),
+            startup: match text("startup") {
+                s if s.is_empty() => startup_command(raw.get("startup_commands")),
+                s => s,
+            },
             stop,
             done,
+            strip_ansi: startup_config
+                .get("strip_ansi")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             config_files: embedded(config.get("files")),
             logs: embedded(config.get("logs")),
             file_denylist: strings("file_denylist"),
@@ -173,6 +185,7 @@ impl Egg {
 
     pub fn image(&self, choice: Option<&str>) -> Result<String> {
         match choice {
+            None if !self.default_image.is_empty() => Ok(self.default_image.clone()),
             None => Ok(self.images.values().next().cloned().unwrap_or_default()),
             Some(c) => self
                 .images
@@ -231,22 +244,29 @@ impl Egg {
             egg: Some(EggRuntime {
                 name: self.name.clone(),
                 done: self.done.clone(),
-                strip_ansi: false,
+                strip_ansi: self.strip_ansi,
                 config_files: self.config_files.clone(),
                 file_denylist: self.file_denylist.clone(),
                 features: self.features.clone(),
                 user: request.user,
             }),
             crash: Default::default(),
+            mounts: Vec::new(),
+            suspended: false,
+            network: None,
         };
         spec.validate().map_err(Error::Invalid)?;
         Ok(spec)
     }
 }
 
-pub fn context(spec: &ServerSpec) -> crate::configfiles::Context {
+pub fn context(
+    spec: &ServerSpec,
+    gateway: &str,
+    node: &crate::settings::Node,
+) -> crate::configfiles::Context {
     use crate::configfiles::{
-        Allocations, Build, Container, Context, DefaultAllocation, EggRef, Meta,
+        Allocations, Build, Container, Context, DefaultAllocation, EggRef, Meta, Mount,
     };
     let environment = spec
         .variables()
@@ -255,6 +275,7 @@ pub fn context(spec: &ServerSpec) -> crate::configfiles::Context {
         .collect();
     Context {
         uuid: spec.uuid,
+        suspended: spec.suspended,
         invocation: spec.rendered_startup().into(),
         meta: Meta {
             name: spec.name.as_str().into(),
@@ -272,7 +293,7 @@ pub fn context(spec: &ServerSpec) -> crate::configfiles::Context {
                 .into(),
         },
         allocations: Allocations {
-            force_outgoing_ip: false,
+            force_outgoing_ip: spec.network.as_ref().is_some_and(|n| n.force_outgoing_ip),
             default: spec.ports.first().map(|p| DefaultAllocation {
                 ip: p.ip.as_str().into(),
                 port: p.port,
@@ -282,15 +303,128 @@ pub fn context(spec: &ServerSpec) -> crate::configfiles::Context {
             memory_limit: spec.limits.memory_mb as i64,
             cpu_limit: spec.limits.cpu_percent as i64,
             disk_space: spec.limits.disk_mb,
-            ..Build::default()
+            overhead_memory: (spec.limits.memory_mb
+                * crate::limits::overhead_percent(
+                    spec.limits.memory_mb,
+                    node.memory_overhead_percent,
+                )
+                / 100) as i64,
+            swap: spec.limits.swap_mb.unwrap_or(0),
+            io_weight: spec.limits.weight().map(u32::from),
+            threads: spec.limits.cpuset().map(Into::into),
+            oom_disabled: spec.limits.oom_killer == Some(false),
         },
+        mounts: spec
+            .mounts
+            .iter()
+            .map(|m| Mount {
+                source: m.source.as_str().into(),
+                target: m.target.as_str().into(),
+                read_only: m.read_only,
+            })
+            .collect(),
         environment,
-        interface: "172.18.0.1".into(),
+        interface: gateway.into(),
         ..Context::default()
     }
 }
 
+fn startup_command(commands: Option<&Value>) -> String {
+    match commands {
+        Some(Value::Object(map)) => map
+            .get("Default")
+            .or_else(|| map.values().next())
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::Array(list)) => list
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn first_image(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Shape {
+        #[serde(default)]
+        docker_images: Option<FirstOf>,
+        #[serde(default)]
+        images: Option<Value>,
+        #[serde(default)]
+        image: Option<Value>,
+    }
+
+    struct FirstOf(Option<String>);
+
+    impl<'de> Deserialize<'de> for FirstOf {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = FirstOf;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a map of images")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<FirstOf, A::Error> {
+                    let mut first = None;
+                    while let Some((_, image)) = map.next_entry::<String, Value>()? {
+                        if first.is_none() {
+                            first = image.as_str().map(str::to_string);
+                        }
+                    }
+                    Ok(FirstOf(first))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<FirstOf, A::Error> {
+                    let mut first = None;
+                    while let Some(image) = seq.next_element::<Value>()? {
+                        if first.is_none() {
+                            first = image.as_str().map(str::to_string);
+                        }
+                    }
+                    Ok(FirstOf(first))
+                }
+
+                fn visit_unit<E>(self) -> std::result::Result<FirstOf, E> {
+                    Ok(FirstOf(None))
+                }
+            }
+            d.deserialize_any(Visit)
+        }
+    }
+
+    let shape: Shape = serde_json::from_str(json).ok()?;
+    shape
+        .docker_images
+        .and_then(|f| f.0)
+        .or_else(|| {
+            let list = shape.images?;
+            list.as_array()?.first()?.as_str().map(str::to_string)
+        })
+        .or_else(|| shape.image?.as_str().map(str::to_string))
+}
+
 pub fn stop_method(stop: &str) -> StopMethod {
+    let stop = stop.trim();
+    let signal = stop.trim_start_matches('^');
+    if signal.len() > 3
+        && signal.starts_with("SIG")
+        && signal
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return StopMethod::Signal(signal.into());
+    }
     match stop {
         "^C" | "^c" => StopMethod::Signal("SIGINT".into()),
         "^^C" | "^^c" => StopMethod::Signal("SIGKILL".into()),
@@ -329,6 +463,18 @@ fn stringish<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Stri
         Value::String(s) => s,
         Value::Null => String::new(),
         other => other.to_string(),
+    })
+}
+
+fn ruleish<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s,
+        Value::Array(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => String::new(),
     })
 }
 
@@ -413,9 +559,46 @@ mod tests {
         assert_eq!(spec.rendered_startup(), "java -jar server.jar");
         let runtime = spec.egg.as_ref().unwrap();
         assert_eq!(runtime.done, vec![")! For help, type ".to_string()]);
-        let context = context(&spec);
+        let context = context(&spec, "172.19.0.1", &Default::default());
+        assert_eq!(context.interface, "172.19.0.1");
         assert_eq!(context.allocations.default.unwrap().port, 25565);
         assert_eq!(context.build.memory_limit, 2048);
+    }
+
+    #[test]
+    fn the_first_image_listed_is_the_usual_one() {
+        let egg = Egg::parse(PAPER).unwrap();
+        assert_eq!(egg.default_image, "ghcr.io/pterodactyl/yolks:java_21");
+        assert_eq!(egg.image(None).unwrap(), egg.default_image);
+    }
+
+    #[test]
+    fn reads_a_pelican_egg() {
+        let egg = Egg::parse(
+            r#"{"meta": {"version": "PLCN_v3"}, "name": "New",
+               "docker_images": {"Z": "a/z:1", "A": "a/a:1"},
+               "startup_commands": {"Default": "./run {{PORT}}"},
+               "config": {"startup": "{\"done\": \"\", \"strip_ansi\": true}", "stop": "SIGINT"},
+               "variables": [{"name": "Port", "env_variable": "PORT", "default_value": 5,
+                              "rules": ["required", "integer"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(egg.startup, "./run {{PORT}}");
+        assert_eq!(egg.image(None).unwrap(), "a/z:1");
+        assert_eq!(egg.stop, StopMethod::Signal("SIGINT".into()));
+        assert!(egg.done.is_empty());
+        assert!(egg.strip_ansi);
+        assert_eq!(egg.variables[0].rules, "required|integer");
+        assert_eq!(egg.environment(&BTreeMap::new()).unwrap()["PORT"], "5");
+    }
+
+    #[test]
+    fn an_egg_without_variables_is_fine() {
+        let egg = Egg::parse(
+            r#"{"meta": {"version": "PTDL_v1"}, "image": "a:1", "variables": null, "startup": "x"}"#,
+        )
+        .unwrap();
+        assert!(egg.variables.is_empty());
     }
 
     #[test]
