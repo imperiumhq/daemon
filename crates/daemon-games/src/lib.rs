@@ -35,6 +35,7 @@ pub mod tasks;
 pub mod tokens;
 pub mod transfer;
 pub mod trash;
+pub mod upload;
 pub mod ws_control;
 
 pub use manager::Manager;

@@ -975,6 +975,7 @@ dependencies = [
  "ignore",
  "ini-roundtrip",
  "lzma-rust2",
+ "md5",
  "nix 0.29.0",
  "rand 0.8.8",
  "regex",

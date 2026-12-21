@@ -157,12 +157,21 @@ impl Bucket {
     }
 
     pub async fn put(&self, key: &str, file: &Path) -> Result<u64> {
+        let path = file.to_path_buf();
+        let md5 = tokio::task::spawn_blocking(move || crate::upload::digest(&path, u64::MAX))
+            .await
+            .map_err(|e| Error::Runtime(e.to_string()))??
+            .parts
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let handle = tokio::fs::File::open(file).await?;
         let len = handle.metadata().await?.len();
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(handle));
         let response = self
             .request(reqwest::Method::PUT, key)?
             .header(reqwest::header::CONTENT_LENGTH, len)
+            .header("content-md5", crate::upload::base64_of(&md5))
             .body(body)
             .send()
             .await
