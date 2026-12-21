@@ -66,7 +66,14 @@ pub fn protected_unit(unit: &str) -> bool {
         "user",
         "multipathd",
     ];
-    const PREFIXES: &[&str] = &["systemd-", "imperium", "imperium", "cloud-", "ifup", "wpa_supplicant"];
+    const PREFIXES: &[&str] = &[
+        "systemd-",
+        "imperium",
+        "imperium",
+        "cloud-",
+        "ifup",
+        "wpa_supplicant",
+    ];
 
     EXACT.contains(&base) || PREFIXES.iter().any(|p| base.starts_with(p))
 }
