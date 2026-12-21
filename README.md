@@ -87,6 +87,7 @@ the container runtime.
 | `daemon-backup` | Native dumps and tar, retention, pre-restore snapshots, S3 |
 | `daemon-supervisor` | Self-health and the resource budget |
 | `daemon-selfupdate` | Signed, policy-gated updates with automatic rollback |
+| `daemon-stack` | `imperium-updater`: updates the panel and API containers on the host |
 | `daemon-uninstall` | The manifest of what the daemon created, and its removal |
 | `daemon-network` | Project networks: WireGuard interfaces, their firewall rules, forwarders |
 | `daemon-games` | Game servers in containers: power, console, stats, installs, files, backups |
@@ -115,7 +116,8 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/system` | Version and whether the container runtime answers |
+| `GET /api/system` | Version, whether the container runtime answers, and what this daemon supports |
+| `GET, POST /api/system/update` | How the last update went, or update to a signed, newer version |
 | `GET, POST /api/servers` | List servers, create one from a spec |
 | `GET, PUT, DELETE /api/servers/{uuid}` | Read, change or remove a server |
 | `POST /api/servers/{uuid}/power` | `{"action": "start" \| "stop" \| "restart" \| "kill"}` |
@@ -273,6 +275,10 @@ a version, restricted to a channel, or limited to a maintenance window. A
 major version change always waits for a person to approve it. The old
 binary stays beside the new one, and a new binary that fails to reconnect
 three times is rolled back automatically.
+
+Panels that the installer set up can also update themselves and their nodes
+from Admin, Updates. [docs/updates.md](docs/updates.md) has the design, the
+threat model and how a version gets published.
 
 ## Protocol
 
