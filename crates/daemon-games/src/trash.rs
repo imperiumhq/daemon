@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::files::VolumeFiles;
+use crate::within::{self, Spot};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,21 +21,6 @@ pub struct Trash {
     dir: PathBuf,
 }
 
-pub fn size_of(path: &Path) -> u64 {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| size_of(&e.path()))
-                    .sum()
-            })
-            .unwrap_or(0),
-        Ok(meta) => meta.len(),
-        Err(_) => 0,
-    }
-}
-
 impl Trash {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Trash { dir: dir.into() }
@@ -48,8 +34,8 @@ impl Trash {
         self.dir.join(format!("{id}.json"))
     }
 
-    fn item(&self, id: &str) -> PathBuf {
-        self.dir.join(id)
+    fn item(&self, id: &str) -> std::io::Result<Spot> {
+        within::spot(&self.dir, Path::new(id))
     }
 
     fn checked(id: &str) -> Result<()> {
@@ -67,18 +53,26 @@ impl Trash {
                 return Err(Error::Invalid(format!("bad file name {name:?}")));
             }
             let path = files.real(&format!("{}/{name}", root.trim_end_matches('/')))?;
-            let meta = std::fs::symlink_metadata(&path)
+            let spot = files.at(&path)?;
+            let stat = spot
+                .stat()
                 .map_err(|_| Error::Invalid(format!("{} does not exist", files.inside(&path))))?;
             let id = Uuid::new_v4().to_string();
             let entry = Trashed {
                 id: id.clone(),
                 path: files.inside(&path),
                 deleted_at: crate::crash::now(),
-                bytes: size_of(&path),
-                directory: meta.is_dir(),
+                bytes: spot.size(),
+                directory: stat.is_dir(),
             };
-            move_path(&path, &self.item(&id))?;
             std::fs::write(self.meta(&id), serde_json::to_vec(&entry)?)?;
+            let item = self.item(&id)?;
+            if let Err(e) = move_to(&spot, &item) {
+                if !item.exists() {
+                    let _ = std::fs::remove_file(self.meta(&id));
+                }
+                return Err(e.into());
+            }
             if let Some(room) = files.room() {
                 room.gate.trashed(entry.bytes);
             }
@@ -123,13 +117,13 @@ impl Trash {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .ok_or_else(|| Error::Invalid(format!("no trashed file {id}")))?;
         let target = files.real_new(&entry.path)?;
-        if std::fs::symlink_metadata(&target).is_ok() {
+        if files.there(&target) {
             return Err(Error::Conflict(format!("{} is back already", entry.path)));
         }
         if let Some(parent) = target.parent() {
             files.make_dirs(parent)?;
         }
-        move_path(&self.item(id), &target)?;
+        move_to(&self.item(id)?, &files.at(&target)?)?;
         std::fs::remove_file(self.meta(id))?;
         if let Some(room) = files.room() {
             room.gate.untrashed(entry.bytes);
@@ -139,12 +133,10 @@ impl Trash {
 
     pub fn delete(&self, id: &str) -> Result<()> {
         Self::checked(id)?;
-        let item = self.item(id);
-        match std::fs::symlink_metadata(&item) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&item)?,
-            Ok(_) => std::fs::remove_file(&item)?,
-            Err(_) => return Err(Error::Invalid(format!("no trashed file {id}"))),
+        if !self.meta(id).exists() {
+            return Err(Error::Invalid(format!("no trashed file {id}")));
         }
+        self.item(id)?.remove_all()?;
         let _ = std::fs::remove_file(self.meta(id));
         Ok(())
     }
@@ -182,41 +174,20 @@ impl Trash {
     }
 }
 
-fn move_path(from: &Path, to: &Path) -> Result<()> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            copy_all(from, to)?;
-            if std::fs::symlink_metadata(from)?.is_dir() {
-                std::fs::remove_dir_all(from)?;
-            } else {
-                std::fs::remove_file(from)?;
-            }
-            Ok(())
-        }
-        Err(e) => Err(e.into()),
+fn move_to(from: &Spot, to: &Spot) -> std::io::Result<()> {
+    match from.rename(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        done => return done,
     }
+    copy_then_remove(from, to)
 }
 
-fn copy_all(from: &Path, to: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_all(&entry.path(), &to.join(entry.file_name()))?;
-        }
-    } else if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-    } else {
-        std::fs::copy(from, to)?;
+fn copy_then_remove(from: &Spot, to: &Spot) -> std::io::Result<()> {
+    if let Err(e) = from.copy_to(to, crate::owner::running_as_root()) {
+        let _ = to.remove_all();
+        return Err(e);
     }
-    if crate::owner::running_as_root() {
-        std::os::unix::fs::lchown(to, Some(meta.uid()), Some(meta.gid()))?;
-    }
-    Ok(())
+    from.remove_all()
 }
 
 #[cfg(test)]
@@ -229,6 +200,47 @@ mod tests {
         let trash = Trash::new(dir.path().join("trash"));
         assert!(trash.has_room(0));
         assert!(!trash.has_room(u64::MAX));
+    }
+
+    #[test]
+    fn a_trash_on_another_disk_gets_a_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("vol/world/deep")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(base.join("secret"), b"s").unwrap();
+        std::fs::write(base.join("vol/world/deep/run.sh"), b"go").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o750);
+        std::fs::set_permissions(base.join("vol/world/deep/run.sh"), mode).unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), base.join("vol/world/link")).unwrap();
+        let from = within::spot(&base, Path::new("vol/world")).unwrap();
+        let to = within::spot(&base, Path::new("other/world")).unwrap();
+        copy_then_remove(&from, &to).unwrap();
+        assert!(!base.join("vol/world").exists());
+        let run = base.join("other/world/deep/run.sh");
+        assert_eq!(std::fs::read(&run).unwrap(), b"go");
+        let mode = std::fs::metadata(&run).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        let link = std::fs::read_link(base.join("other/world/link")).unwrap();
+        assert_eq!(link, base.join("secret"));
+        assert_eq!(std::fs::read(base.join("secret")).unwrap(), b"s");
+    }
+
+    #[test]
+    fn a_note_without_its_files_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("vol");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a"), b"a").unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        let files = VolumeFiles::new(root);
+        let put = trash.put(&files, "/", &["a".into()]).unwrap();
+        std::fs::remove_file(trash.dir().join(&put[0].id)).unwrap();
+        trash.delete(&put[0].id).unwrap();
+        assert!(trash.list().is_empty());
+        assert!(trash.delete(&put[0].id).is_err());
     }
 
     #[test]

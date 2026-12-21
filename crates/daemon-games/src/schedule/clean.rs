@@ -1,7 +1,6 @@
-use std::collections::BTreeSet;
-use std::path::Path;
-
+use daemon_core::safefs::Dir;
 use regex::Regex;
+use std::collections::BTreeSet;
 
 use crate::files::VolumeFiles;
 use crate::{Error, Result};
@@ -53,7 +52,7 @@ impl Pattern {
     }
 }
 
-fn find(dir: &Path, at: &str, parts: &[Part], deep: usize, found: &mut BTreeSet<(String, String)>) {
+fn find(dir: &Dir, at: &str, parts: &[Part], deep: usize, found: &mut BTreeSet<(String, String)>) {
     let Some((part, rest)) = parts.split_first() else {
         return;
     };
@@ -63,23 +62,28 @@ fn find(dir: &Path, at: &str, parts: &[Part], deep: usize, found: &mut BTreeSet<
     if matches!(part, Part::Any) {
         find(dir, at, rest, deep, found);
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(names) = dir.names() else {
         return;
     };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
+    for name in names {
+        let folder = dir.stat(&name).is_ok_and(|s| s.is_dir());
+        let next = |parts: &[Part], inside: &str, found: &mut BTreeSet<_>| {
+            if let Ok(sub) = dir.sub(&name) {
+                find(&sub, inside, parts, deep + 1, found);
+            }
+        };
+        let Some(name) = name.to_str() else {
             continue;
         };
-        let folder = entry.file_type().is_ok_and(|t| t.is_dir());
         let inside = format!("{at}/{name}");
         match part {
-            Part::Any if folder => find(&entry.path(), &inside, parts, deep + 1, found),
+            Part::Any if folder => next(parts, &inside, found),
             Part::Any => {}
-            Part::Name(wanted) if !wanted.is_match(&name) => {}
+            Part::Name(wanted) if !wanted.is_match(name) => {}
             Part::Name(_) if rest.is_empty() => {
-                found.insert((at.to_string(), name));
+                found.insert((at.to_string(), name.to_string()));
             }
-            Part::Name(_) if folder => find(&entry.path(), &inside, rest, deep + 1, found),
+            Part::Name(_) if folder => next(rest, &inside, found),
             Part::Name(_) => {}
         }
     }
@@ -87,14 +91,15 @@ fn find(dir: &Path, at: &str, parts: &[Part], deep: usize, found: &mut BTreeSet<
 
 pub fn delete(files: &VolumeFiles, patterns: &[String]) -> Result<usize> {
     let mut found = BTreeSet::new();
+    let top = files.folder(files.root())?;
     for pattern in patterns {
-        find(files.root(), "", &Pattern::parse(pattern)?.0, 0, &mut found);
+        find(&top, "", &Pattern::parse(pattern)?.0, 0, &mut found);
     }
     let mut gone = 0;
     let mut trouble = None;
     for (at, name) in found {
         let path = files.root().join(at.trim_start_matches('/')).join(&name);
-        if std::fs::symlink_metadata(path).is_err() {
+        if !files.there(&path) {
             continue;
         }
         match files.delete_all(&at, &[name]) {

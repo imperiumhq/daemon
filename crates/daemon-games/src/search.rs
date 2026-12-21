@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::io::Read;
 
 use serde::Serialize;
 
 use crate::Result;
 use crate::files::VolumeFiles;
+use crate::within::{Order, Spot, walk};
 
 pub const MAX_CONTENT_BYTES: u64 = 1024 * 1024;
 
@@ -34,64 +35,58 @@ pub fn search(
     if needle.is_empty() {
         return Ok(found);
     }
-    walk(files, &base, &needle, contents, limit, &mut found);
-    Ok(found)
-}
-
-fn walk(
-    files: &VolumeFiles,
-    dir: &Path,
-    needle: &str,
-    contents: bool,
-    limit: usize,
-    found: &mut Vec<Found>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    let done = walk(&files.folder(&base)?, Order::Names, &mut |seen| {
         if found.len() >= limit {
-            return;
+            return Err(std::io::ErrorKind::Interrupted.into());
         }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let mut matches = usize::from(name.contains(needle));
-        if contents
-            && meta.is_file()
-            && meta.len() <= MAX_CONTENT_BYTES
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            matches += text.to_lowercase().matches(needle).count();
+        let name = seen.name.to_string_lossy().to_lowercase();
+        let mut matches = usize::from(name.contains(&needle));
+        if contents && seen.stat.is_file() && seen.stat.size <= MAX_CONTENT_BYTES {
+            let spot = Spot {
+                dir: seen.dir.try_clone()?,
+                name: seen.name.to_os_string(),
+            };
+            let mut text = String::new();
+            let read = spot
+                .read()
+                .and_then(|file| file.take(MAX_CONTENT_BYTES).read_to_string(&mut text));
+            if read.is_ok() {
+                matches += text.to_lowercase().matches(&needle).count();
+            }
         }
         if matches > 0 {
             found.push(Found {
-                path: files.inside(&path),
-                directory: meta.is_dir(),
-                bytes: meta.len(),
+                path: files.inside(&base.join(seen.inside)),
+                directory: seen.stat.is_dir(),
+                bytes: seen.stat.size,
                 matches,
             });
         }
-        if meta.is_dir() {
-            walk(files, &path, needle, contents, limit, found);
-        }
+        Ok(true)
+    });
+    match done {
+        Err(e) if e.kind() != std::io::ErrorKind::Interrupted => Err(e.into()),
+        _ => Ok(found),
     }
 }
 
 pub fn directory_sizes(files: &VolumeFiles, root: &str) -> Result<Vec<Size>> {
     let base = files.real_dir(root)?;
-    let mut sizes: Vec<Size> = std::fs::read_dir(&base)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| Size {
-            path: files.inside(&e.path()),
-            bytes: crate::trash::size_of(&e.path()),
-        })
-        .collect();
+    let dir = files.folder(&base)?;
+    let mut sizes = Vec::new();
+    for name in dir.names()? {
+        let path = files.inside(&base.join(&name));
+        let spot = Spot {
+            dir: dir.try_clone()?,
+            name,
+        };
+        if spot.is_dir() {
+            sizes.push(Size {
+                path,
+                bytes: spot.size(),
+            });
+        }
+    }
     sizes.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path)));
     Ok(sizes)
 }

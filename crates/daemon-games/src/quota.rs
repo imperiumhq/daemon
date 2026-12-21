@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use daemon_core::safefs::Dir;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::trash::Trash;
+use crate::within::{Order, walk};
 use crate::{Error, Result};
 
 pub const KEEP_FREE: u64 = 64 * 1024 * 1024;
@@ -261,39 +263,36 @@ pub fn free(path: &Path) -> Option<u64> {
         .map(|s| (s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64))
 }
 
-pub(crate) fn weight(meta: &std::fs::Metadata) -> u64 {
-    let stored = meta.blocks().saturating_mul(512);
-    if meta.len() > 1024 * 1024 && stored < meta.len() / 2 {
-        stored
-    } else {
-        meta.len()
+fn stored(size: u64, blocks: u64) -> u64 {
+    let stored = blocks.saturating_mul(512);
+    match size > 1024 * 1024 && stored < size / 2 {
+        true => stored,
+        false => size,
     }
+}
+
+pub(crate) fn weight(meta: &std::fs::Metadata) -> u64 {
+    stored(meta.len(), meta.blocks())
 }
 
 pub fn measure(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut linked = HashSet::new();
     let mut seen = 0u32;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen = seen.wrapping_add(1);
-            if seen.is_multiple_of(BREATHER_EVERY) {
-                std::thread::sleep(BREATHER);
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if meta.nlink() < 2 || linked.insert((meta.dev(), meta.ino())) {
-                total = total.saturating_add(weight(&meta));
-            }
+    let Ok(top) = Dir::open(root) else {
+        return 0;
+    };
+    let _ = walk(&top, Order::Any, &mut |found| {
+        seen = seen.wrapping_add(1);
+        if seen.is_multiple_of(BREATHER_EVERY) {
+            std::thread::sleep(BREATHER);
         }
-    }
+        let stat = &found.stat;
+        if !stat.is_dir() && (stat.links < 2 || linked.insert((stat.device, stat.inode))) {
+            total = total.saturating_add(stored(stat.size, stat.blocks));
+        }
+        Ok(true)
+    });
     total
 }
 
