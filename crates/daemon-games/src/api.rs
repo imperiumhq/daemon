@@ -525,24 +525,45 @@ struct DeleteBody {
     files: Vec<String>,
     #[serde(default)]
     trash: bool,
+    #[serde(default)]
+    offline: bool,
+    #[serde(default)]
+    spare: Option<u64>,
 }
 
 async fn delete_files(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
     Json(body): Json<DeleteBody>,
-) -> Reply<StatusCode> {
+) -> Reply<Response> {
     let files = volume(&api, uuid)?;
     let trash = api.manager.store.trash(uuid);
-    blocking(move || {
-        if body.trash {
-            trash.put(&files, &body.root, &body.files).map(|_| ())
-        } else {
-            files.delete_all(&body.root, &body.files).map(|_| ())
+    let server = api.manager.get(uuid)?;
+    let _off = if body.offline {
+        let power = server.power.lock().await;
+        if server.state().is_up() || server.state() == ServerState::Installing {
+            return Err(Error::Conflict(
+                "stop the server before deleting its files".into(),
+            ));
         }
+        Some(power)
+    } else {
+        None
+    };
+    let told = body.spare.is_some();
+    let trashed = blocking(move || {
+        if body.trash && body.spare.is_none_or(|spare| trash.has_room(spare)) {
+            trash.put(&files, &body.root, &body.files)?;
+            return Ok(true);
+        }
+        files.delete_all(&body.root, &body.files)?;
+        Ok(false)
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    if told {
+        return Ok(Json(json!({"trashed": trashed})).into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn blocking<T: Send + 'static>(

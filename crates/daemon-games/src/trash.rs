@@ -83,6 +83,16 @@ impl Trash {
         Ok(out)
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    pub fn has_room(&self, spare: u64) -> bool {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        nix::sys::statvfs::statvfs(&self.dir).is_ok_and(|s| {
+            (s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64) >= spare
+        })
+    }
+
     pub fn list(&self) -> Vec<Trashed> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -175,6 +185,14 @@ fn copy_all(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_is_measured_on_the_disk_that_holds_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        assert!(trash.has_room(0));
+        assert!(!trash.has_room(u64::MAX));
+    }
 
     #[test]
     fn deleted_files_can_come_back() {
