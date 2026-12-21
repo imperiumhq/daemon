@@ -10,6 +10,7 @@ pub mod egg;
 pub mod fileops;
 pub mod files;
 pub mod host;
+pub mod images;
 pub mod jobs;
 pub mod limits;
 pub mod links;
