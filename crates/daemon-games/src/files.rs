@@ -108,6 +108,13 @@ impl VolumeFiles {
         self.files.read(&path).map_err(|e| self.error(e))
     }
 
+    pub fn read_range(&self, file: &str, offset: u64, length: u64) -> Result<(u64, Vec<u8>)> {
+        let path = self.path(file)?;
+        self.files
+            .read_range(&path, offset, length)
+            .map_err(|e| self.error(e))
+    }
+
     pub fn write(&self, file: &str, content: &[u8]) -> Result<()> {
         let path = self.path(file)?;
         if path == self.root {
@@ -178,6 +185,11 @@ mod tests {
         files.write("config/a.secret", b"x").unwrap_err();
         files.write("config/a.yml", b"x").unwrap();
         assert!(files.read("/config/a.yml").is_ok());
+        assert_eq!(
+            files.read_range("/config/a.yml", 0, 9).unwrap(),
+            (1, b"x".to_vec())
+        );
+        assert!(files.read_range("/server.jar", 0, 1).is_err());
         assert!(files.list("/").is_ok());
         let open = VolumeFiles::new(files.root().to_path_buf()).with_denylist(&[]);
         open.write("server.jar", b"x").unwrap();

@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -216,6 +216,28 @@ impl Files {
         file.take(self.max_read).read_to_end(&mut buf).map_err(io)?;
 
         Ok(buf)
+    }
+
+    pub fn read_range(&self, path: &Path, offset: u64, length: u64) -> Result<(u64, Vec<u8>)> {
+        let real = self.resolve(path)?;
+        let (dir, name) = self.parent_of(path, &real)?;
+        let stat = dir
+            .stat(&name)
+            .map_err(|_| FileError::NotFound(path.into()))?;
+        if stat.is_dir() {
+            return Err(FileError::IsDirectory(path.into()));
+        }
+        let io = |source| FileError::Io {
+            path: real.clone(),
+            source,
+        };
+        let mut file = dir.open_file(&name).map_err(io)?;
+        let size = file.metadata().map_err(io)?.len();
+        let wanted = length.min(size.saturating_sub(offset));
+        let mut buf = Vec::with_capacity(wanted as usize);
+        file.seek(SeekFrom::Start(offset.min(size))).map_err(io)?;
+        file.take(wanted).read_to_end(&mut buf).map_err(io)?;
+        Ok((size, buf))
     }
 
     /// Writes a file, keeping a copy of what it replaces beside it.
@@ -454,6 +476,26 @@ mod tests {
         files.min_free_bytes = 0;
 
         (dir, files, root)
+    }
+
+    #[test]
+    fn ranges_stop_at_the_end_of_the_file() {
+        let (_dir, files, root) = sandbox();
+        let path = root.join("a.bin");
+        fs::write(&path, [0u8, 159, 146, 150, 255]).unwrap();
+        assert_eq!(
+            files.read_range(&path, 1, 3).unwrap(),
+            (5, vec![159, 146, 150])
+        );
+        assert_eq!(files.read_range(&path, 4, 100).unwrap(), (5, vec![255]));
+        assert_eq!(files.read_range(&path, 5, 1).unwrap(), (5, vec![]));
+        assert_eq!(files.read_range(&path, u64::MAX, 1).unwrap(), (5, vec![]));
+        assert!(matches!(
+            files.read_range(&root, 0, 1),
+            Err(FileError::IsDirectory(_)) | Err(FileError::OutsideRoots(_))
+        ));
+        std::os::unix::fs::symlink("/etc/passwd", root.join("out")).unwrap();
+        assert!(files.read_range(&root.join("out"), 0, 1).is_err());
     }
 
     #[test]
