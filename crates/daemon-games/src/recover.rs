@@ -6,7 +6,7 @@ use tracing::{info, warn};
 
 use crate::console::{Event, HISTORY_LINES};
 use crate::crash::CrashReport;
-use crate::manager::done_lines;
+use crate::manager::{done_lines, installer_name};
 use crate::model::{Install, PowerAction, ServerState};
 use crate::server::Server;
 use crate::upkeep::GRACE_HOURS;
@@ -36,10 +36,7 @@ impl Manager {
                 server.set_state(ServerState::Installing);
                 self.resume_install(&server);
             } else if !known {
-                self.note(&server, |r| {
-                    r.install = Install::Done;
-                    r.disk_grace_hours = GRACE_HOURS;
-                });
+                self.note(&server, |r| r.disk_grace_hours = GRACE_HOURS);
             }
             server.gate.set_lenient(self.lenient(&server));
         }
@@ -69,6 +66,7 @@ impl Manager {
             }
             match self.reattach(&server).await {
                 Ok(true) => {}
+                Ok(false) if self.found_installer(&server).await => {}
                 Ok(false) => {
                     if self.node().start_on_boot {
                         self.wake(&server);
@@ -79,6 +77,20 @@ impl Manager {
                 }
             }
         }
+    }
+
+    async fn found_installer(self: &Arc<Self>, server: &Arc<Server>) -> bool {
+        if server.record().install != Install::Unknown {
+            return false;
+        }
+        let name = installer_name(&server.spec());
+        if !matches!(self.runtime.inspect(&name).await, Ok(Some(_))) {
+            return false;
+        }
+        self.note(server, |r| r.install = Install::Running);
+        server.set_state(ServerState::Installing);
+        self.resume_install(server);
+        true
     }
 
     async fn reattach(self: &Arc<Self>, server: &Arc<Server>) -> Result<bool> {
@@ -126,7 +138,12 @@ impl Manager {
             }
             _ => server.set_state(ServerState::Running),
         }
-        self.note(server, |r| r.wanted = true);
+        self.note(server, |r| {
+            r.wanted = true;
+            if r.applied.is_none() {
+                r.applied = Some(crate::limits::as_made(&spec, &found.made, self.node()));
+            }
+        });
         self.watch(server, name);
         info!(server = %server.uuid, "picked up a running server");
         Ok(true)
@@ -414,7 +431,8 @@ mod tests {
         let (_manager, server) = loaded(dir.path(), None).await;
         assert_eq!(server.state(), ServerState::Offline);
         assert_eq!(server.condition().status, Status::DockerDown);
-        assert_eq!(server.record().install, Install::Done);
+        assert_eq!(server.record().install, Install::Unknown);
+        assert_eq!(server.summary().install, Install::Unknown);
     }
 
     #[tokio::test]

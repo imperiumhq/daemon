@@ -2,6 +2,7 @@ use bollard::models::{ContainerUpdateBody, HostConfig, SystemInfo};
 use serde::Serialize;
 
 use crate::model::{Limits, ServerSpec};
+use crate::runtime::Made;
 use crate::settings::Node;
 
 const MIB: i64 = 1024 * 1024;
@@ -298,12 +299,76 @@ pub fn waiting_for_restart(applied: &ServerSpec, wanted: &ServerSpec) -> Vec<&'s
     .collect()
 }
 
+pub fn as_made(spec: &ServerSpec, made: &Made, node: &Node) -> ServerSpec {
+    let mut applied = spec.clone();
+    let limits = &mut applied.limits;
+    let same = limits.memory_mb > 0 && made.memory == memory_bytes(limits.memory_mb, node);
+    if !same {
+        limits.memory_mb = u64::try_from(made.memory / MIB).unwrap_or(0);
+    }
+    limits.swap_mb = match (made.memory, made.memory_swap) {
+        (memory, swap) if memory > 0 && swap < 0 => Some(-1),
+        (memory, swap) if memory > 0 && swap > memory => Some((swap - memory) / MIB),
+        _ => None,
+    };
+    limits.cpu_percent = made.cpu_percent;
+    if let Some(image) = &made.image {
+        applied.image.clone_from(image);
+    }
+    let there = |(name, value): (&String, &String)| made.env.contains(&format!("{name}={value}"));
+    if !spec.env.iter().all(there) {
+        applied.env.clear();
+    }
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn limits(value: serde_json::Value) -> Limits {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_container_from_before_shows_what_it_was_made_with() {
+        let spec: ServerSpec = serde_json::from_value(serde_json::json!({
+            "uuid": "6d3c1f0e-8a4b-4c55-9f61-2b9e6f0f7a11",
+            "image": "java:21", "startup": "x", "env": {"A": "1"},
+            "limits": {"memory_mb": 4096, "cpu_percent": 200, "disk_mb": 10}
+        }))
+        .unwrap();
+        let node = Node::default();
+        let mut made = Made {
+            image: Some("java:21".into()),
+            env: spec.environment(),
+            memory: 4096 * MIB,
+            memory_swap: 4096 * MIB,
+            cpu_percent: 200,
+        };
+        let applied = as_made(&spec, &made, &node);
+        assert!(waiting_for_restart(&applied, &spec).is_empty());
+
+        made.memory = 2048 * MIB;
+        made.memory_swap = 3072 * MIB;
+        made.cpu_percent = 100;
+        made.image = Some("java:17".into());
+        made.env.clear();
+        let applied = as_made(&spec, &made, &node);
+        assert_eq!(applied.limits.memory_mb, 2048);
+        assert_eq!(
+            waiting_for_restart(&applied, &spec),
+            ["image", "variables", "memory", "swap", "cpu"]
+        );
+        let live = live(&applied.limits, &spec.limits, &node, Support::default(), 0).unwrap();
+        assert_eq!(live.reached.memory_mb, 4096);
+
+        made.memory = memory_bytes(4096, &node);
+        made.memory_swap = made.memory;
+        assert_eq!(as_made(&spec, &made, &node).limits.memory_mb, 4096);
+        made.memory = 0;
+        made.memory_swap = 0;
+        assert_eq!(as_made(&spec, &made, &node).limits.memory_mb, 0);
     }
 
     #[test]

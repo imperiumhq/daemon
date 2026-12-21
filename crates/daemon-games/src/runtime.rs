@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use bollard::Docker;
 use bollard::container::AttachContainerResults;
 use bollard::models::{
-    ContainerCreateBody, ContainerUpdateBody, HostConfig, HostConfigLogConfig, Mount, MountType,
-    PortBinding as DockerPort,
+    ContainerConfig, ContainerCreateBody, ContainerUpdateBody, HostConfig, HostConfigLogConfig,
+    Mount, MountType, PortBinding as DockerPort,
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
@@ -65,6 +65,33 @@ pub struct Running {
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub started_ms: Option<u64>,
+    pub made: Made,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Made {
+    pub image: Option<String>,
+    pub env: Vec<String>,
+    pub memory: i64,
+    pub memory_swap: i64,
+    pub cpu_percent: u64,
+}
+
+impl Made {
+    fn read(config: Option<ContainerConfig>, host: Option<HostConfig>) -> Self {
+        let config = config.unwrap_or_default();
+        let host = host.unwrap_or_default();
+        let nano = host.nano_cpus.unwrap_or(0) / 10_000_000;
+        let quota = host.cpu_quota.unwrap_or(0).max(0) * 100
+            / host.cpu_period.filter(|p| *p > 0).unwrap_or(100_000);
+        Made {
+            image: config.image,
+            env: config.env.unwrap_or_default(),
+            memory: host.memory.unwrap_or(0),
+            memory_swap: host.memory_swap.unwrap_or(0),
+            cpu_percent: u64::try_from(nano.max(quota)).unwrap_or(0),
+        }
+    }
 }
 
 pub struct Plan<'a> {
@@ -474,6 +501,7 @@ impl Runtime {
                     exit_code: state.exit_code,
                     oom_killed: state.oom_killed.unwrap_or(false),
                     started_ms: state.started_at.as_deref().and_then(started),
+                    made: Made::read(info.config, info.host_config),
                 }))
             }
             Err(e) if is_404(&e) => Ok(None),
