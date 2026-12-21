@@ -156,6 +156,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/eggs/parse", post(parse_egg))
         .merge(crate::sftp::routes())
         .merge(crate::jobs::routes())
+        .merge(crate::parts::routes())
         .merge(crate::logs::routes())
         .merge(crate::wings::routes())
         .nest("/api/servers", servers)
@@ -597,7 +598,7 @@ async fn delete_files(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> crate::Result<T> + Send + 'static,
 ) -> Reply<T> {
     tokio::task::spawn_blocking(work)

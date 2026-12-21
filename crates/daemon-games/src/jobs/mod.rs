@@ -21,7 +21,12 @@ use self::ssh::{HostKey, Met, Ssh};
 use crate::api::{Api, Reply, Shared, volume};
 use crate::{Error, Result};
 
-pub const FEATURES: &[&str] = &["schedule-delete-files", "remote-import", "keep-files"];
+pub const FEATURES: &[&str] = &[
+    "schedule-delete-files",
+    "remote-import",
+    "keep-files",
+    "upload-parts",
+];
 const KIND: &str = "remote";
 const CONNECT: Duration = Duration::from_secs(15);
 const STALLED: Duration = Duration::from_secs(60);
@@ -29,7 +34,9 @@ const LIST: Duration = Duration::from_secs(40);
 const SHOWN: usize = 1000;
 
 #[derive(Default)]
-pub struct Jobs {}
+pub struct Jobs {
+    pub uploads: crate::parts::Busy,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

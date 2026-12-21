@@ -162,6 +162,7 @@ impl Store {
         self.gates.forget(uuid);
         let _ = std::fs::remove_file(self.crashes(uuid).path());
         let _ = std::fs::remove_dir_all(self.trash(uuid).dir());
+        crate::parts::forget_server(self, uuid);
         if with_files {
             let volume = self.volume(uuid);
             if volume.exists() {

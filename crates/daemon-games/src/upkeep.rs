@@ -46,11 +46,26 @@ impl Manager {
                 if cleaned.is_none_or(|at| at.elapsed() >= TRASH_EVERY) {
                     cleaned = Some(Instant::now());
                     manager.expire_trash().await;
+                    manager.expire_uploads().await;
                 }
                 manager.check_disks().await;
                 tokio::time::sleep(DISK_EVERY).await;
             }
         });
+    }
+
+    async fn expire_uploads(&self) {
+        for server in self.list() {
+            let (store, spec) = (self.store.clone(), server.spec());
+            let cleaning = tokio::task::spawn_blocking(move || {
+                let files = store.files(&spec).ok()?;
+                let now = crate::crash::now();
+                Some(crate::parts::expire(&store, &files, spec.uuid, now))
+            });
+            if let Ok(Some(gone @ 1..)) = cleaning.await {
+                debug!(server = %server.uuid, gone, "removed uploads nobody finished");
+            }
+        }
     }
 
     async fn expire_trash(&self) {

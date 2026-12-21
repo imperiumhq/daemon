@@ -35,10 +35,11 @@ fn by_path(root: &Path, inside: &Path, flags: OFlag, mode: u32) -> std::io::Resu
         return Err(Errno::EXDEV.into());
     }
     let make = flags.contains(OFlag::O_CREAT);
+    let write = flags.contains(OFlag::O_WRONLY);
     let mut options = std::fs::OpenOptions::new();
     options
-        .read(!make)
-        .write(make)
+        .read(!write)
+        .write(write)
         .create_new(make)
         .custom_flags(
             (flags | OFlag::O_NOFOLLOW).bits() & !(OFlag::O_ACCMODE | OFlag::O_CREAT).bits(),
@@ -60,6 +61,10 @@ pub fn create(root: &Path, inside: &Path, mode: u32) -> std::io::Result<File> {
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
         mode,
     )
+}
+
+pub fn append(root: &Path, inside: &Path) -> std::io::Result<File> {
+    open(root, inside, OFlag::O_WRONLY | OFlag::O_APPEND, 0)
 }
 
 fn folder_of(root: &Path, inside: &Path) -> std::io::Result<File> {
@@ -119,6 +124,12 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(root.join("a/new")).unwrap(), b"n");
         assert!(create(&root, Path::new("a/new"), 0o640).is_err());
+        append(&root, Path::new("a/new"))
+            .unwrap()
+            .write_all(b"m")
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("a/new")).unwrap(), b"nm");
+        assert!(append(&root, Path::new("out/secret")).is_err());
         assert!(create(&root, Path::new("out/new"), 0o640).is_err());
         make_dir(&root, Path::new("a/b"), 0o755).unwrap();
         make_dir(&root, Path::new("top"), 0o755).unwrap();
