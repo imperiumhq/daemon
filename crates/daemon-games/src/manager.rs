@@ -2,28 +2,33 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bollard::models::{ContainerCreateBody, HostConfig};
 use daemon_protocol::StreamFrame;
-use futures_util::StreamExt;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::console::{Console, Event};
-use crate::model::{PowerAction, ServerSpec, ServerState, StopMethod};
-use crate::runtime::Runtime;
-use crate::server::Server;
-use crate::store::Store;
-use crate::{Error, Result, stats};
+use crate::console::{Console, Done, Event};
+use crate::images::Step;
+use crate::limits::{self, Unmet};
+use crate::model::{Install, PowerAction, ServerSpec, ServerState, StopMethod};
+use crate::owner::{self, Identity};
+use crate::runtime::{Facts, Plan, Runtime, allowed_mounts, server_container};
+use crate::server::{Held, Hold, Op, Server, Work};
+use crate::settings::Node;
+use crate::store::{Record, Store};
+use crate::{Error, Result};
 
 const KILL_WAIT: Duration = Duration::from_secs(15);
+const MEASURE_WAIT: Duration = Duration::from_secs(20);
 
 pub struct Manager {
     pub store: Store,
     pub runtime: Runtime,
     servers: RwLock<HashMap<Uuid, Arc<Server>>>,
     frames: Option<mpsc::Sender<StreamFrame>>,
-    aborted: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    pub(crate) starting: Semaphore,
+    pub(crate) measuring: Semaphore,
 }
 
 impl Manager {
@@ -32,30 +37,26 @@ impl Manager {
         runtime: Runtime,
         frames: Option<mpsc::Sender<StreamFrame>>,
     ) -> Arc<Self> {
+        let at_once = runtime.node().start_at_once.clamp(1, 64);
         Arc::new(Manager {
             store,
             runtime,
             servers: RwLock::default(),
             frames,
-            aborted: Default::default(),
+            starting: Semaphore::new(at_once),
+            measuring: Semaphore::new(1),
         })
     }
 
-    pub async fn load(self: &Arc<Self>) -> Result<usize> {
-        let specs = self.store.all()?;
-        let count = specs.len();
-        for spec in specs {
-            let server = self.insert(spec);
-            if let Err(e) = self.reattach(&server).await {
-                warn!(server = %server.uuid, error = %e, "could not pick the server back up");
-            }
-        }
-        Ok(count)
+    pub fn node(&self) -> &Node {
+        self.runtime.node()
     }
 
-    fn insert(&self, spec: ServerSpec) -> Arc<Server> {
+    pub(crate) fn insert(&self, spec: ServerSpec) -> Arc<Server> {
         let console = Console::new(spec.uuid, self.frames.clone());
-        let server = Arc::new(Server::new(spec, console));
+        let gate = self.store.gate(spec.uuid);
+        let record = self.store.record(spec.uuid).unwrap_or_default();
+        let server = Arc::new(Server::new(spec, console, gate, record));
         self.servers
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -84,30 +85,34 @@ impl Manager {
             .ok_or(Error::NotFound(uuid))
     }
 
-    pub async fn create(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
-        spec.validate().map_err(Error::Invalid)?;
-        if self.get(spec.uuid).is_ok() {
-            return Err(Error::Conflict(format!(
-                "server {} already exists",
-                spec.uuid
-            )));
+    pub(crate) fn note(&self, server: &Server, change: impl FnOnce(&mut Record)) {
+        if let Some(record) = server.change_record(change)
+            && let Err(e) = self.store.save_record(server.uuid, &record)
+        {
+            warn!(server = %server.uuid, error = %e, "couldn't save what the server was doing");
         }
-        self.store.save(&spec)?;
-        let server = self.insert(spec);
+    }
+
+    pub async fn create(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
+        let server = self.add(spec)?;
         if server.spec().install.is_some() {
-            server.set_state(ServerState::Installing);
-            let manager = Arc::clone(self);
-            let target = Arc::clone(&server);
-            tokio::spawn(async move {
-                if let Err(e) = manager.install(&target).await {
-                    warn!(server = %target.uuid, error = %e, "install failed");
-                }
-            });
+            self.launch_install(&server);
+        } else {
+            self.note(&server, |r| r.install = Install::Done);
         }
         Ok(server)
     }
 
     pub fn adopt(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
+        let server = self.add(spec)?;
+        self.note(&server, |r| {
+            r.install = Install::Done;
+            r.files_changed = true;
+        });
+        Ok(server)
+    }
+
+    fn add(&self, spec: ServerSpec) -> Result<Arc<Server>> {
         spec.validate().map_err(Error::Invalid)?;
         if self.get(spec.uuid).is_ok() {
             return Err(Error::Conflict(format!(
@@ -119,22 +124,98 @@ impl Manager {
         Ok(self.insert(spec))
     }
 
-    pub async fn update(&self, spec: ServerSpec) -> Result<Arc<Server>> {
+    pub async fn update(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
         spec.validate().map_err(Error::Invalid)?;
         let server = self.get(spec.uuid)?;
         self.store.save(&spec)?;
+        let was_suspended = server.spec().suspended;
+        let suspended = spec.suspended;
         server.set_spec(spec);
+        if suspended && !was_suspended {
+            server
+                .console
+                .emit(Event::Daemon("this server was suspended".into()));
+            self.note(&server, |r| r.wanted = false);
+            drop(self.launch(&server, PowerAction::Stop));
+        } else if server.state().is_up() {
+            let manager = Arc::clone(self);
+            let target = Arc::clone(&server);
+            let applying = tokio::spawn(async move { manager.apply_live(&target).await });
+            let _ = tokio::time::timeout(Duration::from_secs(5), applying).await;
+        }
+        server.announce();
         Ok(server)
     }
 
-    pub async fn delete(&self, uuid: Uuid) -> Result<()> {
-        let server = self.get(uuid)?;
-        let _power = server.power.lock().await;
-        server.set_state(ServerState::Stopping);
+    async fn apply_live(&self, server: &Arc<Server>) {
+        let Some(applied) = server.record().applied else {
+            return;
+        };
+        let Some(facts) = self.runtime.known() else {
+            return;
+        };
         let spec = server.spec();
-        self.runtime.remove(&spec.container_name()).await?;
-        self.runtime.remove(&installer_name(&spec)).await?;
-        self.store.remove(uuid, true)?;
+        let in_use = server.stats().memory_bytes;
+        let live = limits::live(
+            &applied.limits,
+            &spec.limits,
+            self.node(),
+            facts.support,
+            in_use,
+        );
+        let Some(live) = live else {
+            return;
+        };
+        match self.runtime.update(&spec.container_name(), live.body).await {
+            Ok(()) => {
+                self.note(server, |r| {
+                    if let Some(applied) = r.applied.as_mut() {
+                        applied.limits = live.reached;
+                    }
+                });
+                server
+                    .console
+                    .emit(Event::Daemon("the new limits are in place".into()));
+            }
+            Err(e) => {
+                warn!(server = %server.uuid, error = %e, "couldn't change the limits live");
+                server.console.emit(Event::Daemon(
+                    "the new limits will be used after the next restart".into(),
+                ));
+            }
+        }
+    }
+
+    pub async fn delete(self: &Arc<Self>, uuid: Uuid) -> Result<()> {
+        let server = self.get(uuid)?;
+        let manager = Arc::clone(self);
+        finished(tokio::spawn(
+            async move { manager.delete_now(&server).await },
+        ))
+        .await
+    }
+
+    async fn delete_now(&self, server: &Arc<Server>) -> Result<()> {
+        server.ask();
+        server.interrupt(|_| true, Some("the server was deleted".into()));
+        let _power = server.power.lock().await;
+        let spec = server.spec();
+        let before = server.state();
+        if before.is_up() {
+            server.set_state(ServerState::Stopping);
+        }
+        for name in [spec.container_name(), installer_name(&spec)] {
+            if let Err(e) = self.runtime.remove(&name).await {
+                server.set_state(before);
+                return Err(e);
+            }
+        }
+        server.next_run();
+        let store = self.store.clone();
+        let uuid = server.uuid;
+        tokio::task::spawn_blocking(move || store.remove(uuid, true))
+            .await
+            .map_err(|e| Error::Runtime(e.to_string()))??;
         self.servers
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -143,107 +224,378 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn power(self: &Arc<Self>, uuid: Uuid, action: PowerAction) -> Result<()> {
+    pub fn hold(&self, uuid: Uuid, hold: Hold) -> Result<Held> {
         let server = self.get(uuid)?;
-        match action {
-            PowerAction::Start => self.start(&server).await,
-            PowerAction::Stop => self.stop(&server).await,
-            PowerAction::Kill => self.kill(&server).await,
-            PowerAction::Restart => {
-                self.stop(&server).await?;
-                self.start(&server).await
+        if server.state() == ServerState::Installing {
+            return Err(Error::Conflict("the server is still installing".into()));
+        }
+        server.hold(hold)
+    }
+
+    pub fn restoring<T: Send + 'static>(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<impl Future<Output = Result<T>> + Send + 'static> {
+        let server = self.get(uuid)?;
+        if server.state().is_up()
+            || server.state() == ServerState::Installing
+            || server.power.try_lock().is_err()
+        {
+            return Err(Error::Conflict(
+                "stop the server before restoring a backup".into(),
+            ));
+        }
+        let held = self.hold(uuid, Hold::Restoring)?;
+        let manager = Arc::clone(self);
+        Ok(async move {
+            let running = tokio::spawn(async move {
+                let _held = held;
+                manager.note(&server, |r| r.files_changed = true);
+                let result = work.await;
+                if let Ok(facts) = manager.runtime.check().await
+                    && let Err(e) = manager.settle_volume(&server, &facts).await
+                {
+                    warn!(server = %server.uuid, error = %e, "couldn't hand the files over");
+                }
+                result
+            });
+            running
+                .await
+                .map_err(|_| Error::Runtime("the work stopped before it finished".into()))?
+        })
+    }
+
+    fn allow(&self, server: &Server, action: PowerAction) -> Result<()> {
+        if !matches!(action, PowerAction::Start | PowerAction::Restart) {
+            return Ok(());
+        }
+        may_start(server)?;
+        if action == PowerAction::Start {
+            if server.state().is_up() {
+                return Err(Error::Conflict("the server is already running".into()));
+            }
+            if server.doing() == Some(Op::Boot) {
+                return Err(Error::Conflict("the server is already starting".into()));
             }
         }
+        Ok(())
+    }
+
+    pub async fn power(self: &Arc<Self>, uuid: Uuid, action: PowerAction) -> Result<()> {
+        let server = self.get(uuid)?;
+        self.allow(&server, action)?;
+        finished(self.launch(&server, action)).await
+    }
+
+    pub async fn power_soon(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        action: PowerAction,
+    ) -> Result<ServerState> {
+        let server = self.get(uuid)?;
+        self.allow(&server, action)?;
+        if !self.runtime.is_up() || action == PowerAction::Kill {
+            self.runtime.check().await?;
+        }
+        let state = expected(server.state(), action);
+        drop(self.launch(&server, action));
+        Ok(state)
+    }
+
+    pub(crate) fn launch(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        action: PowerAction,
+    ) -> JoinHandle<Result<()>> {
+        let asked = match action {
+            PowerAction::Start => server.asked(),
+            _ => server.ask(),
+        };
+        match action {
+            PowerAction::Start => {}
+            PowerAction::Stop | PowerAction::Restart => {
+                server.interrupt(|op| op == Op::Boot, None);
+            }
+            PowerAction::Kill => {
+                server.interrupt(|op| op != Op::Install, None);
+            }
+        }
+        if matches!(action, PowerAction::Stop | PowerAction::Kill) {
+            self.note(server, |r| r.wanted = false);
+        }
+        let manager = Arc::clone(self);
+        let server = Arc::clone(server);
+        tokio::spawn(async move {
+            let result = match action {
+                PowerAction::Start => manager.start(&server, Some(asked)).await,
+                PowerAction::Stop => manager.stop(&server).await,
+                PowerAction::Kill => manager.kill(&server).await,
+                PowerAction::Restart => match manager.stop(&server).await {
+                    Ok(()) if server.still_asked(asked) => {
+                        manager.start(&server, Some(asked)).await
+                    }
+                    other => other,
+                },
+            };
+            if let Err(e) = &result {
+                server.console.emit(Event::Daemon(e.to_string()));
+            }
+            result
+        })
     }
 
     pub async fn send_command(&self, uuid: Uuid, command: &str) -> Result<()> {
         let server = self.get(uuid)?;
+        if server.gate.suspended() {
+            return Err(Error::Conflict("this server is suspended".into()));
+        }
         if !matches!(server.state(), ServerState::Running | ServerState::Starting) {
             return Err(Error::Conflict("the server isn't running".into()));
         }
         let stops = matches!(&server.spec().stop.method, StopMethod::Command(stop) if stop.trim() == command.trim());
         server.write_stdin(command).await?;
         if stops {
+            self.note(&server, |r| r.wanted = false);
             server.set_state(ServerState::Stopping);
         }
         Ok(())
     }
 
-    async fn start(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        asked: Option<u64>,
+    ) -> Result<()> {
+        let by_node = asked.is_none();
         let _power = server.power.lock().await;
-        let state = server.state();
-        if state.is_up() {
+        if server.state().is_up() {
             return Err(Error::Conflict("the server is already running".into()));
         }
-        if state == ServerState::Installing {
-            return Err(Error::Conflict("the server is still installing".into()));
+        may_start(server)?;
+        if by_node && !server.wanted() {
+            return Ok(());
         }
+        let stopped = server.begin(Op::Boot);
+        if asked.is_some_and(|a| !server.still_asked(a)) {
+            stopped.cancel();
+        }
+        self.note(server, |r| r.wanted = true);
         server.set_state(ServerState::Starting);
-        if let Err(e) = self.boot(server).await {
-            server
-                .console
-                .emit(Event::Daemon(format!("could not start: {e}")));
-            server.set_state(ServerState::Offline);
-            return Err(e);
+        let booted = tokio::select! {
+            biased;
+            _ = stopped.cancelled() => None,
+            result = self.boot(server) => Some(result),
+        };
+        server.finish();
+        let error = match booted {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => Some(e),
+            None => None,
+        };
+        server.next_run();
+        server.set_stdin(None).await;
+        if !matches!(error, Some(Error::Unavailable(_)))
+            && let Err(e) = self.runtime.remove(&server.spec().container_name()).await
+        {
+            warn!(server = %server.uuid, error = %e, "couldn't clear a start that didn't work");
         }
-        Ok(())
+        if !by_node {
+            self.note(server, |r| r.wanted = false);
+        }
+        server.set_state(ServerState::Offline);
+        match error {
+            Some(e) => Err(started_badly(e)),
+            None => {
+                server
+                    .console
+                    .emit(Event::Daemon("the start was stopped".into()));
+                Ok(())
+            }
+        }
     }
 
     async fn boot(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
         let spec = server.spec();
-        server.console.emit(Event::Daemon(format!(
-            "pulling {} if it isn't here yet",
-            spec.image
-        )));
-        self.runtime.ensure_image(&spec.image).await?;
+        let facts = self.runtime.check().await?;
+        self.check_disk(server).await?;
+        self.fetch(server, &spec.image, "start").await?;
+        step(server, "start", "prepare");
         let volume = self.store.volume(spec.uuid);
         std::fs::create_dir_all(&volume)?;
+        let joined = self.runtime.join(&spec).await?;
+        if let Some(note) = &joined.note {
+            server.console.emit(Event::Daemon(note.clone()));
+        }
+        let identity = self.identity(&spec, &facts);
+        if let Some(identity) = &identity {
+            self.own_volume(server, identity).await?;
+        }
         if let Some(egg) = &spec.egg {
-            self.write_config_files(server, &spec, egg, &volume).await;
+            self.write_config_files(server, &spec, egg, &volume, &joined.gateway)
+                .await;
         }
-        self.own_volume(server, &spec, &volume).await;
-        let name = self.runtime.recreate(&spec, &volume).await?;
-        let done = spec
-            .egg
-            .as_ref()
-            .map(|e| e.done.clone())
-            .unwrap_or_default();
-        if !done.is_empty() {
-            let strip = spec.egg.as_ref().is_some_and(|e| e.strip_ansi);
-            self.wait_for_done(server, done, strip);
+        let (mounts, refused) = allowed_mounts(&spec, self.node());
+        for unmet in &refused {
+            server.console.emit(Event::Daemon(format!(
+                "{} was left out: {}",
+                unmet.what, unmet.reason
+            )));
         }
-        self.follow(server, &name, false).await?;
+        let mut unmet: Vec<Unmet> = limits::unmet(&spec.limits, facts.support);
+        unmet.extend(refused);
+        server.set_unmet(unmet);
+
+        step(server, "start", "create");
+        let name = spec.container_name();
+        let plan = Plan {
+            node: self.node(),
+            support: facts.support,
+            identity,
+            joined,
+            mounts,
+        };
+        let warnings = self
+            .runtime
+            .create(&name, server_container(&spec, &volume, plan))
+            .await?;
+        for warning in warnings {
+            warn!(server = %server.uuid, %warning, "the container runtime has a warning");
+        }
+        let done = done_lines(&spec);
+        let waits = done.is_some();
+        if let Some(done) = done {
+            self.wait_for_done(server, done);
+        }
+        self.follow(server, &name).await?;
         self.runtime.start(&name).await?;
-        if spec.egg.as_ref().is_none_or(|e| e.done.is_empty()) {
+        self.note(server, |r| r.applied = Some(spec));
+        if !waits && server.state() == ServerState::Starting {
             server.set_state(ServerState::Running);
         }
         self.watch(server, name);
         Ok(())
     }
 
-    async fn own_volume(&self, server: &Arc<Server>, spec: &ServerSpec, volume: &std::path::Path) {
-        let Some((uid, gid)) = spec
-            .egg
-            .as_ref()
-            .and_then(|e| e.user.as_deref())
-            .and_then(crate::owner::parse)
+    pub(crate) async fn fetch(
+        &self,
+        server: &Arc<Server>,
+        image: &str,
+        action: &'static str,
+    ) -> Result<()> {
+        step(server, action, "image");
+        let say = |s: Step| {
+            server.console.emit(match action {
+                "install" => Event::Install(s.text.clone()),
+                _ => Event::Daemon(s.text.clone()),
+            });
+            server.set_work(Some(Work {
+                action,
+                step: "image",
+                percent: s.percent,
+                text: Some(s.text),
+            }));
+        };
+        self.runtime.ensure_image(image, say).await.map(|_| ())
+    }
+
+    async fn check_disk(&self, server: &Arc<Server>) -> Result<()> {
+        if crate::quota::free(self.store.root()).is_some_and(|f| f < crate::quota::KEEP_FREE) {
+            return Err(Error::Full(
+                "this node's disk is full, so servers can't start".into(),
+            ));
+        }
+        if server.gate.limit() == 0 {
+            return Ok(());
+        }
+        let due = server
+            .gate
+            .due(crate::crash::now(), self.node().disk_check_secs);
+        if due || server.gate.usage().over {
+            step(server, "start", "disk");
+            let _ = tokio::time::timeout(MEASURE_WAIT, self.measure(server)).await;
+        }
+        let stops = self.node().over_disk == crate::settings::OverDisk::Stop;
+        if stops && server.gate.usage().over {
+            let trash = self.store.trash(server.uuid);
+            let _ = tokio::task::spawn_blocking(move || trash.empty()).await;
+            let _ = tokio::time::timeout(MEASURE_WAIT, self.measure(server)).await;
+            if server.gate.usage().over {
+                return Err(self.store.room(server.uuid).full());
+            }
+        }
+        Ok(())
+    }
+
+    fn identity(&self, spec: &ServerSpec, facts: &Facts) -> Option<Identity> {
+        let egg = spec.egg.as_ref()?;
+        Some(owner::identity(
+            &facts.engine,
+            owner::me(),
+            egg.user.as_deref(),
+            self.node().user.as_deref(),
+            owner::of(&self.store.volume(spec.uuid)),
+        ))
+    }
+
+    pub(crate) async fn prepare_volume(&self, server: &Arc<Server>, facts: &Facts) {
+        let Some((uid, gid)) = self
+            .identity(&server.spec(), facts)
+            .and_then(|i| i.host)
+            .filter(|_| facts.engine.shifted.is_some() || facts.engine.rootless)
         else {
             return;
         };
-        if !crate::owner::running_as_root() {
-            return;
+        let volume = self.store.volume(server.uuid);
+        if let Err(e) = std::os::unix::fs::lchown(&volume, Some(uid), Some(gid)) {
+            warn!(server = %server.uuid, error = %e, "couldn't hand the folder over");
         }
-        let root = volume.to_path_buf();
-        match tokio::task::spawn_blocking(move || crate::owner::chown_tree(&root, uid, gid)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => server.console.emit(Event::Daemon(format!(
-                "gave {n} files to {uid}:{gid} so the server can use them"
-            ))),
-            Ok(Err(e)) => server.console.emit(Event::Daemon(format!(
-                "couldn't hand the files to {uid}:{gid}: {e}"
-            ))),
-            Err(_) => {}
+    }
+
+    pub(crate) async fn settle_volume(&self, server: &Arc<Server>, facts: &Facts) -> Result<()> {
+        self.note(server, |r| r.files_changed = true);
+        match self.identity(&server.spec(), facts) {
+            Some(identity) => self.own_volume(server, &identity).await,
+            None => Ok(()),
         }
+    }
+
+    async fn own_volume(&self, server: &Arc<Server>, identity: &Identity) -> Result<()> {
+        let Some(wanted) = identity.host else {
+            return Ok(());
+        };
+        let root = self.store.volume(server.uuid);
+        let changed = server.record().files_changed;
+        let as_root = identity.root;
+        let settled = tokio::task::spawn_blocking(move || {
+            let fine = match as_root {
+                true => owner::of(&root) == Some(wanted),
+                false => owner::looks_right(&root, wanted),
+            };
+            match fine && !changed {
+                true => Ok(0),
+                false => owner::settle(&root, wanted),
+            }
+        })
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+        match settled {
+            Ok(n) => {
+                self.note(server, |r| r.files_changed = false);
+                if n > 0 {
+                    server.console.emit(Event::Daemon(format!(
+                        "gave {n} files to the user the server runs as"
+                    )));
+                }
+            }
+            Err(e) => {
+                self.note(server, |r| r.files_changed = true);
+                server.console.emit(Event::Daemon(format!(
+                    "couldn't give every file to the user the server runs as: {e}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn write_config_files(
@@ -252,12 +604,13 @@ impl Manager {
         spec: &ServerSpec,
         egg: &crate::model::EggRuntime,
         volume: &std::path::Path,
+        gateway: &str,
     ) {
         let configs = crate::configfiles::from_egg(&egg.config_files);
         if configs.is_empty() {
             return;
         }
-        let context = crate::egg::context(spec);
+        let context = crate::egg::context(spec, gateway, self.node());
         let volume = volume.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
             crate::configfiles::apply(&configs, &volume, &context)
@@ -278,198 +631,71 @@ impl Manager {
         }
     }
 
-    fn wait_for_done(&self, server: &Arc<Server>, done: Vec<String>, strip: bool) {
+    pub(crate) fn wait_for_done(&self, server: &Arc<Server>, done: Done) {
         let target = Arc::clone(server);
-        let mut events = server.console.subscribe();
+        let told = server.console.when_done(done);
         tokio::spawn(async move {
-            loop {
-                let line = match events.recv().await {
-                    Ok(Event::Console(line)) => line,
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return,
-                };
-                if target.state() != ServerState::Starting {
-                    return;
-                }
-                let line = if strip { strip_ansi(&line) } else { line };
-                if done.iter().any(|d| line.contains(d.as_str())) {
-                    target.set_state(ServerState::Running);
-                    return;
-                }
+            if told.await.is_ok() && target.state() == ServerState::Starting {
+                target.set_state(ServerState::Running);
             }
         });
-    }
-
-    async fn reattach(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
-        let name = server.spec().container_name();
-        let Some(running) = self.runtime.inspect(&name).await? else {
-            return Ok(());
-        };
-        if !running.running {
-            return Ok(());
-        }
-        self.follow(server, &name, false).await?;
-        server.set_state(ServerState::Running);
-        self.watch(server, name);
-        info!(server = %server.uuid, "picked up a running server");
-        Ok(())
-    }
-
-    async fn follow(&self, server: &Arc<Server>, name: &str, logs: bool) -> Result<()> {
-        let attached = self.runtime.attach(name, logs).await?;
-        server.set_stdin(Some(attached.input)).await;
-        let target = Arc::clone(server);
-        let mut output = attached.output;
-        tokio::spawn(async move {
-            while let Some(Ok(chunk)) = output.next().await {
-                target.console.push_bytes(&chunk.into_bytes());
-            }
-            target.console.flush();
-        });
-        Ok(())
-    }
-
-    fn watch(self: &Arc<Self>, server: &Arc<Server>, name: String) {
-        let manager = Arc::clone(self);
-        let target = Arc::clone(server);
-        let stats_name = name.clone();
-        tokio::spawn(async move {
-            let code = manager.runtime.wait(&name).await;
-            target.set_stdin(None).await;
-            let oom = matches!(manager.runtime.inspect(&name).await, Ok(Some(r)) if r.oom_killed);
-            let next = match (target.state(), &code) {
-                (ServerState::Stopping, _) => ServerState::Offline,
-                (_, Ok(0)) if !oom && !target.spec().crash.clean_exit_is_crash => {
-                    ServerState::Offline
-                }
-                _ => ServerState::Crashed,
-            };
-            if next == ServerState::Crashed {
-                let exit_code = code.as_ref().ok().copied();
-                let why = match code {
-                    Ok(code) if oom => {
-                        format!("the server ran out of memory and stopped (exit code {code})")
-                    }
-                    Ok(code) => format!("the server stopped on its own with exit code {code}"),
-                    Err(e) => format!("lost track of the server: {e}"),
-                };
-                target.console.emit(Event::Daemon(why.clone()));
-                let history = manager.store.crashes(target.uuid);
-                let at = crate::crash::now();
-                let restarting = crate::crash::should_restart(
-                    target.spec().crash.restart,
-                    history.last().as_ref(),
-                    at,
-                );
-                let report = crate::crash::CrashReport {
-                    at,
-                    exit_code,
-                    oom_killed: oom,
-                    reason: why,
-                    console: crate::crash::clean_tail(
-                        &target.console.history(crate::crash::TAIL_LINES),
-                    ),
-                    restarting,
-                };
-                if let Err(e) = history.record(&report) {
-                    warn!(server = %target.uuid, error = %e, "couldn't keep the crash report");
-                }
-                target.set_state(next);
-                if restarting {
-                    target.console.emit(Event::Daemon(
-                        "restarting the server after its crash".into(),
-                    ));
-                    if let Err(e) = manager.power(target.uuid, PowerAction::Start).await {
-                        warn!(server = %target.uuid, error = %e, "couldn't restart after a crash");
-                    }
-                } else if report.exit_code.is_some() && target.spec().crash.restart {
-                    target.console.emit(Event::Daemon(format!(
-                        "not restarting: it crashed again within {}s",
-                        crate::crash::RESTART_WINDOW_SECS
-                    )));
-                }
-                return;
-            }
-            target.set_state(next);
-        });
-
-        let manager = Arc::clone(self);
-        let target = Arc::clone(server);
-        tokio::spawn(async move {
-            manager.sample_stats(&target, &stats_name).await;
-        });
-    }
-
-    async fn sample_stats(&self, server: &Arc<Server>, name: &str) {
-        let mut samples = Box::pin(self.runtime.stats(name));
-        let mut last_cpu: Option<bollard::models::ContainerCpuStats> = None;
-        let mut disk = 0u64;
-        let mut trash = 0u64;
-        let mut n = 0u64;
-        while let Some(Ok(mut raw)) = samples.next().await {
-            if !server.state().is_up() {
-                break;
-            }
-            let pre_empty = raw
-                .precpu_stats
-                .as_ref()
-                .and_then(|c| c.system_cpu_usage)
-                .unwrap_or(0)
-                == 0;
-            if pre_empty {
-                raw.precpu_stats = last_cpu.take();
-            }
-            last_cpu = raw.cpu_stats.clone();
-            if n.is_multiple_of(10) {
-                let store = self.store.clone();
-                let uuid = server.uuid;
-                (disk, trash) = tokio::task::spawn_blocking(move || {
-                    (store.disk_usage(uuid), store.trash(uuid).bytes())
-                })
-                .await
-                .unwrap_or((disk, trash));
-            }
-            n += 1;
-            let mut sample = stats::from_docker(&raw);
-            sample.disk_bytes = disk;
-            sample.trash_bytes = trash;
-            server.set_stats(sample);
-        }
     }
 
     async fn stop(&self, server: &Arc<Server>) -> Result<()> {
         let _power = server.power.lock().await;
-        if !server.state().is_up() {
+        let before = server.state();
+        if !before.is_up() {
             return Ok(());
         }
+        let hurry = server.begin(Op::Stop);
+        let result = self.stop_now(server, before, &hurry).await;
+        server.finish();
+        result
+    }
+
+    async fn stop_now(
+        &self,
+        server: &Arc<Server>,
+        before: ServerState,
+        hurry: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         let spec = server.spec();
         let name = spec.container_name();
         server.set_state(ServerState::Stopping);
-        match &spec.stop.method {
+        let told = match &spec.stop.method {
             StopMethod::Command(command) => {
                 if server.write_stdin(command).await.is_err() {
-                    self.runtime.signal(&name, "SIGTERM").await?;
+                    self.runtime.signal(&name, "SIGTERM").await
+                } else {
+                    Ok(())
                 }
             }
-            StopMethod::Signal(signal) => self.runtime.signal(&name, signal).await?,
+            StopMethod::Signal(signal) => self.runtime.signal(&name, signal).await,
+        };
+        if let Err(e) = told {
+            if server.state() == ServerState::Stopping {
+                server.set_state(before);
+            }
+            return Err(e);
         }
         let mut state = server.watch_state();
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(spec.stop.timeout_secs.max(1)),
-            state.wait_for(|s| !s.is_up()),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok());
-        if !stopped {
+        let stopped = tokio::select! {
+            _ = hurry.cancelled() => false,
+            waited = tokio::time::timeout(
+                Duration::from_secs(spec.stop.timeout_secs.max(1)),
+                state.wait_for(|s| !s.is_up()),
+            ) => waited.is_ok_and(|r| r.is_ok()),
+        };
+        if stopped {
+            return Ok(());
+        }
+        if !hurry.is_cancelled() {
             server.console.emit(Event::Daemon(format!(
                 "the server didn't stop within {}s, so it was killed",
                 spec.stop.timeout_secs
             )));
-            self.runtime.signal(&name, "SIGKILL").await?;
-            self.wait_down(server).await?;
         }
-        Ok(())
+        self.kill_now(server, &name).await
     }
 
     async fn kill(&self, server: &Arc<Server>) -> Result<()> {
@@ -478,147 +704,32 @@ impl Manager {
             return Ok(());
         }
         server.set_state(ServerState::Stopping);
-        self.runtime
-            .signal(&server.spec().container_name(), "SIGKILL")
-            .await?;
-        self.wait_down(server).await
+        self.kill_now(server, &server.spec().container_name()).await
     }
 
-    async fn wait_down(&self, server: &Arc<Server>) -> Result<()> {
+    async fn kill_now(&self, server: &Arc<Server>, name: &str) -> Result<()> {
+        self.runtime.signal(name, "SIGKILL").await?;
         let mut state = server.watch_state();
-        tokio::time::timeout(KILL_WAIT, state.wait_for(|s| !s.is_up()))
+        let down = tokio::time::timeout(KILL_WAIT, state.wait_for(|s| !s.is_up()))
             .await
-            .map_err(|_| Error::Runtime("the server is still running after being killed".into()))?
-            .map_err(|_| Error::Runtime("lost track of the server".into()))?;
-        Ok(())
-    }
-
-    pub async fn reinstall(self: &Arc<Self>, uuid: Uuid) -> Result<()> {
-        let server = self.get(uuid)?;
-        if server.spec().install.is_none() {
-            return Err(Error::Invalid("the server has no install script".into()));
+            .is_ok_and(|r| r.is_ok());
+        if down {
+            return Ok(());
         }
-        if server.state().is_up() || server.state() == ServerState::Installing {
-            return Err(Error::Conflict(
-                "stop the server before reinstalling it".into(),
+        if self
+            .runtime
+            .inspect(name)
+            .await?
+            .is_some_and(|found| found.running)
+        {
+            return Err(Error::Runtime(
+                "the server is still running after being killed".into(),
             ));
         }
-        server.set_state(ServerState::Installing);
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(e) = manager.install(&server).await {
-                warn!(server = %server.uuid, error = %e, "install failed");
-            }
-        });
-        Ok(())
-    }
-
-    pub async fn abort_install(&self, uuid: Uuid) -> Result<()> {
-        let server = self.get(uuid)?;
-        if server.state() != ServerState::Installing {
-            return Err(Error::Conflict("the server isn't installing".into()));
-        }
-        self.aborted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(uuid);
-        self.runtime
-            .signal(&installer_name(&server.spec()), "SIGKILL")
-            .await
-    }
-
-    pub async fn install(&self, server: &Arc<Server>) -> Result<()> {
-        let _power = server.power.lock().await;
-        server.set_state(ServerState::Installing);
-        server.set_install_error(None);
-        let mut result = self.run_installer(server).await;
-        let aborted = self
-            .aborted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&server.uuid);
-        if aborted && result.is_err() {
-            result = Err(Error::Runtime("the install was stopped".into()));
-        }
-        if let Err(e) = &result {
-            server.set_install_error(Some(e.to_string()));
-            server
-                .console
-                .emit(Event::Install(format!("install failed: {e}")));
-        } else {
-            server
-                .console
-                .emit(Event::Install("install finished".into()));
-        }
+        server.next_run();
+        server.set_stdin(None).await;
         server.set_state(ServerState::Offline);
-        result
-    }
-
-    async fn run_installer(&self, server: &Arc<Server>) -> Result<()> {
-        let spec = server.spec();
-        let Some(install) = spec.install.clone() else {
-            return Ok(());
-        };
-        server
-            .console
-            .emit(Event::Install(format!("installing with {}", install.image)));
-        self.runtime.ensure_image(&install.image).await?;
-
-        let volume = self.store.volume(spec.uuid);
-        std::fs::create_dir_all(&volume)?;
-        let scripts = self
-            .store
-            .root()
-            .join("install")
-            .join(spec.uuid.to_string());
-        std::fs::create_dir_all(&scripts)?;
-        std::fs::write(
-            scripts.join("install.sh"),
-            install.script.replace("\r\n", "\n"),
-        )?;
-
-        let name = installer_name(&spec);
-        let body = ContainerCreateBody {
-            image: Some(install.image.clone()),
-            cmd: Some(vec![
-                install.entrypoint.clone(),
-                "/mnt/install/install.sh".into(),
-            ]),
-            env: Some(spec.environment()),
-            working_dir: Some("/mnt/server".into()),
-            tty: Some(false),
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            host_config: Some(HostConfig {
-                binds: Some(vec![
-                    format!("{}:/mnt/server:z", volume.display()),
-                    format!("{}:/mnt/install:ro,z", scripts.display()),
-                ]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        self.runtime.create(&name, body).await?;
-        let attached = self.runtime.attach(&name, true).await?;
-        let mut output = attached.output;
-        let log_target = Arc::clone(server);
-        let pump = tokio::spawn(async move {
-            while let Some(Ok(chunk)) = output.next().await {
-                log_target.console.push_bytes(&chunk.into_bytes());
-            }
-            log_target.console.flush();
-        });
-        self.runtime.start(&name).await?;
-        let code = self.runtime.wait(&name).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
-        self.runtime.remove(&name).await?;
-        let _ = std::fs::remove_dir_all(&scripts);
-        match code? {
-            0 => Ok(()),
-            code => Err(Error::Runtime(format!(
-                "the install script exited with code {code}"
-            ))),
-        }
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
@@ -628,23 +739,194 @@ impl Manager {
     }
 }
 
-pub fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
+pub(crate) async fn finished(work: JoinHandle<Result<()>>) -> Result<()> {
+    work.await
+        .map_err(|_| Error::Runtime("the work stopped before it finished".into()))?
+}
+
+fn may_start(server: &Server) -> Result<()> {
+    if server.gate.suspended() {
+        return Err(Error::Conflict("this server is suspended".into()));
     }
-    out
+    match server.held() {
+        Some(Hold::Moving) => {
+            return Err(Error::Conflict(
+                "the server is being moved to another node".into(),
+            ));
+        }
+        Some(Hold::Restoring) => {
+            return Err(Error::Conflict("a backup is being restored".into()));
+        }
+        None => {}
+    }
+    if server.state() == ServerState::Installing {
+        return Err(Error::Conflict("the server is still installing".into()));
+    }
+    Ok(())
+}
+
+fn started_badly(e: Error) -> Error {
+    match e {
+        Error::Unavailable(m) => Error::Unavailable(m),
+        Error::Full(m) => Error::Full(m),
+        Error::Conflict(m) => Error::Conflict(m),
+        e => Error::Runtime(format!("could not start: {e}")),
+    }
+}
+
+fn expected(now: ServerState, action: PowerAction) -> ServerState {
+    match action {
+        PowerAction::Start => ServerState::Starting,
+        PowerAction::Restart if !now.is_up() => ServerState::Starting,
+        _ if now.is_up() => ServerState::Stopping,
+        _ => now,
+    }
+}
+
+pub(crate) fn step(server: &Server, action: &'static str, step: &'static str) {
+    server.set_work(Some(Work {
+        action,
+        step,
+        percent: None,
+        text: None,
+    }));
+}
+
+pub(crate) fn done_lines(spec: &ServerSpec) -> Option<Done> {
+    let egg = spec.egg.as_ref()?;
+    Done::new(&egg.done, egg.strip_ansi)
 }
 
 pub fn installer_name(spec: &ServerSpec) -> String {
     format!("{}-installer", spec.container_name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Status;
+
+    fn spec() -> ServerSpec {
+        serde_json::from_value(serde_json::json!({
+            "uuid": Uuid::new_v4(),
+            "image": "alpine:3",
+            "startup": "true",
+        }))
+        .unwrap()
+    }
+
+    fn manager(dir: &std::path::Path) -> Arc<Manager> {
+        let runtime = Runtime::connect("/nowhere/docker.sock").unwrap();
+        Manager::new(Store::open(dir).unwrap(), runtime, None)
+    }
+
+    #[test]
+    fn the_answer_says_where_the_server_is_going() {
+        use PowerAction::*;
+        use ServerState::*;
+        assert_eq!(expected(Offline, Start), Starting);
+        assert_eq!(expected(Offline, Restart), Starting);
+        assert_eq!(expected(Running, Restart), Stopping);
+        assert_eq!(expected(Running, Stop), Stopping);
+        assert_eq!(expected(Crashed, Kill), Crashed);
+    }
+
+    #[tokio::test]
+    async fn without_docker_a_start_fails_at_once_and_leaves_the_server_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.create(spec()).await.unwrap();
+        let soon = manager.power_soon(server.uuid, PowerAction::Start).await;
+        assert!(matches!(soon, Err(Error::Unavailable(_))));
+        let now = manager.power(server.uuid, PowerAction::Start).await;
+        assert!(matches!(now, Err(Error::Unavailable(_))));
+        assert_eq!(server.state(), ServerState::Offline);
+        assert!(!server.wanted());
+        manager.power(server.uuid, PowerAction::Stop).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_suspended_server_can_not_be_started_or_told_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.create(spec()).await.unwrap();
+        let mut suspended = server.spec();
+        suspended.suspended = true;
+        manager.update(suspended.clone()).await.unwrap();
+        assert_eq!(server.condition().status, Status::Suspended);
+        for action in [PowerAction::Start, PowerAction::Restart] {
+            let e = manager.power(server.uuid, action).await.unwrap_err();
+            assert!(e.to_string().contains("suspended"), "{e}");
+            assert!(manager.power_soon(server.uuid, action).await.is_err());
+        }
+        assert!(manager.start(&server, None).await.is_err());
+        let e = manager.send_command(server.uuid, "hi").await.unwrap_err();
+        assert!(e.to_string().contains("suspended"));
+        let files = manager.store.files(&suspended).unwrap();
+        files.write("a.txt", b"x").unwrap();
+        assert_eq!(files.read("a.txt").unwrap(), b"x");
+        suspended.suspended = false;
+        manager.update(suspended).await.unwrap();
+        assert_eq!(server.condition().status, Status::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_moving_server_can_not_start_until_it_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.create(spec()).await.unwrap();
+        let held = manager.hold(server.uuid, Hold::Moving).unwrap();
+        let e = manager
+            .power(server.uuid, PowerAction::Start)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("moved"));
+        drop(held);
+        let e = manager
+            .power(server.uuid, PowerAction::Start)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn a_restore_goes_on_when_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.create(spec()).await.unwrap();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let work = manager
+            .restoring(server.uuid, async move {
+                let _ = wait.await;
+                Ok(7)
+            })
+            .unwrap();
+        assert_eq!(server.condition().status, Status::Restoring);
+        assert!(manager.restoring(server.uuid, async { Ok(()) }).is_err());
+        let waiting = tokio::time::timeout(Duration::from_millis(50), work).await;
+        assert!(waiting.is_err());
+        assert_eq!(server.condition().status, Status::Restoring);
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.held().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let refused = manager.restoring(server.uuid, async { Ok(()) }).unwrap();
+        drop(refused);
+        assert_eq!(server.held(), None);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_server_is_installed_and_its_files_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.adopt(spec()).unwrap();
+        let record = manager.store.record(server.uuid).unwrap();
+        assert_eq!(record.install, Install::Done);
+        assert!(record.files_changed);
+        assert!(!record.wanted);
+    }
 }
