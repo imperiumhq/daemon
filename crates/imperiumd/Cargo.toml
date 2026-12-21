@@ -30,6 +30,7 @@ daemon-deploy.workspace = true
 daemon-backup.workspace = true
 daemon-supervisor.workspace = true
 daemon-selfupdate.workspace = true
+daemon-stack.workspace = true
 daemon-uninstall.workspace = true
 anyhow.workspace = true
 clap.workspace = true

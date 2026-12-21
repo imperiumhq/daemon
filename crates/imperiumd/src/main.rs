@@ -65,6 +65,11 @@ enum Command {
         #[command(subcommand)]
         command: GamesCommand,
     },
+    #[command(hide = true)]
+    Updater {
+        #[command(subcommand)]
+        command: cli::updater::UpdaterCommand,
+    },
     /// The egress proxy an agent run's container goes out through; the
     /// daemon starts it in a container of its own for each run.
     #[command(hide = true)]
@@ -129,7 +134,7 @@ enum DebugCommand {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(cli::updater::args(std::env::args_os()));
     // Runs in a container with nothing of the machine's: no settings to
     // read and no reports to send.
     if let Command::EgressProxy { listen, allow } = &cli.command {
@@ -215,6 +220,7 @@ fn main() {
         Command::Games {
             command: GamesCommand::Egg { file, vars, image },
         } => cli::games::egg(&file, &vars, image.as_deref()),
+        Command::Updater { command } => cli::updater::run(command),
         Command::Debug {
             command: DebugCommand::SentryTest,
         } => sentry_test(&decision, reports.is_on()),

@@ -5,6 +5,7 @@ pub mod inventory;
 pub mod status;
 pub mod uninstall;
 pub mod update;
+pub mod updater;
 
 pub fn require_root(what: &str) -> anyhow::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
