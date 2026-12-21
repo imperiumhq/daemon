@@ -166,7 +166,7 @@ fn write_archive(
     format: Format,
     out: &Path,
 ) -> Result<()> {
-    let file = BufWriter::new(Metered::new(File::create(out)?, files.room()));
+    let file = BufWriter::new(Metered::new(crate::fileops::fresh(out)?, files.room()));
     match format {
         Format::Zip => {
             let mut zip = zip::ZipWriter::new(file);
@@ -559,6 +559,18 @@ mod tests {
                 b"motd=hi"
             );
         }
+    }
+
+    #[test]
+    fn a_link_with_the_name_of_an_unfinished_archive_is_replaced() {
+        let (dir, files) = volume();
+        let elsewhere = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, files.root().join(".snap.zip.part")).unwrap();
+        let names = ["server.properties".into()];
+        compress(&files, "/", &names, Format::Zip, Some("snap")).unwrap();
+        assert!(!elsewhere.exists());
+        let made = std::fs::symlink_metadata(files.root().join("snap.zip")).unwrap();
+        assert!(made.is_file());
     }
 
     #[test]

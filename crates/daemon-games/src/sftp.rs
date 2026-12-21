@@ -3,7 +3,7 @@ pub mod sessions;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -736,7 +736,8 @@ impl russh_sftp::server::Handler for Sftp {
             .read(flags.contains(OpenFlags::READ) || !writing)
             .write(flags.intersects(OpenFlags::WRITE | OpenFlags::APPEND))
             .append(flags.contains(OpenFlags::APPEND))
-            .truncate(flags.contains(OpenFlags::TRUNCATE));
+            .truncate(flags.contains(OpenFlags::TRUNCATE))
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
         if flags.contains(OpenFlags::CREATE) {
             if flags.contains(OpenFlags::EXCLUDE) {
                 options.create_new(true);
@@ -1360,6 +1361,35 @@ mod tests {
             ro.remove(4, "/ok.txt".into()).await.unwrap_err(),
             StatusCode::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn new_files_are_made_in_the_server_folder_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("vol");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("link")).unwrap();
+        let mut sftp = Sftp::new(root.clone(), Rights::ALL, Uuid::new_v4());
+        let new = OpenFlags::WRITE | OpenFlags::CREATE;
+        for flags in [
+            new,
+            new | OpenFlags::TRUNCATE,
+            new | OpenFlags::EXCLUDE,
+            OpenFlags::APPEND | OpenFlags::CREATE,
+            OpenFlags::CREATE,
+        ] {
+            let opened = sftp
+                .open(1, "/link".into(), flags, FileAttributes::default())
+                .await;
+            assert!(opened.is_err());
+        }
+        assert!(!base.join("elsewhere").exists());
+        let made = sftp
+            .open(2, "/new.txt".into(), new, FileAttributes::default())
+            .await;
+        assert!(made.is_ok());
+        assert!(root.join("new.txt").is_file());
     }
 
     #[tokio::test]

@@ -211,7 +211,7 @@ pub async fn upload(
             files.make_dirs(parent)?;
         }
         let partial = target.with_file_name(format!(".{name}.upload"));
-        let mut out = tokio::fs::File::create(&partial).await?;
+        let mut out = tokio::fs::File::from_std(crate::fileops::fresh(&partial)?);
         let mut bytes = 0u64;
         let copied: Reply<()> = async {
             while let Some(chunk) = field
