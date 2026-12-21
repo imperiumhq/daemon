@@ -2,6 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use daemon_core::{BuildInfo, Paths};
+use daemon_games::report::panel::read_ca;
+use daemon_games::secure::cert::Identity;
+use daemon_games::secure::pair::{self, Machine};
 use daemon_games::serve::{self, Ended, Options};
 use daemon_games::settings::{write_private, Settings};
 use daemon_games::update::Updates;
@@ -80,6 +83,61 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
     if ended == Ended::Restart {
         std::process::exit(crate::daemon::EXIT_RESTART);
     }
+    Ok(())
+}
+
+pub struct PairAsk {
+    pub config: Option<PathBuf>,
+    pub panel: String,
+    pub shown_panel: Option<String>,
+    pub address: String,
+    pub name: Option<String>,
+    pub memory_mib: u64,
+    pub disk_mib: u64,
+}
+
+pub fn pair(paths: Paths, ask: PairAsk) -> anyhow::Result<()> {
+    let token = std::env::var("IMPERIUM_NODE_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("put the node token in IMPERIUM_NODE_TOKEN"))?;
+    let settings = Settings::from_file(&config_path(&paths, ask.config))?;
+    let key_file = settings
+        .token_file
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("run `imperiumd games init` first"))?;
+    let dir = &paths.config_dir;
+    let identity = Identity::open(dir)?;
+    let machine = Machine {
+        address: ask.address.clone(),
+        port: settings.listen().port(),
+        name: ask.name.unwrap_or_default(),
+        version: BuildInfo::current().version.to_string(),
+        memory_mib: ask.memory_mib,
+        disk_mib: ask.disk_mib,
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    let ca = read_ca(dir)?;
+    let asked = pair::pair(&ask.panel, &token, &machine, &identity.pem, ca.as_deref());
+    let paired = super::runtime()?.block_on(asked)?;
+    let conf = pair::node_conf(
+        &paired,
+        &ask.panel,
+        ask.shown_panel.as_deref(),
+        &ask.address,
+    );
+    pair::keep(dir, &key_file, &paired, &conf)?;
+    println!("paired with {}", ask.panel);
+    println!("fingerprint: {}", identity.fingerprint);
+    Ok(())
+}
+
+pub fn fingerprint(paths: Paths) -> anyhow::Result<()> {
+    let identity = Identity::load(&paths.config_dir)?.ok_or_else(|| {
+        anyhow::anyhow!("this node has no certificate yet, it makes one when it starts")
+    })?;
+    println!("{}", identity.fingerprint);
     Ok(())
 }
 

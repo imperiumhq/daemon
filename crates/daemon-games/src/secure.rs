@@ -1,5 +1,6 @@
 pub mod cert;
 pub mod door;
+pub mod pair;
 pub mod pin;
 pub mod sign;
 

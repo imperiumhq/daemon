@@ -124,6 +124,23 @@ enum GamesCommand {
         #[arg(long)]
         force: bool,
     },
+    Pair {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        panel: String,
+        #[arg(long)]
+        shown_panel: Option<String>,
+        #[arg(long)]
+        address: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        memory_mib: u64,
+        #[arg(long, default_value_t = 0)]
+        disk_mib: u64,
+    },
+    Fingerprint,
     Egg {
         file: PathBuf,
         #[arg(long = "var")]
@@ -232,6 +249,32 @@ fn main() {
             },
             force,
         ),
+        Command::Games {
+            command:
+                GamesCommand::Pair {
+                    config,
+                    panel,
+                    shown_panel,
+                    address,
+                    name,
+                    memory_mib,
+                    disk_mib,
+                },
+        } => cli::games::pair(
+            paths,
+            cli::games::PairAsk {
+                config,
+                panel,
+                shown_panel,
+                address,
+                name,
+                memory_mib,
+                disk_mib,
+            },
+        ),
+        Command::Games {
+            command: GamesCommand::Fingerprint,
+        } => cli::games::fingerprint(paths),
         Command::Games {
             command: GamesCommand::Egg { file, vars, image },
         } => cli::games::egg(&file, &vars, image.as_deref()),
