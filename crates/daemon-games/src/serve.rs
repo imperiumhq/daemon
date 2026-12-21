@@ -88,6 +88,8 @@ pub async fn serve(
         tasks: Default::default(),
         uploads: Default::default(),
         updates: Arc::clone(&options.updates),
+        reporter: Default::default(),
+        jobs: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),
     });

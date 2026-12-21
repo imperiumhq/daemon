@@ -33,6 +33,8 @@ pub struct Api {
     pub tasks: Arc<crate::tasks::Tasks>,
     pub uploads: crate::upload::Uploads,
     pub updates: Arc<crate::update::Updates>,
+    pub reporter: Arc<crate::report::Reporter>,
+    pub jobs: Arc<crate::jobs::Jobs>,
     pub token: String,
     pub version: String,
 }
@@ -141,6 +143,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/backups/test", post(test_storage))
         .route("/api/transfers/token", post(crate::transfer::mint))
         .route("/api/eggs/parse", post(parse_egg))
+        .merge(crate::report::routes())
+        .merge(crate::jobs::routes())
+        .merge(crate::host::routes())
+        .merge(crate::logs::routes())
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
         .with_state(Arc::clone(&api))
@@ -274,13 +280,25 @@ async fn system(State(api): Shared) -> Json<Value> {
     if api.updates.supported() {
         features.push("self-update");
     }
-    Json(json!({
+    for more in [
+        crate::report::FEATURES,
+        crate::jobs::FEATURES,
+        crate::host::FEATURES,
+        crate::logs::FEATURES,
+    ] {
+        features.extend_from_slice(more);
+    }
+    let mut shown = json!({
         "version": api.version,
         "servers": api.manager.list().len(),
         "container_runtime": runtime,
         "features": features,
         "update": api.updates.progress(),
-    }))
+    });
+    for (key, value) in crate::host::system(&api).await {
+        shown[key] = value;
+    }
+    Json(shown)
 }
 
 async fn list_servers(State(api): Shared) -> Json<Value> {
