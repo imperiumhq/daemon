@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::Error;
 use crate::api::{Api, Reply, Shared, volume};
 use crate::tokens::{Claims, Kind, MAX_TTL};
+use crate::within::Last;
 
 #[derive(Deserialize)]
 pub struct MintBody {
@@ -103,10 +104,8 @@ fn claims(api: &Api, token: &str, kind: Kind, single_use: bool) -> Reply<Claims>
     Ok(claims)
 }
 
-async fn stream(path: std::path::PathBuf, name: &str) -> Reply<Response> {
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|_| Error::Invalid(format!("{name} does not exist")))?;
+async fn stream(file: std::fs::File, name: &str) -> Reply<Response> {
+    let file = tokio::fs::File::from_std(file);
     let meta = file.metadata().await?;
     if !meta.is_file() {
         return Err(Error::Invalid(format!("{name} isn't a file")));
@@ -142,19 +141,19 @@ pub async fn download_file(
     let claims = claims(&api, &q.token, Kind::Download, true)?;
     let file = claims.file.clone().unwrap_or_default();
     let files = volume(&api, claims.server)?;
-    let path = files.real(&file)?;
-    let real = std::fs::canonicalize(&path)
-        .map_err(|_| Error::Invalid(format!("{file} does not exist")))?;
-    if !real.starts_with(files.root()) {
-        return Err(Error::Invalid(format!(
-            "{file} is outside the server's files"
-        )));
-    }
+    let real = files.find(&file, Last::Follow)?;
     let name = real
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".into());
-    stream(real, &name).await
+    let spot = files.at(&real)?;
+    if !spot.exists() {
+        return Err(Error::Invalid(format!("{file} does not exist")));
+    }
+    let opened = spot
+        .read()
+        .map_err(|_| Error::Invalid(format!("{name} isn't a file")))?;
+    stream(opened, &name).await
 }
 
 pub async fn download_backup(
@@ -173,7 +172,9 @@ pub async fn download_backup(
         .map(|n| n.to_string_lossy().into_owned())
         .and_then(|n| n.split_once('.').map(|(_, e)| e.to_string()))
         .unwrap_or_else(|| "tar.gz".into());
-    stream(path, &format!("backup-{id}.{ext}")).await
+    let file = std::fs::File::open(&path)
+        .map_err(|_| Error::Invalid(format!("backup {id} does not exist")))?;
+    stream(file, &format!("backup-{id}.{ext}")).await
 }
 
 pub async fn upload(
@@ -210,8 +211,9 @@ pub async fn upload(
         if let Some(parent) = target.parent() {
             files.make_dirs(parent)?;
         }
-        let partial = target.with_file_name(format!(".{name}.upload"));
-        let mut out = tokio::fs::File::from_std(crate::fileops::fresh(&partial)?);
+        let spot = files.at(&target)?;
+        let partial = spot.beside(format!(".{name}.upload"))?;
+        let mut out = tokio::fs::File::from_std(partial.fresh(0o644)?);
         let mut bytes = 0u64;
         let copied: Reply<()> = async {
             while let Some(chunk) = field
@@ -228,14 +230,12 @@ pub async fn upload(
         }
         .await;
         if let Err(e) = copied {
-            let _ = tokio::fs::remove_file(&partial).await;
+            let _ = partial.remove_file();
             files.shrink(bytes);
             return Err(e);
         }
-        let replaced = std::fs::symlink_metadata(&target)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        tokio::fs::rename(&partial, &target).await?;
+        let replaced = spot.bytes();
+        partial.rename(&spot)?;
         files.shrink(replaced);
         files.hand_over(&target);
         saved.push(json!({"path": files.inside(&target), "bytes": bytes}));

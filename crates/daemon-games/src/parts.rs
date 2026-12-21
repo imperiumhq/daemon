@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::api::{Api, Reply, Shared, blocking, volume};
 use crate::files::VolumeFiles;
+use crate::within::Spot;
 use crate::{Error, Result, Store};
 
 pub const LARGEST_PART: usize = 32 * 1024 * 1024;
@@ -56,7 +57,7 @@ struct Upload<'a> {
     files: &'a VolumeFiles,
     note: Note,
     note_path: PathBuf,
-    partial: PathBuf,
+    partial: Spot,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,7 +97,7 @@ impl<'a> Upload<'a> {
             ));
         }
         let target = files.real_new(path)?;
-        if target == files.root() || std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        if target == files.root() || files.at(&target).is_ok_and(|spot| spot.is_dir()) {
             return Err(Error::Conflict(format!(
                 "{} is a folder",
                 files.inside(&target)
@@ -108,10 +109,9 @@ impl<'a> Upload<'a> {
         }
         let parent = target.parent().unwrap_or(files.root());
         files.make_dirs(parent)?;
-        let partial = parent.join(format!(".{id}.upload"));
-        let made = partial.strip_prefix(files.root()).unwrap_or(&partial);
-        crate::within::create(files.root(), made, 0o644)?;
-        files.hand_over(&partial);
+        let partial = files.at(&target)?.beside(format!(".{id}.upload"))?;
+        partial.create(0o644)?;
+        files.hand_over(&target.with_file_name(&partial.name));
         let upload = Upload {
             files,
             note: Note {
@@ -123,7 +123,7 @@ impl<'a> Upload<'a> {
             partial,
         };
         if let Err(e) = upload.keep(now) {
-            let _ = std::fs::remove_file(&upload.partial);
+            let _ = upload.partial.remove_file();
             return Err(e);
         }
         Ok(upload)
@@ -136,7 +136,10 @@ impl<'a> Upload<'a> {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or_else(missing)?;
         let target = files.real_new(&note.path)?;
-        let partial = target.with_file_name(format!(".{id}.upload"));
+        let partial = files
+            .at(&target)
+            .and_then(|spot| spot.beside(format!(".{id}.upload")))
+            .map_err(|_| missing())?;
         Ok(Upload {
             files,
             note,
@@ -153,15 +156,9 @@ impl<'a> Upload<'a> {
         crate::settings::write_private(&self.note_path, &serde_json::to_string(&note)?)
     }
 
-    fn inside(&self) -> &FsPath {
-        self.partial
-            .strip_prefix(self.files.root())
-            .unwrap_or(&self.partial)
-    }
-
     fn offset(&self) -> Result<u64> {
-        match std::fs::symlink_metadata(&self.partial) {
-            Ok(meta) if meta.is_file() => Ok(meta.len()),
+        match self.partial.stat() {
+            Ok(stat) if stat.is_file() => Ok(stat.size),
             _ => {
                 let _ = std::fs::remove_file(&self.note_path);
                 Err(missing())
@@ -188,7 +185,9 @@ impl<'a> Upload<'a> {
             ));
         }
         self.files.grow(bytes.len() as u64)?;
-        let written = crate::within::append(self.files.root(), self.inside())
+        let written = self
+            .partial
+            .append()
             .and_then(|mut file| file.write_all(bytes));
         if let Err(e) = written {
             let kept = self.offset().unwrap_or(have);
@@ -212,12 +211,13 @@ impl<'a> Upload<'a> {
 
     fn finish(&self) -> Result<()> {
         let target = self.files.real_new(&self.note.path)?;
-        let there = std::fs::symlink_metadata(&target);
-        if there.as_ref().is_ok_and(|meta| meta.is_dir()) {
+        let spot = self.files.at(&target)?;
+        if spot.is_dir() {
             return Err(Error::Conflict(format!("{} is a folder", self.note.path)));
         }
-        std::fs::rename(&self.partial, &target)?;
-        self.files.shrink(there.map_or(0, |meta| meta.len()));
+        let replaced = spot.bytes();
+        self.partial.rename(&spot)?;
+        self.files.shrink(replaced);
         self.files.hand_over(&target);
         let _ = std::fs::remove_file(&self.note_path);
         Ok(())
@@ -225,7 +225,7 @@ impl<'a> Upload<'a> {
 
     fn drop_it(&self) {
         if let Ok(have) = self.offset()
-            && std::fs::remove_file(&self.partial).is_ok()
+            && self.partial.remove_file().is_ok()
         {
             self.files.shrink(have);
         }

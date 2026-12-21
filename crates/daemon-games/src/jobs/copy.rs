@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use serde::Serialize;
@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::{Progress, Remote, Source, What, inside};
 use crate::files::VolumeFiles;
+use crate::within::Spot;
 use crate::{Error, Result};
 
 const DEEPEST: usize = 64;
@@ -27,7 +28,7 @@ struct Wanted {
 
 struct Partial<'a> {
     files: &'a VolumeFiles,
-    path: PathBuf,
+    spot: Spot,
     taken: u64,
     kept: bool,
 }
@@ -35,7 +36,7 @@ struct Partial<'a> {
 impl Drop for Partial<'_> {
     fn drop(&mut self) {
         if !self.kept {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = self.spot.remove_file();
             self.files.shrink(self.taken);
         }
     }
@@ -81,14 +82,12 @@ async fn fetch(
         .parent()
         .ok_or_else(|| Error::Invalid("bad path".into()))?;
     files.make_dirs(folder)?;
-    let path = folder.join(format!(".{}.import", Uuid::new_v4()));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let into = files.at(target)?;
+    let spot = into.beside(format!(".{}.import", Uuid::new_v4()))?;
+    let mut out = spot.create(0o644)?;
     let mut partial = Partial {
         files,
-        path,
+        spot,
         taken: 0,
         kept: false,
     };
@@ -103,8 +102,8 @@ async fn fetch(
         })
         .await?;
     out.flush()?;
-    let replaced = std::fs::symlink_metadata(target).map_or(0, |meta| meta.len());
-    std::fs::rename(&partial.path, target)?;
+    let replaced = into.bytes();
+    partial.spot.rename(&into)?;
     partial.kept = true;
     files.shrink(replaced);
     files.hand_over(target);
@@ -127,10 +126,10 @@ pub async fn copy(
             return Err(Error::Conflict("this server is suspended".into()));
         }
         let target = files.real_new(&inside(root, one.to.trim_start_matches('/')))?;
-        let there = std::fs::symlink_metadata(&target);
+        let there = files.at(&target).and_then(|spot| spot.stat());
         let taken = there
             .as_ref()
-            .is_ok_and(|meta| !meta.is_file() || !overwrite);
+            .is_ok_and(|stat| !stat.is_file() || !overwrite);
         if taken {
             copied.skipped += 1;
             progress.done.fetch_add(one.size, Ordering::Relaxed);

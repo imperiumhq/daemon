@@ -1,5 +1,4 @@
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
 
 use crate::files::VolumeFiles;
+use crate::within::Spot;
 use crate::{Error, Result};
 
 pub const MAX_REDIRECTS: usize = 10;
@@ -95,12 +95,12 @@ pub struct Pulled {
     pub verified: bool,
 }
 
-struct Partial(Option<PathBuf>, u64, Option<crate::quota::Room>);
+struct Partial(Option<Spot>, u64, Option<crate::quota::Room>);
 
 impl Drop for Partial {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+            let _ = path.remove_file();
             if let Some(room) = &self.2 {
                 room.give(self.1);
             }
@@ -295,18 +295,15 @@ pub async fn pull_with(
     let target = dir.join(&name);
     let shown = files.inside(&target);
     let target = files.real_new(&shown)?;
-    let taken = || match !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+    let spot = files.at(&target)?;
+    let taken = || match !overwrite && spot.exists() {
         true => Err(Error::Conflict(format!("{shown} is there already"))),
         false => Ok(()),
     };
     taken()?;
-    let partial = dir.join(format!(".{}.pull", uuid::Uuid::new_v4()));
-    let mut out = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)
-        .await?;
-    let mut cleanup = Partial(Some(partial.clone()), 0, files.room().cloned());
+    let partial = spot.beside(format!(".{}.pull", uuid::Uuid::new_v4()))?;
+    let mut out = tokio::fs::File::from_std(partial.create(0o644)?);
+    let mut cleanup = Partial(Some(partial), 0, files.room().cloned());
     let mut check = Check::new(expected);
     let mut total = 0u64;
     let mut body = response.bytes_stream();
@@ -329,10 +326,10 @@ pub async fn pull_with(
     out.flush().await?;
     let verified = check.finish()?;
     taken()?;
-    let replaced = std::fs::symlink_metadata(&target)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    tokio::fs::rename(&partial, &target).await?;
+    let replaced = spot.bytes();
+    if let Some(partial) = &cleanup.0 {
+        partial.rename(&spot)?;
+    }
     cleanup.0 = None;
     files.shrink(replaced);
     files.hand_over(&target);
