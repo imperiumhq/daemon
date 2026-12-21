@@ -316,6 +316,7 @@ async fn system(State(api): Shared) -> Json<Value> {
         "version": api.version,
         "servers": api.manager.list().len(),
         "container_runtime": runtime,
+        "allowed_mounts": api.manager.node().allowed_mounts,
         "features": features(&api),
         "update": api.updates.progress(),
     });
