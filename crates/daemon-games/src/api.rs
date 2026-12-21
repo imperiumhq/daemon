@@ -8,6 +8,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -29,6 +30,7 @@ pub struct Api {
     pub transfers: Arc<crate::transfer::Transfers>,
     pub activity: Arc<crate::activity::Activity>,
     pub ws: Arc<crate::ws_control::Control>,
+    pub tasks: Arc<crate::tasks::Tasks>,
     pub token: String,
     pub version: String,
 }
@@ -37,12 +39,8 @@ pub(crate) type Shared = State<Arc<Api>>;
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status = match &self {
-            Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            Error::Conflict(_) => StatusCode::CONFLICT,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
+        let status =
+            StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(json!({"error": self.to_string()}))).into_response()
     }
 }
@@ -70,6 +68,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/ws/broadcast", post(ws_broadcast))
         .route("/{uuid}/files/list-directory", get(list_directory))
         .route("/{uuid}/files/contents", get(file_contents))
+        .route("/{uuid}/files/bytes", get(file_bytes))
         .route(
             "/{uuid}/files/write",
             post(write_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -81,6 +80,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/files/compress", post(compress_files))
         .route("/{uuid}/files/decompress", post(decompress_file))
         .route("/{uuid}/files/pull", post(pull_file))
+        .route("/{uuid}/tasks/{id}", get(get_task))
         .route("/{uuid}/files/search", get(search_files))
         .route("/{uuid}/files/directory-sizes", get(directory_sizes))
         .route("/{uuid}/files/trash", get(list_trash).delete(empty_trash))
@@ -319,6 +319,7 @@ async fn delete_server(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Stat
     api.schedules.schedules.forget_server(uuid);
     api.activity.forget_server(uuid);
     api.ws.forget_server(uuid);
+    api.tasks.forget_server(uuid);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -462,6 +463,30 @@ async fn file_contents(
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
+pub const MAX_RANGE: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct BytesQuery {
+    file: String,
+    #[serde(default)]
+    offset: u64,
+    length: Option<u64>,
+}
+
+async fn file_bytes(
+    State(api): Shared,
+    Path(uuid): Path<Uuid>,
+    Query(q): Query<BytesQuery>,
+) -> Reply<Json<Value>> {
+    let files = volume(&api, uuid)?;
+    let length = q.length.unwrap_or(MAX_RANGE).min(MAX_RANGE);
+    let (size, bytes) = blocking(move || files.read_range(&q.file, q.offset, length)).await?;
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Json(
+        json!({"size": size, "offset": q.offset, "length": bytes.len(), "data": data}),
+    ))
+}
+
 async fn write_file(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
@@ -505,6 +530,49 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| Error::Runtime(e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct Mode {
+    #[serde(default)]
+    background: bool,
+}
+
+async fn now_or_later(
+    api: &Api,
+    server: Uuid,
+    kind: &'static str,
+    mode: &Mode,
+    work: impl Future<Output = Reply<Value>> + Send + 'static,
+) -> Reply<Response> {
+    if mode.background {
+        let task = api.tasks.start(server, kind, work)?;
+        return Ok((StatusCode::ACCEPTED, Json(task)).into_response());
+    }
+    Ok(Json(work.await?).into_response())
+}
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn get_task(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<TaskQuery>,
+) -> Reply<Response> {
+    api.manager.get(uuid)?;
+    let wait = std::time::Duration::from_secs(q.wait);
+    Ok(match api.tasks.get(uuid, id, wait).await {
+        Some(task) => Json(task).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "the node does not know this job any more"})),
+        )
+            .into_response(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -569,20 +637,24 @@ struct CompressBody {
 async fn compress_files(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    Query(mode): Query<Mode>,
     Json(body): Json<CompressBody>,
-) -> Reply<Json<Value>> {
+) -> Reply<Response> {
     let files = volume(&api, uuid)?;
-    let made = blocking(move || {
-        crate::archive::compress(
-            &files,
-            &body.root,
-            &body.files,
-            body.format,
-            body.name.as_deref(),
-        )
-    })
-    .await?;
-    Ok(Json(json!({"path": made})))
+    let work = async move {
+        let made = blocking(move || {
+            crate::archive::compress(
+                &files,
+                &body.root,
+                &body.files,
+                body.format,
+                body.name.as_deref(),
+            )
+        })
+        .await?;
+        Ok(json!({"path": made}))
+    };
+    now_or_later(&api, uuid, "compress", &mode, work).await
 }
 
 #[derive(Deserialize)]
@@ -595,12 +667,16 @@ struct DecompressBody {
 async fn decompress_file(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    Query(mode): Query<Mode>,
     Json(body): Json<DecompressBody>,
-) -> Reply<Json<Value>> {
+) -> Reply<Response> {
     let files = volume(&api, uuid)?;
-    let count =
-        blocking(move || crate::archive::decompress(&files, &body.root, &body.file)).await?;
-    Ok(Json(json!({"entries": count})))
+    let work = async move {
+        let count =
+            blocking(move || crate::archive::decompress(&files, &body.root, &body.file)).await?;
+        Ok(json!({"entries": count}))
+    };
+    now_or_later(&api, uuid, "decompress", &mode, work).await
 }
 
 #[derive(Deserialize)]
@@ -609,24 +685,32 @@ struct PullBody {
     root: String,
     url: String,
     file_name: Option<String>,
+    sha256: Option<String>,
+    sha512: Option<String>,
 }
 
 async fn pull_file(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    Query(mode): Query<Mode>,
     Json(body): Json<PullBody>,
-) -> Reply<Json<Value>> {
+) -> Reply<Response> {
     let files = volume(&api, uuid)?;
-    let (path, bytes) = crate::pull::pull(
-        &files,
-        &body.root,
-        &body.url,
-        body.file_name.as_deref(),
-        crate::pull::MAX_BYTES,
-        false,
-    )
-    .await?;
-    Ok(Json(json!({"path": path, "bytes": bytes})))
+    let expected = crate::pull::Expected::new(body.sha256.as_deref(), body.sha512.as_deref())?;
+    let work = async move {
+        let pulled = crate::pull::pull(
+            &files,
+            &body.root,
+            &body.url,
+            body.file_name.as_deref(),
+            expected,
+            crate::pull::MAX_BYTES,
+            false,
+        )
+        .await?;
+        Ok(json!({"path": pulled.path, "bytes": pulled.bytes, "verified": pulled.verified}))
+    };
+    now_or_later(&api, uuid, "pull", &mode, work).await
 }
 
 #[derive(Deserialize)]
@@ -868,21 +952,30 @@ fn adapter(name: Option<&str>) -> Reply<Option<crate::remote::Adapter>> {
 async fn take_backup(
     State(api): Shared,
     Path(uuid): Path<Uuid>,
+    Query(mode): Query<Mode>,
     body: Option<Json<BackupBody>>,
-) -> Reply<impl IntoResponse> {
+) -> Reply<Response> {
     api.manager.get(uuid)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let volume = api.manager.store.volume(uuid);
-    let made = match adapter(body.adapter.as_deref())? {
-        None => json!(api.backups.take(uuid, volume, "manual").await?),
-        Some(kind) => json!(
-            api.backups
-                .remote
-                .take(uuid, &volume, kind, &body.ignore)
-                .await?
-        ),
+    let kind = adapter(body.adapter.as_deref())?;
+    let backups = api.backups.clone();
+    let work = async move {
+        Ok(match kind {
+            None => json!(backups.take(uuid, volume, "manual").await?),
+            Some(kind) => json!(
+                backups
+                    .remote
+                    .take(uuid, &volume, kind, &body.ignore)
+                    .await?
+            ),
+        })
     };
-    Ok((StatusCode::CREATED, Json(made)))
+    let mut response = now_or_later(&api, uuid, "backup", &mode, work).await?;
+    if !mode.background {
+        *response.status_mut() = StatusCode::CREATED;
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize, Default)]

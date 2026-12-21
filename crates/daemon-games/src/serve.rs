@@ -77,6 +77,7 @@ pub async fn serve(
         transfers: Default::default(),
         activity,
         ws: Default::default(),
+        tasks: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),
     });

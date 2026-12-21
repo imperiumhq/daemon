@@ -1,9 +1,11 @@
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
 
 use crate::files::VolumeFiles;
@@ -11,6 +13,97 @@ use crate::{Error, Result};
 
 pub const MAX_REDIRECTS: usize = 10;
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const STALLED: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default, Clone)]
+pub struct Expected {
+    sha256: Option<Vec<u8>>,
+    sha512: Option<Vec<u8>>,
+}
+
+fn digest(given: Option<&str>, name: &str, length: usize) -> Result<Option<Vec<u8>>> {
+    let Some(text) = given.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    match hex::decode(text) {
+        Ok(bytes) if bytes.len() == length => Ok(Some(bytes)),
+        _ => Err(Error::Invalid(format!(
+            "{name} must be {} hex characters",
+            length * 2
+        ))),
+    }
+}
+
+impl Expected {
+    pub fn new(sha256: Option<&str>, sha512: Option<&str>) -> Result<Self> {
+        Ok(Expected {
+            sha256: digest(sha256, "sha256", 32)?,
+            sha512: digest(sha512, "sha512", 64)?,
+        })
+    }
+}
+
+struct Check {
+    sha256: Option<(Vec<u8>, Sha256)>,
+    sha512: Option<(Vec<u8>, Sha512)>,
+}
+
+impl Check {
+    fn new(expected: Expected) -> Self {
+        Check {
+            sha256: expected.sha256.map(|want| (want, Sha256::new())),
+            sha512: expected.sha512.map(|want| (want, Sha512::new())),
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        if let Some((_, hash)) = &mut self.sha256 {
+            hash.update(chunk);
+        }
+        if let Some((_, hash)) = &mut self.sha512 {
+            hash.update(chunk);
+        }
+    }
+
+    fn finish(self) -> Result<bool> {
+        let verified = self.sha256.is_some() || self.sha512.is_some();
+        if let Some((want, hash)) = self.sha256 {
+            same("sha256", &want, &hash.finalize())?;
+        }
+        if let Some((want, hash)) = self.sha512 {
+            same("sha512", &want, &hash.finalize())?;
+        }
+        Ok(verified)
+    }
+}
+
+fn same(name: &str, want: &[u8], got: &[u8]) -> Result<()> {
+    if want == got {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "the download does not match its {name}: expected {}, got {}, so it was deleted",
+        hex::encode(want),
+        hex::encode(got)
+    )))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pulled {
+    pub path: String,
+    pub bytes: u64,
+    pub verified: bool,
+}
+
+struct Partial(Option<PathBuf>);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 pub fn blocked(ip: IpAddr) -> bool {
     match ip {
@@ -105,9 +198,10 @@ pub async fn pull(
     root: &str,
     url: &str,
     file_name: Option<&str>,
+    expected: Expected,
     max_bytes: u64,
     allow_private: bool,
-) -> Result<(String, u64)> {
+) -> Result<Pulled> {
     let parsed = reqwest::Url::parse(url).map_err(|e| Error::Invalid(format!("bad url: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Error::Invalid("only http and https can be pulled".into()));
@@ -154,31 +248,39 @@ pub async fn pull(
     let target = dir.join(&name);
     let shown = files.inside(&target);
     let target = files.real_new(&shown)?;
-    let partial = dir.join(format!(".{name}.pull"));
-    let mut out = tokio::fs::File::create(&partial).await?;
+    let partial = dir.join(format!(".{}.pull", uuid::Uuid::new_v4()));
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .await?;
+    let mut cleanup = Partial(Some(partial.clone()));
+    let mut check = Check::new(expected);
     let mut total = 0u64;
     let mut body = response.bytes_stream();
-    let copied: Result<()> = async {
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| Error::Runtime(format!("download stopped: {e}")))?;
-            total += chunk.len() as u64;
-            if total > max_bytes {
-                return Err(Error::Invalid(format!(
-                    "{url} is over the {max_bytes} byte limit"
-                )));
-            }
-            out.write_all(&chunk).await?;
+    while let Some(chunk) = tokio::time::timeout(STALLED, body.next())
+        .await
+        .map_err(|_| Error::Runtime("download stopped: the other side went quiet".into()))?
+    {
+        let chunk = chunk.map_err(|e| Error::Runtime(format!("download stopped: {e}")))?;
+        total += chunk.len() as u64;
+        if total > max_bytes {
+            return Err(Error::Invalid(format!(
+                "{url} is over the {max_bytes} byte limit"
+            )));
         }
-        out.flush().await?;
-        Ok(())
+        check.update(&chunk);
+        out.write_all(&chunk).await?;
     }
-    .await;
-    if let Err(e) = copied {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(e);
-    }
+    out.flush().await?;
+    let verified = check.finish()?;
     tokio::fs::rename(&partial, &target).await?;
-    Ok((shown, total))
+    cleanup.0 = None;
+    Ok(Pulled {
+        path: shown,
+        bytes: total,
+        verified,
+    })
 }
 
 #[cfg(test)]
@@ -228,15 +330,136 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let files = VolumeFiles::new(root);
-        let err = pull(&files, "/", "http://127.0.0.1:1/x", None, 1024, false)
-            .await
-            .unwrap_err();
+        let err = pull(
+            &files,
+            "/",
+            "http://127.0.0.1:1/x",
+            None,
+            Expected::default(),
+            1024,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("private"), "{err}");
         assert!(
-            pull(&files, "/", "file:///etc/passwd", None, 1024, false)
+            pull(
+                &files,
+                "/",
+                "file:///etc/passwd",
+                None,
+                Expected::default(),
+                1024,
+                false
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    async fn serve(body: &'static [u8], promised: usize) -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {promised}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+        format!("http://{address}/mod.jar")
+    }
+
+    fn left(root: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn digests_are_checked_and_reported_truthfully() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        let body = b"a small mod";
+        let url = serve(body, body.len()).await;
+        let sha256 = hex::encode(Sha256::digest(body));
+        let sha512 = hex::encode(Sha512::digest(body));
+        let get = |expected: Expected| pull(&files, "/", &url, None, expected, 1024, true);
+
+        let plain = get(Expected::default()).await.unwrap();
+        assert!(!plain.verified);
+        assert_eq!(plain.bytes, 11);
+        for (a, b) in [
+            (Some(sha256.as_str()), None),
+            (None, Some(sha512.as_str())),
+            (Some(sha256.to_uppercase().as_str()), Some(sha512.as_str())),
+        ] {
+            let pulled = get(Expected::new(a, b).unwrap()).await.unwrap();
+            assert!(pulled.verified);
+            assert_eq!(pulled.path, "/mod.jar");
+        }
+        assert_eq!(left(&root), ["mod.jar"]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_digest_deletes_the_download_and_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        let body = b"tampered";
+        let url = serve(body, body.len()).await;
+        let right = hex::encode(Sha256::digest(body));
+        let wrong = "ab".repeat(64);
+        for expected in [
+            Expected::new(Some(&"cd".repeat(32)), None).unwrap(),
+            Expected::new(Some(&right), Some(&wrong)).unwrap(),
+        ] {
+            let err = pull(&files, "/", &url, None, expected, 1024, true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("does not match"), "{err}");
+            assert!(left(&root).is_empty());
+        }
+        std::fs::write(root.join("mod.jar"), b"old").unwrap();
+        let expected = Expected::new(None, Some(&wrong)).unwrap();
+        assert!(
+            pull(&files, "/", &url, None, expected, 1024, true)
                 .await
                 .is_err()
         );
+        assert_eq!(left(&root), ["mod.jar"]);
+        assert_eq!(std::fs::read(root.join("mod.jar")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_download_that_breaks_off_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        let url = serve(b"half", 100).await;
+        assert!(
+            pull(&files, "/", &url, None, Expected::default(), 1024, true)
+                .await
+                .is_err()
+        );
+        assert!(left(&root).is_empty());
+    }
+
+    #[test]
+    fn digests_must_be_whole() {
+        assert!(Expected::new(Some("abc"), None).is_err());
+        assert!(Expected::new(Some(&"zz".repeat(32)), None).is_err());
+        assert!(Expected::new(None, Some(&"ab".repeat(32))).is_err());
+        assert!(Expected::new(Some(""), None).unwrap().sha256.is_none());
     }
 
     #[tokio::test]
@@ -247,18 +470,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let files = VolumeFiles::new(root.clone());
-        let (name, bytes) = pull(
+        let pulled = pull(
             &files,
             "/",
             "https://github.com/pelican-eggs/games-standalone/raw/main/gta/fivem/server.cfg",
             None,
+            Expected::default(),
             1024 * 1024,
             false,
         )
         .await
         .unwrap();
-        assert_eq!(name, "/server.cfg");
-        assert!(bytes > 100);
+        assert_eq!(pulled.path, "/server.cfg");
+        assert!(pulled.bytes > 100);
         assert!(root.join("server.cfg").exists());
     }
 }
