@@ -21,6 +21,7 @@ members = [
     "crates/daemon-backup",
     "crates/daemon-supervisor",
     "crates/daemon-selfupdate",
+    "crates/daemon-stack",
     "crates/daemon-uninstall",
     "crates/daemon-network",
     "crates/daemon-games",
@@ -56,6 +57,7 @@ daemon-deploy = { path = "crates/daemon-deploy" }
 daemon-backup = { path = "crates/daemon-backup" }
 daemon-supervisor = { path = "crates/daemon-supervisor" }
 daemon-selfupdate = { path = "crates/daemon-selfupdate" }
+daemon-stack = { path = "crates/daemon-stack" }
 daemon-uninstall = { path = "crates/daemon-uninstall" }
 daemon-network = { path = "crates/daemon-network" }
 daemon-games = { path = "crates/daemon-games" }

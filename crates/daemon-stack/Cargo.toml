@@ -1,0 +1,22 @@
+[package]
+name = "daemon-stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Updates the panel and API containers on the host: signed releases only, with a backup and automatic rollback"
+
+[dependencies]
+anyhow.workspace = true
+daemon-core.workspace = true
+daemon-selfupdate.workspace = true
+libc.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
