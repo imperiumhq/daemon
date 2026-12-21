@@ -456,7 +456,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
 
     for spec in &r.specs {
         let place = journal.servers.get(&spec.uuid).map(|e| e.place);
-        if place == Some(Place::Imperium) {
+        if matches!(place, Some(Place::Imperium | Place::Moving)) {
             continue;
         }
         journal.servers.insert(
