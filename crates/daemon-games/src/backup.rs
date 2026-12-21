@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use daemon_backup::{Manifest, Snapshotter, Strategy};
@@ -43,7 +43,8 @@ impl Backups {
                 dir,
                 95,
                 keep.clamp(daemon_backup::MIN_KEEP, daemon_backup::MAX_KEEP),
-            ),
+            )
+            .unpacking_with(put_back),
             state: Arc::new(state),
         })
     }
@@ -149,6 +150,18 @@ impl Backups {
     }
 }
 
+fn put_back(archive: &Path, volumes: &[PathBuf]) -> std::result::Result<(), String> {
+    for volume in volumes {
+        let prefix = volume.strip_prefix("/").unwrap_or(volume);
+        match crate::pack::unpack_without(archive, volume, prefix) {
+            Ok(0) => return Err("the backup holds nothing for this server".into()),
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn failed(f: Failure) -> Error {
     Error::Runtime(format!("{}: {}", f.phase, f.message))
 }
@@ -180,6 +193,14 @@ mod tests {
             std::fs::read(volume.join("world/level.dat")).unwrap(),
             b"original"
         );
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(volume.join("world")).unwrap();
+        std::os::unix::fs::symlink(&outside, volume.join("world")).unwrap();
+        let restored = backups.restore(uuid, volume.clone(), &manifest.id).await;
+        assert!(restored.is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
         let ids: Vec<String> = backups.list(uuid).into_iter().map(|m| m.id).collect();
         assert!(ids.len() >= 2);

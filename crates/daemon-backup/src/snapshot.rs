@@ -33,6 +33,8 @@ pub struct ManifestFile {
     pub sha256: String,
 }
 
+pub type Unpack = fn(&Path, &[PathBuf]) -> Result<(), String>;
+
 #[derive(Debug, Clone)]
 pub struct Snapshotter {
     pub backups_dir: PathBuf,
@@ -44,6 +46,7 @@ pub struct Snapshotter {
     /// sends none. Where none was ever sent, `retention` is kept, so
     /// snapshots never pile up.
     keep: Option<usize>,
+    unpack: Option<Unpack>,
     /// One snapshot, restore or prune of a service at a time, so a backup
     /// finishing during a restore can't prune the snapshot being restored.
     busy: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -194,6 +197,7 @@ impl Snapshotter {
             disk_high_water_percent,
             retention,
             keep: None,
+            unpack: None,
             busy: Arc::default(),
             uploads: Arc::default(),
         }
@@ -207,6 +211,11 @@ impl Snapshotter {
             keep: keep.map(|k| k.clamp(crate::MIN_KEEP, crate::MAX_KEEP)),
             ..self.clone()
         }
+    }
+
+    pub fn unpacking_with(mut self, unpack: Unpack) -> Snapshotter {
+        self.unpack = Some(unpack);
+        self
     }
 
     /// How many of each service's backups are kept.
@@ -865,6 +874,17 @@ impl Snapshotter {
                     Failure::new("restore", format!("redis did not start after restore: {e}"))
                         .with_next_step("Check `journalctl -u redis` on the machine.")
                 })?;
+            }
+            Strategy::Files { paths } if self.unpack.is_some() => {
+                let (unpack, paths) = (self.unpack, paths.clone());
+                let file = dir.join("files.tar.gz");
+                tokio::task::spawn_blocking(move || match unpack {
+                    Some(unpack) => unpack(&file, &paths),
+                    None => Ok(()),
+                })
+                .await
+                .map_err(|e| Failure::new("restore", e.to_string()))?
+                .map_err(|e| Failure::new("restore", e))?;
             }
             Strategy::Files { .. } => {
                 // A container's files go back while it's stopped, so it
