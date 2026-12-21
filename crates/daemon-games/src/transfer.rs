@@ -183,7 +183,7 @@ pub async fn mint(State(api): Shared, Json(body): Json<TokenBody>) -> Reply<Json
         )));
     }
     free_volume(&api, body.server)?;
-    let ttl = body.ttl.unwrap_or(3600);
+    let ttl = body.ttl.unwrap_or(MAX_TTL);
     if ttl == 0 || ttl > MAX_TTL {
         return Err(Error::Invalid(format!(
             "ttl must be 1 to {MAX_TTL} seconds"
