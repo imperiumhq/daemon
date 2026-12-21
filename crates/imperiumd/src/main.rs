@@ -65,6 +65,10 @@ enum Command {
         #[command(subcommand)]
         command: GamesCommand,
     },
+    Wings {
+        #[command(subcommand)]
+        command: cli::wings::WingsCommand,
+    },
     #[command(hide = true)]
     Updater {
         #[command(subcommand)]
@@ -231,6 +235,7 @@ fn main() {
         Command::Games {
             command: GamesCommand::Egg { file, vars, image },
         } => cli::games::egg(&file, &vars, image.as_deref()),
+        Command::Wings { command } => cli::wings::run(paths, command),
         Command::Updater { command } => cli::updater::run(command),
         Command::Debug {
             command: DebugCommand::SentryTest,
