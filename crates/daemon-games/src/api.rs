@@ -86,7 +86,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/files/compress", post(compress_files))
         .route("/{uuid}/files/decompress", post(decompress_file))
         .route("/{uuid}/files/pull", post(pull_file))
-        .route("/{uuid}/tasks/{id}", get(get_task))
+        .route(
+            "/{uuid}/tasks/{id}",
+            get(get_task).delete(crate::jobs::stop),
+        )
         .route("/{uuid}/files/search", get(search_files))
         .route("/{uuid}/files/directory-sizes", get(directory_sizes))
         .route("/{uuid}/files/trash", get(list_trash).delete(empty_trash))
