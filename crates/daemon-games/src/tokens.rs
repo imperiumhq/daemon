@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -51,25 +51,38 @@ impl Claims {
 }
 
 pub struct Signer {
-    key: [u8; 32],
+    key: RwLock<[u8; 32]>,
     used: Mutex<HashMap<Uuid, u64>>,
+}
+
+fn key_from(api_token: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"imperium signed tokens\0");
+    hash.update(api_token.as_bytes());
+    hash.finalize().into()
 }
 
 impl Signer {
     pub fn new(api_token: &str) -> Self {
-        let mut hash = Sha256::new();
-        hash.update(b"imperium signed tokens\0");
-        hash.update(api_token.as_bytes());
         Signer {
-            key: hash.finalize().into(),
+            key: RwLock::new(key_from(api_token)),
             used: Mutex::new(HashMap::new()),
         }
     }
 
-    fn mac(&self, body: &str) -> Vec<u8> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("hmac takes any key");
+    pub fn change(&self, api_token: &str) {
+        *self.key.write().unwrap_or_else(PoisonError::into_inner) = key_from(api_token);
+    }
+
+    fn keyed(&self, body: &str) -> Hmac<Sha256> {
+        let key = *self.key.read().unwrap_or_else(PoisonError::into_inner);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("hmac takes any key");
         mac.update(body.as_bytes());
-        mac.finalize().into_bytes().to_vec()
+        mac
+    }
+
+    fn mac(&self, body: &str) -> Vec<u8> {
+        self.keyed(body).finalize().into_bytes().to_vec()
     }
 
     pub fn sign(&self, claims: &Claims) -> Result<String> {
@@ -91,9 +104,7 @@ impl Signer {
             return Err(bad());
         }
         let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| bad())?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("hmac takes any key");
-        mac.update(body.as_bytes());
-        mac.verify_slice(&sig).map_err(|_| bad())?;
+        self.keyed(body).verify_slice(&sig).map_err(|_| bad())?;
         let claims: Claims =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).map_err(|_| bad())?)
                 .map_err(|_| bad())?;
@@ -155,6 +166,16 @@ mod tests {
         );
         assert_ne!(forged_body, body);
         assert!(signer.verify(&format!("{forged_body}.{sig}"), 999).is_err());
+    }
+
+    #[test]
+    fn a_new_key_ends_every_older_token() {
+        let signer = Signer::new("an api token that is long enough");
+        let old = signer.sign(&claims(1000)).unwrap();
+        signer.change("a different api token entirely");
+        assert!(signer.verify(&old, 1).is_err());
+        let new = signer.sign(&claims(1000)).unwrap();
+        assert!(signer.verify(&new, 1).is_ok());
     }
 
     #[test]
