@@ -12,6 +12,7 @@ use crate::server::Server;
 use crate::{Manager, Result, stats};
 
 const LOOK_AGAIN: Duration = Duration::from_secs(3);
+const DOCKER_LEAVES: Duration = Duration::from_secs(1);
 const STILL_STARTING_MS: u64 = 10 * 60 * 1000;
 const START_WAIT: Duration = Duration::from_secs(120);
 const START_GAP: Duration = Duration::from_secs(2);
@@ -207,6 +208,9 @@ impl Manager {
         let mut away = false;
         loop {
             let waited = self.runtime.wait(name).await;
+            if matches!(waited, Ok(137 | 143)) && server.state() != ServerState::Stopping {
+                tokio::time::sleep(DOCKER_LEAVES).await;
+            }
             if let Ok(code) = waited
                 && !away
                 && (server.state() == ServerState::Stopping || self.runtime.ping().await.is_ok())

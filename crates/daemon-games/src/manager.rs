@@ -381,6 +381,7 @@ impl Manager {
             stopped.cancel();
         }
         self.note(server, |r| r.wanted = true);
+        server.set_start_error(None);
         server.set_state(ServerState::Starting);
         let booted = tokio::select! {
             biased;
@@ -403,9 +404,11 @@ impl Manager {
         if !by_node {
             self.note(server, |r| r.wanted = false);
         }
+        let error = error.map(started_badly);
+        server.set_start_error(error.as_ref().map(|e| e.to_string()));
         server.set_state(ServerState::Offline);
         match error {
-            Some(e) => Err(started_badly(e)),
+            Some(e) => Err(e),
             None => {
                 server
                     .console
@@ -841,6 +844,7 @@ mod tests {
         let now = manager.power(server.uuid, PowerAction::Start).await;
         assert!(matches!(now, Err(Error::Unavailable(_))));
         assert_eq!(server.state(), ServerState::Offline);
+        assert!(server.summary().start_error.unwrap().contains("Docker"));
         assert!(!server.wanted());
         manager.power(server.uuid, PowerAction::Stop).await.unwrap();
     }

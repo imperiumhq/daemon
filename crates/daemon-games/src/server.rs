@@ -36,6 +36,7 @@ pub struct Server {
     work: Mutex<Option<Work>>,
     hold: Mutex<Option<Hold>>,
     unmet: Mutex<Vec<Unmet>>,
+    start_error: Mutex<Option<String>>,
     run: AtomicU64,
     asked: AtomicU64,
     waking: AtomicBool,
@@ -105,6 +106,7 @@ pub struct Summary {
     pub stats: Stats,
     pub install_error: Option<String>,
     pub install: Install,
+    pub start_error: Option<String>,
     #[serde(flatten)]
     pub condition: Condition,
     pub disk: Usage,
@@ -134,6 +136,7 @@ impl Server {
             work: Mutex::default(),
             hold: Mutex::default(),
             unmet: Mutex::default(),
+            start_error: Mutex::default(),
             run: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waking: AtomicBool::new(false),
@@ -264,6 +267,10 @@ impl Server {
         *lock(&self.unmet) = unmet;
     }
 
+    pub(crate) fn set_start_error(&self, error: Option<String>) {
+        *lock(&self.start_error) = error;
+    }
+
     pub(crate) fn next_run(&self) -> u64 {
         self.run.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -387,6 +394,7 @@ impl Server {
             stats: self.stats(),
             install_error: record.install_error,
             install: record.install,
+            start_error: lock(&self.start_error).clone(),
             condition: self.condition(),
             disk: self.gate.usage(),
             pending_restart,
