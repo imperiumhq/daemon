@@ -37,6 +37,10 @@ pub enum HttpError {
     Malformed(String),
     #[error("response from {host} exceeded {limit} bytes")]
     TooLarge { host: String, limit: usize },
+    #[error("{from} redirected to {to}, which is not an allowed host")]
+    Redirected { from: String, to: String },
+    #[error("{0} redirected too many times")]
+    TooManyRedirects(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -49,6 +53,7 @@ pub struct Response {
     /// The `Date` header as the server sent it: the server's clock when it
     /// answered.
     pub date: Option<String>,
+    pub location: Option<String>,
 }
 
 impl Response {
@@ -137,6 +142,24 @@ impl Client {
 
     pub async fn get(&self, url: &str) -> Result<Response, HttpError> {
         self.request("GET", url, &[], None).await
+    }
+
+    pub async fn get_through(
+        &self,
+        url: &str,
+        permits: impl Fn(&str) -> bool,
+    ) -> Result<Response, HttpError> {
+        let mut at = Url::parse(url).map_err(|_| HttpError::Url(url.into()))?;
+
+        for _ in 0..=MAX_REDIRECTS {
+            let response = self.get(at.as_str()).await?;
+            match next_hop(&at, &response, &permits)? {
+                Some(next) => at = next,
+                None => return Ok(response),
+            }
+        }
+
+        Err(HttpError::TooManyRedirects(host_of(url)))
     }
 
     pub async fn post_json<T: serde::Serialize>(
@@ -340,6 +363,32 @@ impl Client {
 /// How much of a file is read at a time when one is sent as a body.
 const FILE_CHUNK: usize = 256 * 1024;
 
+const MAX_REDIRECTS: usize = 4;
+
+fn next_hop(
+    at: &Url,
+    response: &Response,
+    permits: &impl Fn(&str) -> bool,
+) -> Result<Option<Url>, HttpError> {
+    if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let from = host_of(at.as_str());
+    let location = response
+        .location
+        .as_deref()
+        .ok_or_else(|| HttpError::Malformed(from.clone()))?;
+    let next = at
+        .join(location)
+        .map_err(|_| HttpError::Malformed(from.clone()))?;
+    let to = next.host_str().unwrap_or_default().to_string();
+
+    if next.scheme() != "https" || !permits(&to) {
+        return Err(HttpError::Redirected { from, to });
+    }
+    Ok(Some(next))
+}
+
 enum Body<'a> {
     Bytes(&'a [u8]),
     /// An open file and how many bytes of it to send.
@@ -468,6 +517,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
     let mut chunked = false;
     let mut content_type = None;
     let mut date = None;
+    let mut location = None;
 
     for header in parsed.headers.iter() {
         let name = header.name.to_ascii_lowercase();
@@ -477,6 +527,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
             "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => chunked = true,
             "content-type" => content_type = Some(value),
             "date" => date = Some(value),
+            "location" => location = Some(value),
             _ => {}
         }
     }
@@ -493,6 +544,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         body,
         content_type,
         date,
+        location,
     })
 }
 
@@ -582,6 +634,38 @@ mod tests {
         assert_eq!(response.body, b"{}");
         assert_eq!(response.content_type.as_deref(), Some("application/json"));
         assert_eq!(response.date, None);
+    }
+
+    #[test]
+    fn redirects_only_go_to_allowed_https_hosts() {
+        let at = Url::parse("https://github.com/a/b").unwrap();
+        let answer = |status: u16, location: &str| {
+            parse_response(
+                format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                    .as_bytes(),
+                "github.com",
+            )
+            .unwrap()
+        };
+        let permits = |host: &str| host == "github.com" || host == "files.example";
+
+        let next = next_hop(&at, &answer(302, "https://files.example/x?sig=1"), &permits).unwrap();
+        assert_eq!(next.unwrap().as_str(), "https://files.example/x?sig=1");
+        let next = next_hop(&at, &answer(302, "/c"), &permits).unwrap();
+        assert_eq!(next.unwrap().as_str(), "https://github.com/c");
+        assert!(
+            next_hop(&at, &answer(200, "https://evil.example/"), &permits)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            next_hop(&at, &answer(302, "https://evil.example/"), &permits),
+            Err(HttpError::Redirected { .. })
+        ));
+        assert!(matches!(
+            next_hop(&at, &answer(302, "http://github.com/x"), &permits),
+            Err(HttpError::Redirected { .. })
+        ));
     }
 
     #[test]
