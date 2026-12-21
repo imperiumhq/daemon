@@ -31,6 +31,7 @@ pub mod sftp_limit;
 pub mod sftp_users;
 pub mod stats;
 pub mod store;
+pub mod tasks;
 pub mod tokens;
 pub mod transfer;
 pub mod trash;
@@ -55,6 +56,17 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    pub fn status(&self) -> u16 {
+        match self {
+            Error::NotFound(_) => 404,
+            Error::Invalid(_) => 400,
+            Error::Conflict(_) => 409,
+            _ => 500,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
