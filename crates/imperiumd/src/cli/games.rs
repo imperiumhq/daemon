@@ -10,8 +10,12 @@ pub fn config_path(paths: &Paths, config: Option<PathBuf>) -> PathBuf {
     config.unwrap_or_else(|| paths.config_dir.join("games.toml"))
 }
 
-pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::Result<()> {
-    let file = Settings::from_file(&config_path(&paths, config))?;
+fn load(
+    paths: &Paths,
+    config: Option<PathBuf>,
+    flags: Settings,
+) -> anyhow::Result<(Settings, String)> {
+    let file = Settings::from_file(&config_path(paths, config))?;
     let env = Settings::from_env(|k| std::env::var(k).ok())?;
     let settings = flags.over(env.over(file));
     let token = match &settings.token_file {
@@ -23,7 +27,16 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
             )
         })?,
     };
+    Ok((settings, token.trim().to_string()))
+}
 
+pub fn check(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::Result<()> {
+    load(&paths, config, flags)?;
+    println!("the settings are fine");
+    Ok(())
+}
+
+pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("IMPERIUM_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -31,16 +44,25 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
         .with_target(false)
         .try_init();
 
+    let same_again = std::env::args()
+        .skip(1)
+        .chain(["--check".to_string()])
+        .collect();
+    let updates = Arc::new(
+        Updates::boot(
+            paths.binary.clone(),
+            paths.state_dir.clone(),
+            BuildInfo::current().version,
+            under_systemd(&paths),
+        )?
+        .checked_with(same_again),
+    );
+    let (settings, token) = load(&paths, config, flags)?;
+
     let listen = settings.listen();
     if !listen.ip().is_loopback() {
         tracing::warn!(listen = %listen, "the game server API is listening beyond this machine; put TLS in front of it");
     }
-    let updates = Arc::new(Updates::boot(
-        paths.binary.clone(),
-        paths.state_dir.clone(),
-        BuildInfo::current().version,
-        under_systemd(&paths),
-    )?);
     let options = Options {
         listen,
         data_dir: settings
@@ -48,7 +70,7 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
             .clone()
             .unwrap_or_else(|| paths.state_dir.join("games")),
         socket: settings.socket(),
-        token: token.trim().to_string(),
+        token,
         backups_kept: settings.backups_kept(),
         version: BuildInfo::current().version.to_string(),
         sftp: settings.sftp_listen,

@@ -1,7 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Request, State};
@@ -10,7 +10,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use daemon_selfupdate::index::{self, release_host, valid_version};
 use daemon_selfupdate::rollback::{BootDecision, same_version};
-use daemon_selfupdate::{RollbackGuard, install, verify};
+use daemon_selfupdate::{RollbackGuard, install};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -24,6 +24,10 @@ pub const PATH: &str = "/api/system/update";
 pub const TRIAL: Duration = Duration::from_secs(20);
 const QUIET_WAIT: Duration = Duration::from_secs(10 * 60);
 const RESULT: &str = "games-update.json";
+const SEEN: &str = "release-index.json";
+const SLOW_CHANGE: Duration = Duration::from_secs(30 * 60);
+
+type Changes = Arc<Mutex<(u64, BTreeMap<u64, Instant>)>>;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -66,14 +70,19 @@ pub struct Updates {
     managed: bool,
     progress: Mutex<Progress>,
     pub restart: Notify,
-    changing: Arc<AtomicUsize>,
+    changing: Changes,
+    checks: Vec<Vec<String>>,
 }
 
-pub struct Change(Arc<AtomicUsize>);
+pub struct Change(Changes, u64);
 
 impl Drop for Change {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .1
+            .remove(&self.1);
     }
 }
 
@@ -94,7 +103,8 @@ impl Updates {
             managed,
             progress: Mutex::new(last.clone()),
             restart: Notify::new(),
-            changing: Arc::default(),
+            changing: Changes::default(),
+            checks: Vec::new(),
         };
         match guard.on_boot(version) {
             BootDecision::OnTrial { from, to, .. } => updates.set(Progress {
@@ -130,6 +140,11 @@ impl Updates {
         Ok(updates)
     }
 
+    pub fn checked_with(mut self, args: Vec<String>) -> Self {
+        self.checks.push(args);
+        self
+    }
+
     pub fn confirm(&self) {
         let guard = RollbackGuard {
             binary: self.binary.clone(),
@@ -146,7 +161,7 @@ impl Updates {
     }
 
     pub fn supported(&self) -> bool {
-        self.managed && self.binary.exists() && verify::release_key().is_some()
+        self.managed && self.binary.exists()
     }
 
     pub fn progress(&self) -> Progress {
@@ -184,12 +199,19 @@ impl Updates {
     }
 
     pub fn change(&self) -> Change {
-        self.changing.fetch_add(1, Ordering::SeqCst);
-        Change(Arc::clone(&self.changing))
+        let mut all = self.changing.lock().unwrap_or_else(|p| p.into_inner());
+        all.0 += 1;
+        let id = all.0;
+        all.1.insert(id, Instant::now());
+        Change(Arc::clone(&self.changing), id)
     }
 
-    fn changes(&self) -> usize {
-        self.changing.load(Ordering::SeqCst)
+    fn changes(&self, ignore_after: Duration) -> usize {
+        let all = self.changing.lock().unwrap_or_else(|p| p.into_inner());
+        all.1
+            .values()
+            .filter(|at| at.elapsed() <= ignore_after)
+            .count()
     }
 }
 
@@ -227,7 +249,7 @@ pub fn busy_with(api: &Api) -> Option<&'static str> {
     if api.tasks.running() {
         return Some("a file job is running");
     }
-    if api.updates.changes() > 0 {
+    if api.updates.changes(SLOW_CHANGE) > 0 {
         return Some("a backup or file change is running");
     }
     None
@@ -287,6 +309,7 @@ async fn apply(
 
     let updates = &api.updates;
     let index = index::fetch(&updates.version).await?;
+    index::not_older_than_seen(&updates.state_dir.join(SEEN), index.issued_at)?;
     let release = index
         .find(version)
         .ok_or_else(|| Refused(format!("{version} is not in the signed list of releases")))?;
@@ -300,6 +323,7 @@ async fn apply(
         &updates.version,
         &candidate,
         release_host,
+        &updates.checks,
     )
     .await?;
 
@@ -400,10 +424,12 @@ mod tests {
         let updates = boot(dir.path(), "v1.0.0").unwrap();
         let one = updates.change();
         let two = updates.change();
-        assert_eq!(updates.changes(), 2);
+        assert_eq!(updates.changes(SLOW_CHANGE), 2);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(updates.changes(Duration::from_millis(1)), 0);
         drop(one);
         drop(two);
-        assert_eq!(updates.changes(), 0);
+        assert_eq!(updates.changes(SLOW_CHANGE), 0);
     }
 
     #[test]

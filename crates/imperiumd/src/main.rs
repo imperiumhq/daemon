@@ -105,6 +105,8 @@ enum GamesCommand {
         backups_kept: Option<usize>,
         #[arg(long)]
         sftp_listen: Option<std::net::SocketAddr>,
+        #[arg(long, hide = true)]
+        check: bool,
     },
     Init {
         #[arg(long)]
@@ -184,19 +186,27 @@ fn main() {
                     token_file,
                     backups_kept,
                     sftp_listen,
+                    check,
                 },
-        } => cli::games::serve(
-            paths,
-            config,
-            daemon_games::settings::Settings {
-                listen,
-                data_dir,
-                socket,
-                token_file,
-                backups_kept,
-                sftp_listen,
-            },
-        ),
+        } => {
+            let run = if check {
+                cli::games::check
+            } else {
+                cli::games::serve
+            };
+            run(
+                paths,
+                config,
+                daemon_games::settings::Settings {
+                    listen,
+                    data_dir,
+                    socket,
+                    token_file,
+                    backups_kept,
+                    sftp_listen,
+                },
+            )
+        }
         Command::Games {
             command:
                 GamesCommand::Init {
