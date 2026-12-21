@@ -3,10 +3,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{error, info};
 
 use crate::api::{self, Api};
 use crate::backup::Backups;
+use crate::report::panel::Panel;
 use crate::runtime::Runtime;
 use crate::{Error, Manager, Result, Store};
 
@@ -43,11 +44,11 @@ pub async fn serve(
     let runtime = Runtime::with(&options.socket, options.node.clone());
     let store = Store::open(&options.data_dir)?;
     let config_dir = crate::report::panel::config_dir(&options.data_dir);
-    let panel = match crate::report::panel::Panel::load(&config_dir, &options.token) {
-        Ok(panel) => panel,
+    let (panel, unsure) = match Panel::load(&config_dir, &options.token) {
+        Ok(panel) => (panel, false),
         Err(e) => {
-            tracing::error!(error = %e, "the pairing with the panel can't be read, so nothing is reported");
-            None
+            error!(error = %e, "the pairing with the panel can't be read, so nothing is reported and SFTP stays off");
+            (None, true)
         }
     };
     if let Some(panel) = &panel {
@@ -65,19 +66,21 @@ pub async fn serve(
     let sftp_users = Arc::new(crate::sftp_users::Users::new(
         options.data_dir.join("sftp/users.json"),
     ));
-    if let Some(listen) = options.sftp {
-        let key = crate::sftp::host_key(&options.data_dir.join("sftp/host_key"))?;
-        let server = crate::sftp::Server {
-            users: Arc::clone(&sftp_users),
-            store: store.clone(),
-            limiter: crate::sftp_limit::Limiter::new(Default::default()),
-            activity: Arc::clone(&activity),
-        };
-        tokio::spawn(async move {
-            if let Err(e) = crate::sftp::run(server, key, listen).await {
-                tracing::error!("sftp stopped: {e}");
+    let desk = Arc::new(crate::sftp::Desk::default());
+    if let Some(listen) = options.sftp.filter(|_| !unsure) {
+        match crate::sftp::host_key(&options.data_dir.join("sftp/host_key")) {
+            Ok(key) => {
+                let server = crate::sftp::Server::new(
+                    Arc::clone(&sftp_users),
+                    store.clone(),
+                    Arc::clone(&activity),
+                    Arc::clone(&desk),
+                    Arc::clone(&reporter),
+                );
+                tokio::spawn(server.run(key, listen));
             }
-        });
+            Err(e) => error!(error = %e, "SFTP stays off, its host key can't be used"),
+        }
     }
     let schedules_dir = store.root().join("schedules");
     let manager = Manager::new(store, runtime, None);
@@ -106,6 +109,7 @@ pub async fn serve(
         uploads: Default::default(),
         updates: Arc::clone(&options.updates),
         reporter: Arc::clone(&reporter),
+        sftp: desk,
         jobs: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),

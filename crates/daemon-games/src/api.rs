@@ -34,6 +34,7 @@ pub struct Api {
     pub uploads: crate::upload::Uploads,
     pub updates: Arc<crate::update::Updates>,
     pub reporter: Arc<crate::report::Reporter>,
+    pub sftp: Arc<crate::sftp::Desk>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub token: String,
     pub version: String,
@@ -149,7 +150,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/api/backups/test", post(test_storage))
         .route("/api/transfers/token", post(crate::transfer::mint))
         .route("/api/eggs/parse", post(parse_egg))
-        .merge(crate::report::routes())
+        .merge(crate::sftp::routes())
         .merge(crate::jobs::routes())
         .merge(crate::host::routes())
         .merge(crate::logs::routes())

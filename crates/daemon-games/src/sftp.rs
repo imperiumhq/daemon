@@ -1,38 +1,60 @@
+mod ask;
+pub mod sessions;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use axum::extract::State;
+use axum::http::StatusCode as HttpCode;
+use axum::routing::post;
+use axum::{Json, Router};
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
-use tracing::{debug, info};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use self::ask::{Answer, Asker, Proof};
+use self::sessions::{Entrance, Guest, Revoked, Rights, Seat, Sessions, Ticket};
+use crate::api::{Api, Reply, Shared};
 use crate::files::VolumeFiles;
+use crate::report::{Event, Reporter};
 use crate::sftp_users::{User, Users};
 use crate::store::Store;
 
+const SWEEP: Duration = Duration::from_secs(1);
+const LOOK_AT_FILES_EVERY: u32 = 5;
+const ASK_AGAIN: Duration = Duration::from_secs(10);
+const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+const NAMES_AT_ONCE: usize = 200;
+
 pub fn host_key(path: &Path) -> crate::Result<PrivateKey> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        return PrivateKey::from_openssh(&text)
-            .map_err(|e| crate::Error::Invalid(format!("{}: {e}", path.display())));
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => {
+            return PrivateKey::from_openssh(&text)
+                .map_err(|e| crate::Error::Invalid(format!("{}: {e}", path.display())));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let seed: [u8; 32] = rand::random();
     let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
     let key = PrivateKey::from(pair);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = key
         .to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .map_err(|e| crate::Error::Runtime(e.to_string()))?;
-    std::fs::write(path, text.as_bytes())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    crate::settings::write_private(path, &text)?;
     info!(fingerprint = %key.fingerprint(Default::default()), "made a new sftp host key");
     Ok(key)
 }
@@ -57,21 +79,150 @@ pub fn config(key: PrivateKey) -> russh::server::Config {
     }
 }
 
+#[derive(Default)]
+pub struct Desk {
+    pub sessions: Arc<Sessions>,
+    listening: AtomicBool,
+    shown: OnceLock<(u16, String)>,
+}
+
+impl Desk {
+    pub fn facts(&self) -> Value {
+        match self.shown.get() {
+            Some((port, fingerprint)) => json!({
+                "enabled": self.listening.load(Ordering::Relaxed),
+                "port": port,
+                "fingerprint": fingerprint,
+            }),
+            None => json!({"enabled": false}),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub users: Arc<Users>,
     pub store: Store,
     pub limiter: Arc<crate::sftp_limit::Limiter>,
     pub activity: Arc<crate::activity::Activity>,
+    pub desk: Arc<Desk>,
+    pub reporter: Arc<Reporter>,
+    asker: Option<Arc<Asker>>,
 }
 
-pub async fn run(server: Server, key: PrivateKey, listen: SocketAddr) -> crate::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    info!(%listen, "sftp listening");
-    let mut server = server;
-    russh::server::Server::run_on_socket(&mut server, Arc::new(config(key)), &listener)
-        .await
-        .map_err(|e| crate::Error::Runtime(e.to_string()))
+impl Server {
+    pub fn new(
+        users: Arc<Users>,
+        store: Store,
+        activity: Arc<crate::activity::Activity>,
+        desk: Arc<Desk>,
+        reporter: Arc<Reporter>,
+    ) -> Self {
+        Server {
+            users,
+            store,
+            limiter: crate::sftp_limit::Limiter::new(Default::default()),
+            activity,
+            desk,
+            asker: reporter.panel().map(|panel| Arc::new(Asker::new(panel))),
+            reporter,
+        }
+    }
+
+    pub async fn run(self, key: PrivateKey, listen: SocketAddr) {
+        let fingerprint = key.fingerprint(Default::default()).to_string();
+        let _ = self.desk.shown.set((listen.port(), fingerprint));
+        tokio::spawn(self.clone().watch());
+        let config = Arc::new(config(key));
+        let mut server = self;
+        let mut told = false;
+        loop {
+            match tokio::net::TcpListener::bind(listen).await {
+                Ok(listener) => {
+                    info!(%listen, "sftp listening");
+                    told = false;
+                    server.desk.listening.store(true, Ordering::Relaxed);
+                    let ended = russh::server::Server::run_on_socket(
+                        &mut server,
+                        Arc::clone(&config),
+                        &listener,
+                    )
+                    .await;
+                    server.desk.listening.store(false, Ordering::Relaxed);
+                    if let Err(e) = ended {
+                        warn!(error = %e, "sftp stopped taking connections, starting it again");
+                    }
+                }
+                Err(e) if !told => {
+                    told = true;
+                    warn!(%listen, error = %e, "sftp can't listen yet, trying again");
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(LISTEN_AGAIN).await;
+        }
+    }
+
+    async fn watch(self) {
+        let mut turn = 0u32;
+        let mut asked: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(SWEEP).await;
+            turn = turn.wrapping_add(1);
+            self.sweep(turn.is_multiple_of(LOOK_AT_FILES_EVERY));
+            let sessions = &self.desk.sessions;
+            let closed = sessions.close_silent(Instant::now());
+            if closed > 0 {
+                warn!(
+                    closed,
+                    "closed SFTP sessions, the panel has been silent for too long"
+                );
+            }
+            if let Some(asker) = &self.asker
+                && sessions.due(Instant::now())
+                && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN)
+            {
+                asked = Some(Instant::now());
+                let (asker, sessions) = (Arc::clone(asker), Arc::clone(sessions));
+                tokio::spawn(async move { asker.check(&sessions).await });
+            }
+        }
+    }
+
+    fn sweep(&self, files_too: bool) {
+        let guests = self.desk.sessions.guests();
+        for guest in &guests {
+            let server = guest.entrance.server;
+            if self.store.gate(server).suspended()
+                || (files_too && self.store.load(server).is_err())
+            {
+                guest.close();
+            }
+        }
+        if files_too && guests.iter().any(|guest| guest.entrance.local.is_some()) {
+            let all = self.users.all();
+            self.desk
+                .sessions
+                .follow_local(|name| all.iter().find(|u| u.username == name).cloned());
+        }
+    }
+}
+
+pub fn routes() -> Router<Arc<Api>> {
+    Router::new().route("/api/sftp/revoke", post(revoke))
+}
+
+#[derive(Deserialize)]
+struct RevokeBody {
+    sessions: Vec<Revoked>,
+}
+
+async fn revoke(State(api): Shared, Json(body): Json<RevokeBody>) -> Reply<HttpCode> {
+    let closed = api.sftp.sessions.revoke(&body.sessions);
+    if closed > 0 {
+        info!(closed, "closed SFTP sessions because access changed");
+    }
+    Ok(HttpCode::NO_CONTENT)
 }
 
 impl russh::server::Server for Server {
@@ -79,64 +230,124 @@ impl russh::server::Server for Server {
 
     fn new_client(&mut self, peer: Option<SocketAddr>) -> Connection {
         Connection {
-            users: Arc::clone(&self.users),
-            store: self.store.clone(),
             link: self.limiter.connect(),
-            limiter: Arc::clone(&self.limiter),
-            activity: Arc::clone(&self.activity),
+            server: self.clone(),
             session: None,
             peer,
-            user: None,
+            seat: None,
             channels: HashMap::new(),
         }
     }
 }
 
 pub struct Connection {
-    users: Arc<Users>,
-    store: Store,
-    limiter: Arc<crate::sftp_limit::Limiter>,
-    activity: Arc<crate::activity::Activity>,
+    server: Server,
     link: Option<crate::sftp_limit::Link>,
     session: Option<crate::sftp_limit::Session>,
     peer: Option<SocketAddr>,
-    user: Option<User>,
+    seat: Option<Seat>,
     channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(seat) = self.seat.take() {
+            self.server.reporter.session_ended(seat.guest.id);
+        }
+    }
 }
 
 impl Connection {
     fn ip(&self) -> Option<std::net::IpAddr> {
-        self.peer.map(|p| p.ip())
+        self.peer.map(|p| p.ip().to_canonical())
+    }
+
+    fn address(&self) -> Option<String> {
+        self.ip().map(|ip| ip.to_string())
     }
 
     fn refused(&self) -> bool {
-        self.link.is_none() || self.limiter.blocked(self.ip())
+        self.link.is_none() || self.server.limiter.blocked(self.ip())
     }
 
-    fn accept(&mut self, user: Option<User>) -> Auth {
-        let Some(user) = user.filter(|u| self.store.load(u.server).is_ok()) else {
-            self.limiter.failed(self.ip());
+    fn wrong(&self) -> Auth {
+        self.server.limiter.failed(self.ip());
+        Auth::reject()
+    }
+
+    async fn ask(&mut self, asker: &Asker, name: &str, proof: Proof<'_>) -> Auth {
+        let ticket = self.server.desk.sessions.ticket();
+        match asker.login(name, self.address().as_deref(), proof).await {
+            Answer::No => self.wrong(),
+            Answer::NotNow => Auth::reject(),
+            Answer::Yes(grant) => {
+                let entrance = Entrance {
+                    name: grant.name,
+                    server: grant.server,
+                    user: Some(grant.user),
+                    ip: self.address(),
+                    rights: grant.rights,
+                    recheck: Some(grant.recheck),
+                    local: None,
+                };
+                self.enter(ticket, entrance)
+            }
+        }
+    }
+
+    fn enter_local(&mut self, ticket: Ticket, user: Option<User>) -> Auth {
+        let Some(user) = user else {
+            return self.wrong();
+        };
+        let entrance = Entrance {
+            name: user.username.clone(),
+            server: user.server,
+            user: None,
+            ip: self.address(),
+            rights: Rights::local(user.read_only),
+            recheck: None,
+            local: Some(user),
+        };
+        self.enter(ticket, entrance)
+    }
+
+    fn enter(&mut self, ticket: Ticket, entrance: Entrance) -> Auth {
+        let store = &self.server.store;
+        let Ok(spec) = store.load(entrance.server) else {
+            return self.wrong();
+        };
+        if spec.suspended || store.gate(entrance.server).held() {
+            return Auth::reject();
+        }
+        let who = match entrance.user {
+            Some(user) => format!("{user}.{}", entrance.server),
+            None => entrance.name.clone(),
+        };
+        let Some(session) = self.server.limiter.session(self.ip(), &who) else {
+            debug!(user = %entrance.name, "sftp session limit reached");
             return Auth::reject();
         };
-        let Some(session) = self.limiter.session(self.ip(), &user.username) else {
-            debug!(user = %user.username, "sftp session limit reached");
+        let sessions = &self.server.desk.sessions;
+        let Some(seat) = sessions.enter(ticket, entrance, Instant::now()) else {
             return Auth::reject();
         };
-        debug!(user = %user.username, peer = ?self.peer, "sftp login");
-        self.activity
+        let entrance = &seat.guest.entrance;
+        debug!(user = %entrance.name, peer = ?self.peer, "sftp login");
+        self.server
+            .activity
             .record(
-                user.server,
+                entrance.server,
                 crate::activity::Entry {
                     at: crate::crash::now(),
                     event: "server:sftp.login".into(),
-                    user: Some(user.username.clone()),
-                    ip: self.ip().map(|ip| ip.to_string()),
-                    metadata: serde_json::Value::Null,
+                    user: Some(entrance.name.clone()),
+                    ip: entrance.ip.clone(),
+                    metadata: Value::Null,
                 },
             )
             .ok();
         self.session = Some(session);
-        self.user = Some(user);
+        self.seat = Some(seat);
         Auth::Accept
     }
 }
@@ -148,8 +359,12 @@ impl russh::server::Handler for Connection {
         if self.refused() {
             return Ok(Auth::reject());
         }
+        if let Some(asker) = self.server.asker.clone() {
+            return Ok(self.ask(&asker, user, Proof::Password(password)).await);
+        }
+        let ticket = self.server.desk.sessions.ticket();
         let (users, name, pass) = (
-            Arc::clone(&self.users),
+            Arc::clone(&self.server.users),
             user.to_string(),
             password.to_string(),
         );
@@ -157,7 +372,7 @@ impl russh::server::Handler for Connection {
             .await
             .ok()
             .flatten();
-        Ok(self.accept(found))
+        Ok(self.enter_local(ticket, found))
     }
 
     async fn auth_publickey_offered(
@@ -165,12 +380,25 @@ impl russh::server::Handler for Connection {
         user: &str,
         key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
-        if self.refused() {
+        if self.refused() || !self.server.limiter.may_offer(self.ip()) {
             return Ok(Auth::reject());
         }
-        Ok(match self.users.check_key(user, key) {
-            Some(_) => Auth::Accept,
-            None => Auth::reject(),
+        let known = match &self.server.asker {
+            Some(asker) => {
+                let Ok(text) = key.to_openssh() else {
+                    return Ok(Auth::reject());
+                };
+                let address = self.address();
+                let answer = asker
+                    .login(user, address.as_deref(), Proof::Offered(&text))
+                    .await;
+                matches!(answer, Answer::Yes(_))
+            }
+            None => self.server.users.check_key(user, key).is_some(),
+        };
+        Ok(match known {
+            true => Auth::Accept,
+            false => Auth::reject(),
         })
     }
 
@@ -178,8 +406,34 @@ impl russh::server::Handler for Connection {
         if self.refused() {
             return Ok(Auth::reject());
         }
-        let found = self.users.check_key(user, key);
-        Ok(self.accept(found))
+        if let Some(asker) = self.server.asker.clone() {
+            let Ok(text) = key.to_openssh() else {
+                return Ok(Auth::reject());
+            };
+            return Ok(self.ask(&asker, user, Proof::Signed(&text)).await);
+        }
+        let ticket = self.server.desk.sessions.ticket();
+        let found = self.server.users.check_key(user, key);
+        Ok(self.enter_local(ticket, found))
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(seat) = &self.seat {
+            let guest = Arc::clone(&seat.guest);
+            let handle = session.handle();
+            tokio::spawn(async move {
+                if guest.told_to_go().await {
+                    let _ = handle
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "your access to this server changed, sign in again".into(),
+                            "en".into(),
+                        )
+                        .await;
+                }
+            });
+        }
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -188,7 +442,7 @@ impl russh::server::Handler for Connection {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.user.is_none() || self.channels.len() >= 8 {
+        if self.seat.is_none() || self.channels.len() >= 8 {
             reply
                 .reject(russh::ChannelOpenFailure::ResourceShortage)
                 .await;
@@ -215,7 +469,7 @@ impl russh::server::Handler for Connection {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(user) = self.user.clone() else {
+        let Some(guest) = self.seat.as_ref().map(|seat| Arc::clone(&seat.guest)) else {
             session.channel_failure(channel)?;
             return Ok(());
         };
@@ -226,18 +480,25 @@ impl russh::server::Handler for Connection {
         let Some(open) = self.channels.remove(&channel) else {
             return Err(russh::Error::WrongChannel);
         };
-        let files = self
-            .store
-            .load(user.server)
-            .and_then(|spec| self.store.files(&spec));
+        let store = &self.server.store;
+        let files = store
+            .load(guest.entrance.server)
+            .and_then(|spec| store.files(&spec));
         let Ok(files) = files else {
             session.channel_failure(channel)?;
             return Ok(());
         };
         session.channel_success(channel)?;
-        let mut sftp = Sftp::new(files.root().to_path_buf(), user.read_only, user.server);
-        sftp.files = files;
-        sftp.activity = Some((Arc::clone(&self.activity), user.username.clone()));
+        let sftp = Sftp {
+            files,
+            guest,
+            handles: HashMap::new(),
+            next: 0,
+            notes: Some(Notes {
+                activity: Arc::clone(&self.server.activity),
+                reporter: Arc::clone(&self.server.reporter),
+            }),
+        };
         russh_sftp::server::run(open.into_stream(), sftp).await;
         Ok(())
     }
@@ -245,16 +506,20 @@ impl russh::server::Handler for Connection {
 
 enum Open {
     File(std::fs::File),
-    Dir(Option<Vec<File>>),
+    Dir(std::vec::IntoIter<File>),
+}
+
+struct Notes {
+    activity: Arc<crate::activity::Activity>,
+    reporter: Arc<Reporter>,
 }
 
 pub struct Sftp {
     files: VolumeFiles,
-    read_only: bool,
-    server: Uuid,
+    guest: Arc<Guest>,
     handles: HashMap<String, Open>,
     next: u64,
-    activity: Option<(Arc<crate::activity::Activity>, String)>,
+    notes: Option<Notes>,
 }
 
 fn status(id: u32, code: StatusCode) -> Status {
@@ -298,21 +563,82 @@ fn attrs(meta: &std::fs::Metadata) -> FileAttributes {
 }
 
 impl Sftp {
-    pub fn new(root: PathBuf, read_only: bool, server: Uuid) -> Self {
+    pub fn new(root: PathBuf, rights: Rights, server: Uuid) -> Self {
         Sftp {
             files: VolumeFiles::new(root),
-            read_only,
-            server,
+            guest: Guest::alone(server, rights),
             handles: HashMap::new(),
             next: 0,
-            activity: None,
+            notes: None,
         }
     }
 
-    fn note(&self, event: &str, metadata: serde_json::Value) {
-        if let Some((activity, user)) = &self.activity {
-            activity.note(self.server, event, Some(user.clone()), metadata);
+    fn note(&self, event: &'static str, subject: String, properties: Value) {
+        let Some(notes) = &self.notes else {
+            return;
+        };
+        let guest = &self.guest.entrance;
+        let (name, key) = match event {
+            "sftp.mkdir" => ("server:sftp.create_directory", "directory"),
+            "sftp.write" => ("server:sftp.write", "file"),
+            "sftp.rename" => ("server:sftp.rename", "from"),
+            _ => ("server:sftp.delete", "file"),
+        };
+        let mut metadata = properties.as_object().cloned().unwrap_or_default();
+        let properties = metadata.clone();
+        metadata.insert(key.into(), json!(subject));
+        notes.activity.note(
+            guest.server,
+            name,
+            Some(guest.name.clone()),
+            Value::Object(metadata),
+        );
+        notes.reporter.did(
+            self.guest.id,
+            Event {
+                server: guest.server,
+                event,
+                user: guest.user,
+                ip: guest.ip.clone(),
+                subject,
+                properties,
+            },
+        );
+    }
+
+    fn may(&self, which: impl Fn(Rights) -> bool) -> Result<(), StatusCode> {
+        match which(self.guest.rights()) {
+            true => Ok(()),
+            false => Err(StatusCode::PermissionDenied),
         }
+    }
+
+    fn readable(&self) -> Result<(), StatusCode> {
+        self.may(|r| r.read)
+    }
+
+    fn visible(&self) -> Result<(), StatusCode> {
+        self.may(|r| r.read || r.write || r.delete)
+    }
+
+    fn deletable(&self) -> Result<(), StatusCode> {
+        self.may(|r| r.delete)?;
+        self.changeable()
+    }
+
+    fn writable(&self) -> Result<(), StatusCode> {
+        self.may(|r| r.write)?;
+        self.changeable()
+    }
+
+    fn resize(&self, file: &std::fs::File, size: u64) -> Result<(), StatusCode> {
+        let before = file.metadata().map_err(|e| io_code(&e))?.len();
+        self.files
+            .grow(size.saturating_sub(before))
+            .map_err(|_| StatusCode::Failure)?;
+        file.set_len(size).map_err(|e| io_code(&e))?;
+        self.files.shrink(before.saturating_sub(size));
+        Ok(())
     }
 
     fn resolve(&self, path: &str) -> Result<PathBuf, StatusCode> {
@@ -333,8 +659,8 @@ impl Sftp {
         Ok(real)
     }
 
-    fn writable(&self) -> Result<(), StatusCode> {
-        if self.read_only || self.files.suspended() || self.files.writable().is_err() {
+    fn changeable(&self) -> Result<(), StatusCode> {
+        if self.files.suspended() || self.files.writable().is_err() {
             Err(StatusCode::PermissionDenied)
         } else {
             Ok(())
@@ -343,7 +669,7 @@ impl Sftp {
 
     fn handle(&mut self, open: Open) -> String {
         self.next += 1;
-        let id = format!("{}-{}", self.server.simple(), self.next);
+        let id = format!("{}-{}", self.guest.entrance.server.simple(), self.next);
         self.handles.insert(id.clone(), open);
         id
     }
@@ -391,6 +717,9 @@ impl russh_sftp::server::Handler for Sftp {
         if writing {
             self.writable()?;
         }
+        if !writing || flags.contains(OpenFlags::READ) {
+            self.readable()?;
+        }
         let path = match self.resolve(&filename) {
             Ok(path) => path,
             Err(StatusCode::NoSuchFile) if flags.contains(OpenFlags::CREATE) => self
@@ -422,10 +751,7 @@ impl russh_sftp::server::Handler for Sftp {
         }
         if writing {
             self.files.hand_over(&path);
-            self.note(
-                "server:sftp.write",
-                serde_json::json!({"file": self.files.inside(&path)}),
-            );
+            self.note("sftp.write", self.files.inside(&path), json!({}));
         }
         let handle = self.handle(Open::File(file));
         Ok(Handle { id, handle })
@@ -443,6 +769,7 @@ impl russh_sftp::server::Handler for Sftp {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        self.readable()?;
         let Some(Open::File(file)) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -476,6 +803,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.visible()?;
         let clean_path = clean(&path);
         let real = if clean_path == "/" {
             self.files.root().to_path_buf()
@@ -492,6 +820,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.visible()?;
         let real = self.resolve(&path)?;
         let meta = std::fs::metadata(real).map_err(|e| io_code(&e))?;
         Ok(Attrs {
@@ -501,6 +830,7 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        self.visible()?;
         let Some(Open::File(file)) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -524,11 +854,11 @@ impl russh_sftp::server::Handler for Sftp {
                 .map_err(|e| io_code(&e))?;
         }
         if let Some(size) = attrs.size {
-            std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&real)
-                .and_then(|f| f.set_len(size))
                 .map_err(|e| io_code(&e))?;
+            self.resize(&file, size)?;
         }
         Ok(status(id, StatusCode::Ok))
     }
@@ -548,33 +878,36 @@ impl russh_sftp::server::Handler for Sftp {
                 .map_err(|e| io_code(&e))?;
         }
         if let Some(size) = attrs.size {
-            file.set_len(size).map_err(|e| io_code(&e))?;
+            self.resize(file, size)?;
         }
         Ok(status(id, StatusCode::Ok))
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.readable()?;
         let real = self.resolve(&path)?;
         if !real.is_dir() {
             return Err(StatusCode::NoSuchFile);
         }
         let listing = self.listing(&real)?;
-        let handle = self.handle(Open::Dir(Some(listing)));
+        let handle = self.handle(Open::Dir(listing.into_iter()));
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        self.readable()?;
         let Some(Open::Dir(listing)) = self.handles.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };
-        match listing.take() {
-            Some(files) if !files.is_empty() => Ok(Name { id, files }),
-            _ => Err(StatusCode::Eof),
+        let files: Vec<File> = listing.take(NAMES_AT_ONCE).collect();
+        match files.is_empty() {
+            true => Err(StatusCode::Eof),
+            false => Ok(Name { id, files }),
         }
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        self.writable()?;
+        self.deletable()?;
         let real = self
             .files
             .real(&clean(&filename))
@@ -585,10 +918,7 @@ impl russh_sftp::server::Handler for Sftp {
         }
         std::fs::remove_file(real).map_err(|e| io_code(&e))?;
         self.files.shrink(meta.len());
-        self.note(
-            "server:sftp.delete",
-            serde_json::json!({"file": clean(&filename)}),
-        );
+        self.note("sftp.delete", clean(&filename), json!({}));
         Ok(status(id, StatusCode::Ok))
     }
 
@@ -605,15 +935,12 @@ impl russh_sftp::server::Handler for Sftp {
             .map_err(|_| StatusCode::NoSuchFile)?;
         std::fs::create_dir(&real).map_err(|e| io_code(&e))?;
         self.files.hand_over(&real);
-        self.note(
-            "server:sftp.create_directory",
-            serde_json::json!({"directory": clean(&path)}),
-        );
+        self.note("sftp.mkdir", clean(&path), json!({}));
         Ok(status(id, StatusCode::Ok))
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        self.writable()?;
+        self.deletable()?;
         let clean_path = clean(&path);
         if clean_path == "/" {
             return Err(StatusCode::PermissionDenied);
@@ -623,10 +950,7 @@ impl russh_sftp::server::Handler for Sftp {
             .real(&clean_path)
             .map_err(|_| StatusCode::NoSuchFile)?;
         std::fs::remove_dir(real).map_err(|e| io_code(&e))?;
-        self.note(
-            "server:sftp.delete",
-            serde_json::json!({"directory": clean_path}),
-        );
+        self.note("sftp.delete", clean_path, json!({}));
         Ok(status(id, StatusCode::Ok))
     }
 
@@ -651,14 +975,12 @@ impl russh_sftp::server::Handler for Sftp {
             return Err(StatusCode::Failure);
         }
         std::fs::rename(source, target).map_err(|e| io_code(&e))?;
-        self.note(
-            "server:sftp.rename",
-            serde_json::json!({"from": clean(&from), "to": clean(&to)}),
-        );
+        self.note("sftp.rename", clean(&from), json!({"to": clean(&to)}));
         Ok(status(id, StatusCode::Ok))
     }
 
     async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        self.visible()?;
         let real = self
             .files
             .real(&clean(&path))
@@ -695,6 +1017,292 @@ impl russh_sftp::server::Handler for Sftp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::testing::FakePanel;
+    use russh::server::{Handler as _, Server as _};
+    use russh_sftp::server::Handler as _;
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGsEuxc1+n4XeJSYg0kdn10ssuEF10L8qdwkUPn8FtHy";
+
+    fn lone(users: Arc<Users>, store: Store, dir: &Path, reporter: Reporter) -> Server {
+        let activity = crate::activity::Activity::new(dir.join("activity"));
+        Server::new(
+            users,
+            store,
+            Arc::new(activity),
+            Arc::default(),
+            Arc::new(reporter),
+        )
+    }
+
+    fn game(store: &Store, suspended: bool) -> Uuid {
+        let spec: crate::ServerSpec = serde_json::from_value(json!({
+            "uuid": Uuid::new_v4(), "image": "a", "startup": "x", "suspended": suspended
+        }))
+        .unwrap();
+        store.save(&spec).unwrap();
+        store.gate(spec.uuid).set_suspended(suspended);
+        spec.uuid
+    }
+
+    struct Paired {
+        dir: tempfile::TempDir,
+        panel: FakePanel,
+        store: Store,
+        server: Server,
+    }
+
+    impl Paired {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let panel = FakePanel::start().await;
+            let store = Store::open(dir.path().join("games")).unwrap();
+            let users = Arc::new(Users::new(dir.path().join("users.json")));
+            let reporter = Reporter::open(dir.path().join("reports"), Some(panel.client()));
+            let server = lone(users, store.clone(), dir.path(), reporter.unwrap());
+            Paired {
+                dir,
+                panel,
+                store,
+                server,
+            }
+        }
+
+        fn lets_in(&self, server: Uuid, write: bool) {
+            self.panel.reply(
+                "/api/daemon/sftp/auth",
+                json!({
+                    "server": server, "user": Uuid::from_u128(1), "username": "lucky",
+                    "permissions": [], "read": true, "write": write, "delete": false,
+                    "recheckSecs": 60
+                }),
+            );
+        }
+
+        fn connect(&mut self) -> Connection {
+            self.server
+                .new_client(Some("203.0.113.4:4000".parse().unwrap()))
+        }
+    }
+
+    async fn signs_in(connection: &mut Connection) -> bool {
+        let answer = connection.auth_password("lucky.a1b2", "secret").await;
+        matches!(answer.unwrap(), Auth::Accept)
+    }
+
+    #[tokio::test]
+    async fn with_a_panel_only_the_panel_decides() {
+        let mut lab = Paired::new().await;
+        let game = game(&lab.store, false);
+        let name = format!("steve.{}", &game.simple().to_string()[..8]);
+        lab.server
+            .users
+            .set(
+                game,
+                &name,
+                crate::sftp_users::Change {
+                    password: Some("a long password".into()),
+                    keys: None,
+                    read_only: None,
+                },
+            )
+            .unwrap();
+        lab.panel.answer(403);
+        let mut own = lab.connect();
+        let answer = own.auth_password(&name, "a long password").await.unwrap();
+        assert!(!matches!(answer, Auth::Accept));
+
+        lab.panel.answer(200);
+        lab.lets_in(game, true);
+        let mut connection = lab.connect();
+        assert!(signs_in(&mut connection).await);
+        let seat = connection.seat.as_ref().unwrap();
+        assert_eq!(seat.guest.entrance.server, game);
+        assert_eq!(seat.guest.entrance.ip.as_deref(), Some("203.0.113.4"));
+        assert!(!seat.guest.rights().delete);
+        assert_eq!(lab.server.activity.list(game, 5, None).len(), 1);
+
+        lab.panel.answer(500);
+        assert!(!signs_in(&mut lab.connect()).await);
+        assert!(lab.dir.path().join("users.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_is_only_accepted_with_a_yes_for_the_proof() {
+        let mut lab = Paired::new().await;
+        let game = game(&lab.store, false);
+        lab.lets_in(game, true);
+        let key = PublicKey::from_openssh(KEY).unwrap();
+        let mut connection = lab.connect();
+        let offered = connection.auth_publickey_offered("lucky.a1b2", &key).await;
+        assert!(matches!(offered.unwrap(), Auth::Accept));
+        assert!(connection.seat.is_none());
+        lab.panel.answer(403);
+        let proven = connection.auth_publickey("lucky.a1b2", &key).await;
+        assert!(!matches!(proven.unwrap(), Auth::Accept));
+        assert!(connection.seat.is_none());
+        lab.panel.answer(200);
+        let proven = connection.auth_publickey("lucky.a1b2", &key).await;
+        assert!(matches!(proven.unwrap(), Auth::Accept));
+        let asked = lab.panel.taken("/api/daemon/sftp/auth");
+        assert_eq!(asked[0]["probe"], true);
+        assert_eq!(asked[0]["publicKey"], KEY);
+        assert_eq!(asked[1].get("probe"), None);
+    }
+
+    #[tokio::test]
+    async fn suspended_and_missing_servers_let_nobody_in() {
+        let mut lab = Paired::new().await;
+        let off = game(&lab.store, true);
+        lab.lets_in(off, true);
+        assert!(!signs_in(&mut lab.connect()).await);
+        lab.lets_in(Uuid::new_v4(), true);
+        assert!(!signs_in(&mut lab.connect()).await);
+    }
+
+    #[tokio::test]
+    async fn sessions_end_when_their_server_is_suspended_or_gone() {
+        let mut lab = Paired::new().await;
+        let (one, two) = (game(&lab.store, false), game(&lab.store, false));
+        lab.lets_in(one, true);
+        let mut first = lab.connect();
+        assert!(signs_in(&mut first).await);
+        lab.lets_in(two, true);
+        let mut second = lab.connect();
+        assert!(signs_in(&mut second).await);
+        let closed = |c: &Connection| c.seat.as_ref().unwrap().guest.is_closed();
+        lab.server.sweep(true);
+        assert!(!closed(&first) && !closed(&second));
+        lab.store.gate(one).set_suspended(true);
+        lab.server.sweep(false);
+        assert!(closed(&first) && !closed(&second));
+        lab.store.remove(two, true).unwrap();
+        lab.server.sweep(true);
+        assert!(closed(&second));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_can_not_touch_what_it_had_open() {
+        let mut lab = Paired::new().await;
+        let game = game(&lab.store, false);
+        lab.lets_in(game, true);
+        let mut connection = lab.connect();
+        assert!(signs_in(&mut connection).await);
+        let guest = Arc::clone(&connection.seat.as_ref().unwrap().guest);
+        let files = lab.store.files(&lab.store.load(game).unwrap()).unwrap();
+        files.write("a.txt", b"hello").unwrap();
+        let mut sftp = Sftp {
+            files,
+            guest,
+            handles: HashMap::new(),
+            next: 0,
+            notes: None,
+        };
+        let flags = OpenFlags::READ | OpenFlags::WRITE;
+        let handle = sftp
+            .open(1, "/a.txt".into(), flags, FileAttributes::default())
+            .await
+            .unwrap()
+            .handle;
+        assert!(sftp.read(2, handle.clone(), 0, 5).await.is_ok());
+        let everyone = Revoked {
+            user: None,
+            server: Some(game),
+        };
+        lab.server.desk.sessions.revoke(&[everyone]);
+        let denied = StatusCode::PermissionDenied;
+        assert_eq!(
+            sftp.read(3, handle.clone(), 0, 5).await.unwrap_err(),
+            denied
+        );
+        assert_eq!(
+            sftp.write(4, handle, 0, b"x".to_vec()).await.unwrap_err(),
+            denied
+        );
+        assert_eq!(sftp.stat(5, "/".into()).await.unwrap_err(), denied);
+    }
+
+    #[tokio::test]
+    async fn each_right_opens_its_own_doors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        let with = |read, write, delete| {
+            let rights = Rights {
+                read,
+                write,
+                delete,
+            };
+            Sftp::new(root.clone(), rights, Uuid::new_v4())
+        };
+        let a = || "/a.txt".to_string();
+        let plain = FileAttributes::default;
+        let mut reads = with(true, false, false);
+        assert!(reads.open(1, a(), OpenFlags::READ, plain()).await.is_ok());
+        assert!(reads.open(1, a(), OpenFlags::WRITE, plain()).await.is_err());
+        assert!(reads.remove(1, a()).await.is_err());
+        assert!(reads.opendir(1, "/".into()).await.is_ok());
+
+        let mut writes = with(false, true, false);
+        assert!(writes.open(1, a(), OpenFlags::READ, plain()).await.is_err());
+        let both = OpenFlags::READ | OpenFlags::WRITE;
+        assert!(writes.open(1, a(), both, plain()).await.is_err());
+        assert!(writes.open(1, a(), OpenFlags::WRITE, plain()).await.is_ok());
+        assert!(writes.stat(1, a()).await.is_ok());
+        assert!(writes.opendir(1, "/".into()).await.is_err());
+        assert!(writes.mkdir(1, "/new".into(), plain()).await.is_ok());
+        assert!(writes.rmdir(1, "/new".into()).await.is_err());
+
+        let mut deletes = with(false, false, true);
+        assert!(deletes.rmdir(1, "/new".into()).await.is_ok());
+        assert!(deletes.rename(1, a(), "/b.txt".into()).await.is_err());
+        assert!(deletes.remove(1, a()).await.is_ok());
+
+        let mut nothing = with(false, false, false);
+        assert!(nothing.lstat(1, "/".into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_big_folder_is_listed_in_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for n in 0..NAMES_AT_ONCE + 5 {
+            std::fs::write(root.join(format!("{n}")), b"").unwrap();
+        }
+        let mut sftp = Sftp::new(root, Rights::ALL, Uuid::new_v4());
+        let handle = sftp.opendir(1, "/".into()).await.unwrap().handle;
+        let first = sftp.readdir(2, handle.clone()).await.unwrap();
+        assert_eq!(first.files.len(), NAMES_AT_ONCE);
+        let second = sftp.readdir(3, handle.clone()).await.unwrap();
+        assert_eq!(second.files.len(), 6);
+        assert_eq!(sftp.readdir(4, handle).await.unwrap_err(), StatusCode::Eof);
+    }
+
+    #[test]
+    fn a_host_key_is_never_replaced_when_it_can_not_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host_key");
+        std::fs::write(&path, "not a key").unwrap();
+        assert!(host_key(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a key");
+        std::fs::write(&path, "").unwrap();
+        let made = host_key(&path).unwrap();
+        assert_eq!(host_key(&path).unwrap().public_key(), made.public_key());
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(host_key(&folder).is_err());
+    }
+
+    #[test]
+    fn the_desk_shows_the_port_and_the_key() {
+        let desk = Desk::default();
+        assert_eq!(desk.facts(), json!({"enabled": false}));
+        desk.shown.set((2022, "SHA256:x".into())).unwrap();
+        assert_eq!(
+            desk.facts(),
+            json!({"enabled": false, "port": 2022, "fingerprint": "SHA256:x"})
+        );
+    }
 
     #[test]
     fn paths_stay_under_the_root() {
@@ -717,7 +1325,6 @@ mod tests {
 
     #[tokio::test]
     async fn symlinks_out_of_the_volume_are_refused() {
-        use russh_sftp::server::Handler;
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let root = base.join("vol");
@@ -725,7 +1332,7 @@ mod tests {
         std::fs::write(base.join("secret"), b"x").unwrap();
         std::os::unix::fs::symlink(base.join("secret"), root.join("leak")).unwrap();
         std::fs::write(root.join("ok.txt"), b"fine").unwrap();
-        let mut sftp = Sftp::new(root.clone(), false, Uuid::new_v4());
+        let mut sftp = Sftp::new(root.clone(), Rights::ALL, Uuid::new_v4());
         let err = sftp
             .open(
                 1,
@@ -748,7 +1355,7 @@ mod tests {
         let data = sftp.read(3, handle.handle.clone(), 0, 64).await.unwrap();
         assert_eq!(data.data, b"fine");
 
-        let mut ro = Sftp::new(root, true, Uuid::new_v4());
+        let mut ro = Sftp::new(root, Rights::local(true), Uuid::new_v4());
         assert_eq!(
             ro.remove(4, "/ok.txt".into()).await.unwrap_err(),
             StatusCode::PermissionDenied
@@ -757,7 +1364,6 @@ mod tests {
 
     #[tokio::test]
     async fn guessing_passwords_gets_an_address_refused() {
-        use russh::server::{Handler, Server as _};
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("games")).unwrap();
         let uuid = Uuid::new_v4();
@@ -782,16 +1388,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut server = Server {
-            users,
-            store,
-            limiter: crate::sftp_limit::Limiter::new(crate::sftp_limit::Limits {
-                failures: 3,
-                sessions_per_user: 1,
-                ..Default::default()
-            }),
-            activity: Arc::new(crate::activity::Activity::new(dir.path().join("activity"))),
-        };
+        let mut server = lone(users, store, dir.path(), Reporter::default());
+        server.limiter = crate::sftp_limit::Limiter::new(crate::sftp_limit::Limits {
+            failures: 3,
+            sessions_per_user: 1,
+            ..Default::default()
+        });
         let peer = Some("203.0.113.7:50000".parse().unwrap());
         let mut first = server.new_client(peer);
         assert!(matches!(

@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Router;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -21,7 +20,6 @@ use self::link::Link;
 use self::panel::Panel;
 use self::queue::Kind;
 use self::watch::Watch;
-use crate::api::Api;
 use crate::{Manager, Result};
 
 #[derive(Default)]
@@ -49,10 +47,11 @@ impl Reporter {
 
     pub fn features(&self) -> Vec<&'static str> {
         let mut on = Vec::new();
-        if let Some(link) = &self.link
-            && link.reporting(Instant::now())
-        {
-            on.push("reports");
+        if let Some(link) = &self.link {
+            on.push("sftp-panel");
+            if link.reporting(Instant::now()) {
+                on.push("reports");
+            }
         }
         on
     }
@@ -115,10 +114,6 @@ impl Reporter {
             link.close().await;
         }
     }
-}
-
-pub fn routes() -> Router<Arc<Api>> {
-    Router::new()
 }
 
 #[cfg(test)]

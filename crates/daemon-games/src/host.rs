@@ -7,8 +7,10 @@ use crate::api::Api;
 
 pub const FEATURES: &[&str] = &[];
 
-pub async fn system(_api: &Api) -> Map<String, Value> {
-    Map::new()
+pub async fn system(api: &Api) -> Map<String, Value> {
+    let mut shown = Map::new();
+    shown.insert("sftp".into(), api.sftp.facts());
+    shown
 }
 
 pub fn routes() -> Router<Arc<Api>> {
