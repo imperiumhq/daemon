@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -80,6 +80,8 @@ pub struct Stat {
     pub links: u64,
     pub inode: u64,
     pub size: u64,
+    pub device: u64,
+    pub blocks: u64,
     /// When it last changed, in Unix seconds.
     pub modified: i64,
 }
@@ -111,6 +113,24 @@ impl Stat {
 #[derive(Debug)]
 pub struct Dir {
     fd: OwnedFd,
+}
+
+impl From<OwnedFd> for Dir {
+    fn from(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+}
+
+impl From<Dir> for OwnedFd {
+    fn from(dir: Dir) -> Self {
+        dir.fd
+    }
+}
+
+impl AsFd for Dir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 /// Where a path inside a root ended up: the folder its last part is in,
@@ -256,6 +276,8 @@ impl Dir {
             links: st.st_nlink as u64,
             inode: st.st_ino as u64,
             size: st.st_size as u64,
+            device: st.st_dev as u64,
+            blocks: st.st_blocks as u64,
             modified: st.st_mtime as i64,
         })
     }
