@@ -42,6 +42,21 @@ pub async fn serve(
     }
     let runtime = Runtime::with(&options.socket, options.node.clone());
     let store = Store::open(&options.data_dir)?;
+    let config_dir = crate::report::panel::config_dir(&options.data_dir);
+    let panel = match crate::report::panel::Panel::load(&config_dir, &options.token) {
+        Ok(panel) => panel,
+        Err(e) => {
+            tracing::error!(error = %e, "the pairing with the panel can't be read, so nothing is reported");
+            None
+        }
+    };
+    if let Some(panel) = &panel {
+        info!(panel = panel.url(), "reporting to the panel");
+    }
+    let reporter = Arc::new(crate::report::Reporter::open(
+        store.root().join("reports"),
+        panel,
+    )?);
     let activity = Arc::new(crate::activity::Activity::new(
         store.root().join("activity"),
     ));
@@ -69,6 +84,7 @@ pub async fn serve(
     let loaded = manager.load().await?;
     info!(servers = loaded, "game servers loaded");
     manager.start_upkeep();
+    reporter.start(&manager);
     let schedules = Arc::new(crate::schedule::Runner {
         schedules: Arc::new(crate::schedule::Schedules::new(schedules_dir)),
         manager: Arc::clone(&manager),
@@ -89,7 +105,7 @@ pub async fn serve(
         tasks: Default::default(),
         uploads: Default::default(),
         updates: Arc::clone(&options.updates),
-        reporter: Default::default(),
+        reporter: Arc::clone(&reporter),
         jobs: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),
@@ -109,6 +125,7 @@ pub async fn serve(
         }
         _ = options.updates.restart.notified() => Ended::Restart,
     };
+    reporter.close().await;
     manager.shutdown().await;
     Ok(ended)
 }
