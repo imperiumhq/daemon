@@ -32,7 +32,7 @@ pub async fn serve(
             "the API token must be at least 16 characters".into(),
         ));
     }
-    let runtime = Runtime::connect(&options.socket)?;
+    let runtime = Runtime::connect(&options.socket)?.negotiate().await?;
     runtime.ping().await?;
     let store = Store::open(&options.data_dir)?;
     let activity = Arc::new(crate::activity::Activity::new(

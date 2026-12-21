@@ -39,6 +39,11 @@ impl Runtime {
         Ok(Runtime { docker })
     }
 
+    pub async fn negotiate(self) -> Result<Self> {
+        let docker = self.docker.negotiate_version().await.map_err(runtime)?;
+        Ok(Runtime { docker })
+    }
+
     pub async fn ping(&self) -> Result<()> {
         self.docker.ping().await.map(|_| ()).map_err(runtime)
     }
