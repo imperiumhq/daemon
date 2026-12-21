@@ -22,6 +22,21 @@ configured storage) are tests, not prose.
 
 ## Install
 
+The installer sets up the daemon, Docker and the `imperiumd` service, and
+pairs the machine with your panel. Copy the command from the panel under
+Admin, Nodes, Add node:
+
+```
+curl -fsSL rcon.sh | sudo sh -s -- --token=TOKEN --panel=https://panel.example.com
+```
+
+It downloads the static binary for the machine from the GitHub release,
+checks it against `SHA256SUMS`, and runs `imperiumd games serve` on port
+8080 with SFTP on 2022. See
+[the install docs](https://imperiumpanel.com/docs/install).
+
+### By hand
+
 Build it (see [Building](#building)), copy `imperiumd` to
 `/usr/local/bin/`, then enrol the machine with a token from the panel:
 
