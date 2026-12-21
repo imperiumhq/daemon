@@ -183,6 +183,10 @@ pub async fn upload(
 ) -> Reply<(StatusCode, Json<Value>)> {
     let claims = claims(&api, &q.token, Kind::Upload, false)?;
     let files = volume(&api, claims.server)?;
+    if files.suspended() {
+        return Err(Error::Conflict("this server is suspended".into()));
+    }
+    files.writable()?;
     let directory = q.directory.unwrap_or_else(|| "/".into());
     let mut saved = Vec::new();
     while let Some(mut field) = form
@@ -204,7 +208,7 @@ pub async fn upload(
         let shown = format!("{}/{name}", directory.trim_end_matches('/'));
         let target = files.real_new(&shown)?;
         if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            files.make_dirs(parent)?;
         }
         let partial = target.with_file_name(format!(".{name}.upload"));
         let mut out = tokio::fs::File::create(&partial).await?;
@@ -215,6 +219,7 @@ pub async fn upload(
                 .await
                 .map_err(|e| Error::Invalid(format!("upload stopped: {e}")))?
             {
+                files.grow(chunk.len() as u64)?;
                 bytes += chunk.len() as u64;
                 out.write_all(&chunk).await?;
             }
@@ -224,9 +229,15 @@ pub async fn upload(
         .await;
         if let Err(e) = copied {
             let _ = tokio::fs::remove_file(&partial).await;
+            files.shrink(bytes);
             return Err(e);
         }
+        let replaced = std::fs::symlink_metadata(&target)
+            .map(|m| m.len())
+            .unwrap_or(0);
         tokio::fs::rename(&partial, &target).await?;
+        files.shrink(replaced);
+        files.hand_over(&target);
         saved.push(json!({"path": files.inside(&target), "bytes": bytes}));
     }
     Ok((StatusCode::CREATED, Json(json!(saved))))

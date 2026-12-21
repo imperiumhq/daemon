@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use crate::files::VolumeFiles;
+use crate::quota::Metered;
 use crate::{Error, Result};
 
 pub const MAX_EXTRACTED: u64 = 50 * 1024 * 1024 * 1024;
@@ -93,6 +94,7 @@ pub fn compress(
     if names.is_empty() {
         return Err(Error::Invalid("nothing to compress".into()));
     }
+    files.writable()?;
     let base = files.real_dir(root)?;
     let mut paths = Vec::new();
     for item in names {
@@ -129,17 +131,38 @@ pub fn compress(
         )));
     }
     let partial = base.join(format!(".{archive_name}.part"));
-    let written = write_archive(&base, &paths, format, &partial);
+    let written = write_archive(files, &base, &paths, format, &partial);
     if let Err(e) = written {
+        let bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
         let _ = std::fs::remove_file(&partial);
-        return Err(e);
+        files.shrink(bytes);
+        return Err(quota(files, e));
     }
     std::fs::rename(&partial, &target)?;
+    files.hand_over(&target);
     Ok(files.inside(&target))
 }
 
-fn write_archive(base: &Path, paths: &[PathBuf], format: Format, out: &Path) -> Result<()> {
-    let file = BufWriter::new(File::create(out)?);
+fn quota(files: &VolumeFiles, e: Error) -> Error {
+    match (&e, files.room()) {
+        (Error::Io(io), Some(room)) if io.kind() == std::io::ErrorKind::QuotaExceeded => {
+            room.full()
+        }
+        (Error::Io(io), _) if io.kind() == std::io::ErrorKind::StorageFull => {
+            Error::Full("this node's disk is full".into())
+        }
+        _ => e,
+    }
+}
+
+fn write_archive(
+    files: &VolumeFiles,
+    base: &Path,
+    paths: &[PathBuf],
+    format: Format,
+    out: &Path,
+) -> Result<()> {
+    let file = BufWriter::new(Metered::new(File::create(out)?, files.room()));
     match format {
         Format::Zip => {
             let mut zip = zip::ZipWriter::new(file);
@@ -230,9 +253,10 @@ pub fn decompress(files: &VolumeFiles, root: &str, file: &str) -> Result<usize> 
             files.inside(&archive)
         )));
     }
+    files.writable()?;
     let dest = files.real_dir(root)?;
     let reader = BufReader::new(File::open(&archive)?);
-    match format {
+    let unpacked = match format {
         Format::Zip => unzip(files, reader, &dest),
         Format::Tar => untar(files, reader, &dest),
         Format::TarGz => untar(files, flate2::read::GzDecoder::new(reader), &dest),
@@ -240,7 +264,8 @@ pub fn decompress(files: &VolumeFiles, root: &str, file: &str) -> Result<usize> 
         Format::TarXz => untar(files, lzma_rust2::XzReader::new(reader, true), &dest),
         Format::TarBz2 => untar(files, bzip2::read::MultiBzDecoder::new(reader), &dest),
         Format::SevenZ => un7z(files, File::open(&archive)?, &dest),
-    }
+    };
+    unpacked.map_err(|e| quota(files, e))
 }
 
 fn un7z(files: &VolumeFiles, file: File, dest: &Path) -> Result<usize> {
@@ -265,18 +290,14 @@ fn un7z(files: &VolumeFiles, file: File, dest: &Path) -> Result<usize> {
                     return Ok(false);
                 }
             };
-            if entry.is_directory() {
-                std::fs::create_dir_all(&target)?;
+            let put = if entry.is_directory() {
+                files.make_dirs(&target)
             } else {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let _ = std::fs::remove_file(&target);
-                let mut out = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                std::io::copy(&mut reader.take(entry.size()), &mut out)?;
+                fill(files, &target, &mut reader.take(entry.size()))
+            };
+            if let Err(e) = put {
+                failed = Some(e);
+                return Ok(false);
             }
             count += 1;
             Ok(true)
@@ -285,6 +306,31 @@ fn un7z(files: &VolumeFiles, file: File, dest: &Path) -> Result<usize> {
     match failed {
         Some(e) => Err(e),
         None => Ok(count),
+    }
+}
+
+fn fill(files: &VolumeFiles, target: &Path, reader: &mut dyn Read) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        files.make_dirs(parent)?;
+    }
+    replace(files, target);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let mut out = Metered::new(file, files.room());
+    let copied = std::io::copy(reader, &mut out);
+    files.hand_over(target);
+    copied?;
+    Ok(())
+}
+
+fn replace(files: &VolumeFiles, target: &Path) {
+    let before = std::fs::symlink_metadata(target)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if std::fs::remove_file(target).is_ok() {
+        files.shrink(before);
     }
 }
 
@@ -315,7 +361,7 @@ fn untar<R: Read>(files: &VolumeFiles, reader: R, dest: &Path) -> Result<usize> 
         }
         let target = place(files, dest, &rel)?;
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            files.make_dirs(parent)?;
             let real_parent = std::fs::canonicalize(parent)?;
             if !real_parent.starts_with(files.root()) {
                 return Err(Error::Invalid(format!(
@@ -324,7 +370,12 @@ fn untar<R: Read>(files: &VolumeFiles, reader: R, dest: &Path) -> Result<usize> 
                 )));
             }
         }
+        if kind.is_file() {
+            replace(files, &target);
+        }
+        files.grow(entry.size())?;
         entry.unpack_in(dest)?;
+        files.hand_over(&target);
         count += 1;
     }
     Ok(count)
@@ -347,20 +398,13 @@ fn unzip<R: Read + std::io::Seek>(files: &VolumeFiles, reader: R, dest: &Path) -
         }
         let target = place(files, dest, &rel)?;
         if item.is_dir() {
-            std::fs::create_dir_all(&target)?;
+            files.make_dirs(&target)?;
         } else if item.is_symlink() {
             continue;
         } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let _ = std::fs::remove_file(&target);
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            std::io::copy(&mut item, &mut out)?;
-            if let Some(mode) = item.unix_mode() {
+            let mode = item.unix_mode();
+            fill(files, &target, &mut item)?;
+            if let Some(mode) = mode {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o777))?;
             }

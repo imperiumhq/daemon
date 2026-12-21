@@ -101,6 +101,7 @@ impl VolumeFiles {
     }
 
     pub fn rename(&self, root: &str, moves: &[Rename]) -> Result<usize> {
+        self.writable()?;
         let mut done = 0;
         for item in moves {
             let from = self.real(&join(root, &item.from))?;
@@ -121,7 +122,7 @@ impl VolumeFiles {
                 )));
             }
             if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
+                self.make_dirs(parent)?;
             }
             std::fs::rename(&from, &to)?;
             done += 1;
@@ -160,15 +161,26 @@ impl VolumeFiles {
                 return Err(Error::Conflict("too many copies already".into()));
             }
         };
-        std::fs::copy(&from, &target)?;
+        self.grow(meta.len())?;
+        if let Err(e) = std::fs::copy(&from, &target) {
+            let _ = std::fs::remove_file(&target);
+            self.shrink(meta.len());
+            return Err(e.into());
+        }
+        self.hand_over(&target);
         Ok(self.inside(&target))
     }
 
     pub fn delete_all(&self, root: &str, names: &[String]) -> Result<usize> {
+        self.writable()?;
         let mut done = 0;
         for name in names {
             plain_name(name)?;
             let path = self.real(&join(root, name))?;
+            let bytes = match self.room() {
+                Some(_) => crate::trash::size_of(&path),
+                None => 0,
+            };
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path)?,
                 Ok(_) => std::fs::remove_file(&path)?,
@@ -179,6 +191,7 @@ impl VolumeFiles {
                     )));
                 }
             }
+            self.shrink(bytes);
             done += 1;
         }
         Ok(done)
@@ -187,6 +200,7 @@ impl VolumeFiles {
     pub fn chmod(&self, root: &str, changes: &[Chmod]) -> Result<usize> {
         use std::os::unix::fs::PermissionsExt;
 
+        self.writable()?;
         let mut done = 0;
         for change in changes {
             let mode = u32::from_str_radix(change.mode.trim(), 8)

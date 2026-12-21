@@ -95,12 +95,15 @@ pub struct Pulled {
     pub verified: bool,
 }
 
-struct Partial(Option<PathBuf>);
+struct Partial(Option<PathBuf>, u64, Option<crate::quota::Room>);
 
 impl Drop for Partial {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
+            if let Some(room) = &self.2 {
+                room.give(self.1);
+            }
         }
     }
 }
@@ -224,6 +227,7 @@ pub async fn pull(
     if !allow_private && let Some(ip) = blocked_literal(&parsed) {
         return Err(Error::Invalid(format!("{ip} is a private address")));
     }
+    files.writable()?;
     let dir = files.real_dir(root)?;
     let response = client(allow_private)?
         .get(parsed.clone())
@@ -240,6 +244,11 @@ pub async fn pull(
         return Err(Error::Invalid(format!(
             "{url} is over the {max_bytes} byte limit"
         )));
+    }
+    if let Some(room) = files.room() {
+        let size = response.content_length().unwrap_or(0);
+        room.take(size)?;
+        room.give(size);
     }
     let header = response
         .headers()
@@ -264,7 +273,7 @@ pub async fn pull(
         .create_new(true)
         .open(&partial)
         .await?;
-    let mut cleanup = Partial(Some(partial.clone()));
+    let mut cleanup = Partial(Some(partial.clone()), 0, files.room().cloned());
     let mut check = Check::new(expected);
     let mut total = 0u64;
     let mut body = response.bytes_stream();
@@ -273,6 +282,8 @@ pub async fn pull(
         .map_err(|_| Error::Runtime("download stopped: the other side went quiet".into()))?
     {
         let chunk = chunk.map_err(|e| Error::Runtime(format!("download stopped: {e}")))?;
+        files.grow(chunk.len() as u64)?;
+        cleanup.1 += chunk.len() as u64;
         total += chunk.len() as u64;
         if total > max_bytes {
             return Err(Error::Invalid(format!(
@@ -284,8 +295,13 @@ pub async fn pull(
     }
     out.flush().await?;
     let verified = check.finish()?;
+    let replaced = std::fs::symlink_metadata(&target)
+        .map(|m| m.len())
+        .unwrap_or(0);
     tokio::fs::rename(&partial, &target).await?;
     cleanup.0 = None;
+    files.shrink(replaced);
+    files.hand_over(&target);
     Ok(Pulled {
         path: shown,
         bytes: total,
