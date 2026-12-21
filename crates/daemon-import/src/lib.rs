@@ -1,6 +1,7 @@
 pub mod enrich;
 pub mod history;
 pub mod importer;
+pub mod wings;
 
 pub use importer::{ImportOutcome, Importer};
 
