@@ -146,7 +146,7 @@ pub async fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::Protocol;
+    use crate::jobs::{Protocol, Seen, look};
     use crate::report::Reporter;
     use crate::sftp::{Desk, Server, host_key};
     use crate::sftp_users::{Change, Users};
@@ -257,6 +257,7 @@ mod tests {
             username: name.into(),
             password: Some(password.into()),
             private_key: None,
+            host_key: None,
             path: "/old".into(),
         }
     }
@@ -343,17 +344,32 @@ mod tests {
             Arc::new(Desk::default()),
             Arc::new(Reporter::default()),
         );
-        let config = Arc::new(crate::sftp::config(
-            host_key(&dir.path().join("key")).unwrap(),
-        ));
+        let key = host_key(&dir.path().join("key")).unwrap();
+        let fingerprint = key.fingerprint(Default::default()).to_string();
+        let config = Arc::new(crate::sftp::config(key));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut server = server;
             russh::server::Server::run_on_socket(&mut server, config, &listener).await
         });
-        let from = source(Protocol::Sftp, port, &name, "hunter2hunter2");
+        let mut from = source(Protocol::Sftp, port, &name, "hunter2hunter2");
         let (_dir, files) = volume();
+        let progress = Progress::default();
+        let asked = copy(&files, &from, "/", false, &progress, true).await;
+        assert!(asked.unwrap_err().to_string().contains("check the key"));
+        let Seen::Stranger(shown) = look(&from, true).await.unwrap() else {
+            panic!("a new host has to be shown first");
+        };
+        assert_eq!(shown.fingerprint, fingerprint);
+        assert_eq!(shown.kind, "ssh-ed25519");
+        from.host_key = Some("SHA256:something-else".into());
+        assert_eq!(look(&from, true).await.unwrap(), Seen::Stranger(shown));
+        let changed = copy(&files, &from, "/", false, &progress, true).await;
+        assert!(matches!(changed, Err(Error::Conflict(_))));
+        assert!(files.list("/").unwrap().is_empty());
+        from.host_key = Some(fingerprint);
+        assert!(matches!(look(&from, true).await.unwrap(), Seen::Files(_)));
         let copied = copy(&files, &from, "/", false, &Progress::default(), true)
             .await
             .unwrap();

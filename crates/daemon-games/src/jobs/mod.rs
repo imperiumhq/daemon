@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use self::ftp::Ftp;
-use self::ssh::Ssh;
+use self::ssh::{HostKey, Met, Ssh};
 use crate::api::{Api, Reply, Shared, volume};
 use crate::{Error, Result};
 
@@ -49,6 +49,8 @@ pub struct Source {
     pub password: Option<String>,
     #[serde(default)]
     pub private_key: Option<String>,
+    #[serde(default)]
+    pub host_key: Option<String>,
     #[serde(default)]
     pub path: String,
 }
@@ -200,6 +202,26 @@ impl Progress {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Files(Vec<Found>),
+    Stranger(HostKey),
+}
+
+async fn look(source: &Source, private: bool) -> Result<Seen> {
+    source.check()?;
+    let mut remote = match source.protocol {
+        Protocol::Sftp => match Ssh::meet(source, private).await? {
+            Met::Known(ssh) => Remote::Ssh(ssh),
+            Met::Unknown(key) => return Ok(Seen::Stranger(key)),
+        },
+        Protocol::Ftp | Protocol::Ftps => Remote::open(source, private).await?,
+    };
+    let mut files = remote.list(&source.folder()).await?;
+    files.truncate(SHOWN);
+    Ok(Seen::Files(files))
+}
+
 #[derive(Deserialize)]
 struct ListBody {
     source: Source,
@@ -211,16 +233,13 @@ async fn list(
     Json(body): Json<ListBody>,
 ) -> Reply<Json<Value>> {
     api.manager.get(uuid)?;
-    let source = body.source;
-    let looking = async {
-        let mut remote = Remote::open(&source, false).await?;
-        remote.list(&source.folder()).await
-    };
-    let mut files = tokio::time::timeout(LIST, looking)
+    let seen = tokio::time::timeout(LIST, look(&body.source, false))
         .await
         .map_err(|_| Error::Runtime("the other host takes too long to answer".into()))??;
-    files.truncate(SHOWN);
-    Ok(Json(json!({"files": files})))
+    Ok(Json(match seen {
+        Seen::Files(files) => json!({"files": files}),
+        Seen::Stranger(key) => json!({"files": [], "stranger": key}),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -238,6 +257,12 @@ async fn import(
     Json(body): Json<ImportBody>,
 ) -> Reply<(StatusCode, Json<Value>)> {
     body.source.check()?;
+    if body.source.protocol == Protocol::Sftp && body.source.host_key.is_none() {
+        return Err(Error::Invalid(format!(
+            "check the key of {} first",
+            body.source.host
+        )));
+    }
     let files = volume(&api, uuid)?;
     files.writable()?;
     if files.suspended() {
