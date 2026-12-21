@@ -114,11 +114,20 @@ fn probe(staged: &Path, version: &str, checks: &[Vec<String>]) -> Result<(), Upd
         ))
     };
     let run = |args: &[String]| {
-        std::process::Command::new(staged)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| refused(e.to_string()))
+        let mut tries = 0;
+        loop {
+            let done = std::process::Command::new(staged)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output();
+            match done {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 40 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other.map_err(|e| refused(e.to_string())),
+            }
+        }
     };
     let out = run(&["version".to_string()])?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -221,7 +230,7 @@ mod tests {
         let picky = b"#!/bin/sh\n[ \"$1\" = version ] && { echo 'imperiumd v1.1.0 (a)'; exit 0; }\necho 'games.toml: unknown field' >&2\nexit 1\n";
         let checks = [vec!["games".to_string(), "check".to_string()]];
         let e = super::swap(&binary, picky, "1.1.0", &checks, || Ok(())).unwrap_err();
-        assert!(e.to_string().contains("unknown field"));
+        assert!(e.to_string().contains("unknown field"), "{e}");
         assert_eq!(std::fs::read(&binary).unwrap(), b"old");
     }
 
