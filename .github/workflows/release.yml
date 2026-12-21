@@ -8,8 +8,7 @@
 #          IMPERIUM_DEPLOY_TOKEN (the panel's IMPERIUM_DEPLOY_TOKEN, to register releases).
 #          IMPERIUM_SENTRY_DSN (repository secret, not the release environment's:
 #          the build job bakes it in for error reports; unset means none).
-# Variables: IMPERIUM_RELEASE_PUBKEY (the matching public key, baked into the binary),
-#            IMPERIUM_PANEL_URL (e.g. https://imperiumpanel.com; skipped when unset).
+# Variables: IMPERIUM_PANEL_URL (e.g. https://imperiumpanel.com; skipped when unset).
 
 name: Release
 
@@ -66,7 +65,6 @@ jobs:
           IMPERIUM_COMMIT: ${{ github.sha }}
           IMPERIUM_CHANNEL: ${{ contains(github.ref_name, 'canary') && 'canary' || 'stable' }}
           IMPERIUM_TARGET: linux-${{ matrix.arch }}
-          IMPERIUM_RELEASE_PUBKEY: ${{ vars.IMPERIUM_RELEASE_PUBKEY }}
           IMPERIUM_SENTRY_DSN: ${{ secrets.IMPERIUM_SENTRY_DSN }}
       - name: Stage
         env:
@@ -100,6 +98,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Build the release tool and check the binaries
+        run: |
+          set -euo pipefail
+          cargo build --release -p imperium-release
+          target/release/imperium-release check dist/imperiumd-*
       - name: Sign and write manifests
         env:
           RELEASE_KEY: ${{ secrets.IMPERIUM_RELEASE_KEY }}
@@ -108,9 +111,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cargo build --release -p imperium-release
-          printf '%s' "$RELEASE_KEY" > release.key
-          chmod 600 release.key
+          trap 'rm -f "$GITHUB_WORKSPACE/release.key"' EXIT
+          (umask 077 && printf '%s' "$RELEASE_KEY" > release.key)
           cd dist
           sha256sum imperiumd-* > SHA256SUMS
           for arch in amd64 arm64; do
@@ -123,7 +125,6 @@ jobs:
               --notes-url "https://github.com/$REPOSITORY/releases/tag/$TAG" \
               > "manifest-$arch.json"
           done
-          rm -f ../release.key
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

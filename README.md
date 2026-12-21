@@ -250,10 +250,11 @@ make linux-check    # type-check for Linux from macOS via Docker
 make release        # static musl binaries in dist/ (needs cargo-zigbuild on macOS)
 ```
 
-Release builds stamp the version, commit, channel, and the release public
-key through environment variables (`IMPERIUM_VERSION`, `IMPERIUM_COMMIT`,
-`IMPERIUM_CHANNEL`, `IMPERIUM_RELEASE_PUBKEY`). A binary built without a
-public key cannot install updates, which is the safe failure. The default
+Release builds stamp the version, commit and channel through environment
+variables (`IMPERIUM_VERSION`, `IMPERIUM_COMMIT`, `IMPERIUM_CHANNEL`). The
+release keys a binary trusts are in the source, in
+`crates/daemon-selfupdate/src/keys.rs`, and nothing outside it can change
+them. The default
 panel (`IMPERIUM_PANEL_URL`) and the docs base (`IMPERIUM_DOCS_URL`) are
 build-time variables too; without a panel, `enrol` needs `--panel`.
 

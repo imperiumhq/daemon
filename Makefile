@@ -8,7 +8,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CHANNEL ?= dev
-PUBKEY  ?=
 
 PANEL_URL ?=
 DOCS_URL ?=
@@ -19,9 +18,6 @@ export IMPERIUM_VERSION=$(VERSION)
 export IMPERIUM_COMMIT=$(COMMIT)
 export IMPERIUM_CHANNEL=$(CHANNEL)
 # Only export what is set: an empty value would override the built-in default.
-ifneq ($(PUBKEY),)
-export IMPERIUM_RELEASE_PUBKEY=$(PUBKEY)
-endif
 ifneq ($(PANEL_URL),)
 export IMPERIUM_PANEL_URL=$(PANEL_URL)
 endif
