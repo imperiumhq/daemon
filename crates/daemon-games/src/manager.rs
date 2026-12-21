@@ -226,9 +226,14 @@ impl Manager {
         server.next_run();
         let store = self.store.clone();
         let uuid = server.uuid;
-        tokio::task::spawn_blocking(move || store.remove(uuid, true))
+        let removed = tokio::task::spawn_blocking(move || store.remove(uuid, true))
             .await
-            .map_err(|e| Error::Runtime(e.to_string()))??;
+            .map_err(|e| Error::Runtime(e.to_string()))
+            .flatten();
+        if let Err(e) = removed {
+            server.set_state(ServerState::Offline);
+            return Err(e);
+        }
         self.servers
             .write()
             .unwrap_or_else(|p| p.into_inner())
