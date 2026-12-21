@@ -21,6 +21,7 @@ pub struct Options {
     pub backups_kept: usize,
     pub version: String,
     pub sftp: Option<SocketAddr>,
+    pub node: crate::settings::Node,
     pub updates: Arc<crate::update::Updates>,
 }
 
@@ -39,8 +40,7 @@ pub async fn serve(
             "the API token must be at least 16 characters".into(),
         ));
     }
-    let runtime = Runtime::connect(&options.socket)?.negotiate().await?;
-    runtime.ping().await?;
+    let runtime = Runtime::with(&options.socket, options.node.clone());
     let store = Store::open(&options.data_dir)?;
     let activity = Arc::new(crate::activity::Activity::new(
         store.root().join("activity"),
@@ -68,6 +68,7 @@ pub async fn serve(
     let manager = Manager::new(store, runtime, None);
     let loaded = manager.load().await?;
     info!(servers = loaded, "game servers loaded");
+    manager.start_upkeep();
     let schedules = Arc::new(crate::schedule::Runner {
         schedules: Arc::new(crate::schedule::Schedules::new(schedules_dir)),
         manager: Arc::clone(&manager),

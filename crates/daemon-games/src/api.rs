@@ -125,7 +125,12 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/download/backup", get(crate::links::download_backup))
         .route(
             "/upload/file",
-            post(crate::links::upload).layer(DefaultBodyLimit::max(4 * 1024 * 1024 * 1024)),
+            post(crate::links::upload).layer(DefaultBodyLimit::max(
+                api.manager
+                    .node()
+                    .upload_limit_mb
+                    .saturating_mul(1024 * 1024),
+            )),
         )
         .route(
             "/api/transfers",
@@ -278,7 +283,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 async fn system(State(api): Shared) -> Json<Value> {
     let runtime = api.manager.runtime.ping().await.is_ok();
-    let mut features = vec!["backup-upload"];
+    let mut features = vec!["backup-upload", "limits", "suspend", "server-status"];
     if api.updates.supported() {
         features.push("self-update");
     }
@@ -323,8 +328,8 @@ struct EggRequest {
     server: FromEgg,
 }
 
-async fn parse_egg(Json(egg): Json<Value>) -> Reply<impl IntoResponse> {
-    Ok(Json(Egg::parse(&egg.to_string())?))
+async fn parse_egg(egg: String) -> Reply<impl IntoResponse> {
+    Ok(Json(Egg::parse(&egg)?))
 }
 
 async fn create_from_egg(
@@ -374,11 +379,8 @@ async fn power(
     Path(uuid): Path<Uuid>,
     Json(body): Json<PowerBody>,
 ) -> Reply<impl IntoResponse> {
-    api.manager.power(uuid, body.action).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"state": api.manager.get(uuid)?.state()})),
-    ))
+    let state = api.manager.power_soon(uuid, body.action).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"state": state}))))
 }
 
 #[derive(Deserialize)]
@@ -462,15 +464,7 @@ async fn abort_install(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Stat
 
 pub(crate) fn volume(api: &Api, uuid: Uuid) -> Reply<VolumeFiles> {
     let server = api.manager.get(uuid)?;
-    let root = api.manager.store.volume(uuid);
-    std::fs::create_dir_all(&root)?;
-    let root = std::fs::canonicalize(root)?;
-    let deny = server
-        .spec()
-        .egg
-        .map(|e| e.file_denylist)
-        .unwrap_or_default();
-    Ok(VolumeFiles::new(root).with_denylist(&deny))
+    api.manager.store.files(&server.spec())
 }
 
 #[derive(Deserialize)]
@@ -534,7 +528,8 @@ async fn write_file(
     Query(q): Query<FileQuery>,
     body: Bytes,
 ) -> Reply<StatusCode> {
-    volume(&api, uuid)?.write(&q.file, &body)?;
+    let files = volume(&api, uuid)?;
+    blocking(move || files.write(&q.file, &body)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -827,8 +822,15 @@ async fn list_trash(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Va
 
 async fn empty_trash(State(api): Shared, Path(uuid): Path<Uuid>) -> Reply<Json<Value>> {
     api.manager.get(uuid)?;
-    let trash = api.manager.store.trash(uuid);
-    let removed = blocking(move || trash.empty()).await?;
+    let room = api.manager.store.room(uuid);
+    let removed = blocking(move || {
+        let bytes = room.trash.bytes();
+        let removed = room.trash.empty()?;
+        room.gate.untrashed(bytes);
+        room.gate.give(bytes);
+        Ok(removed)
+    })
+    .await?;
     Ok(Json(json!({"removed": removed})))
 }
 
@@ -847,8 +849,20 @@ async fn delete_trash(
     Path((uuid, id)): Path<(Uuid, String)>,
 ) -> Reply<StatusCode> {
     api.manager.get(uuid)?;
-    let trash = api.manager.store.trash(uuid);
-    blocking(move || trash.delete(&id)).await?;
+    let room = api.manager.store.room(uuid);
+    blocking(move || {
+        let bytes = room
+            .trash
+            .list()
+            .iter()
+            .find(|t| t.id == id)
+            .map_or(0, |t| t.bytes);
+        room.trash.delete(&id)?;
+        room.gate.untrashed(bytes);
+        room.gate.give(bytes);
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1070,26 +1084,33 @@ async fn restore_backup(
     let truncate = body.truncate_directory;
     let volume = api.manager.store.volume(uuid);
     let backups = api.backups.clone();
+    let manager = Arc::clone(&api.manager);
     if let Some(source) = body.source {
         crate::upload::web(&source.url)?;
         let id =
             Uuid::parse_str(&id).map_err(|_| Error::Invalid(format!("bad backup id {id:?}")))?;
-        let work = async move {
+        let free = crate::quota::free(&volume).unwrap_or(u64::MAX);
+        if free < source.bytes.saturating_add(crate::quota::KEEP_FREE) {
+            return Err(Error::Full(
+                "this node's disk has no room for that backup".into(),
+            ));
+        }
+        let work = manager.restoring(uuid, async move {
             backups
                 .remote
                 .restore_from(&volume, id, &source, truncate)
                 .await?;
             Ok(json!({"id": id, "bytes": source.bytes, "sha256": source.sha256}))
-        };
+        })?;
         return now_or_later(&api, uuid, "restore", &mode, work).await;
     }
-    let work = async move {
+    let work = manager.restoring(uuid, async move {
         if backups.remote.find(uuid, &id).is_some() {
             let entry = backups.remote.restore(uuid, &volume, &id, truncate).await?;
             return Ok(json!(entry));
         }
         Ok(json!(backups.restore(uuid, volume, &id).await?))
-    };
+    })?;
     now_or_later(&api, uuid, "restore", &mode, work).await
 }
 
@@ -1261,13 +1282,6 @@ fn allowed(claims: &Option<crate::tokens::Claims>, permission: &str) -> bool {
     claims.as_ref().is_none_or(|c| c.can(permission))
 }
 
-fn visible(claims: &Option<crate::tokens::Claims>, event: &Event) -> bool {
-    match event {
-        Event::Install(_) => allowed(claims, "admin.websocket.install"),
-        _ => true,
-    }
-}
-
 #[derive(Deserialize)]
 struct Inbound {
     event: String,
@@ -1285,6 +1299,10 @@ pub fn outbound(event: &Event) -> Value {
             "args": [serde_json::to_string(stats).unwrap_or_default()],
         }),
         Event::Daemon(line) => json!({"event": "daemon message", "args": [line]}),
+        Event::Condition(condition) => json!({
+            "event": "server status",
+            "args": [serde_json::to_string(condition).unwrap_or_default()],
+        }),
     }
 }
 
@@ -1306,14 +1324,17 @@ async fn console_socket(
     };
     let mut events = server.console.subscribe();
     let mut signals = api.ws.subscribe();
-    if !send(&mut socket, outbound(&Event::Status(server.state()))).await {
-        return;
+    let condition = Event::Condition(Box::new(server.condition()));
+    for first in [Event::Status(server.state()), condition] {
+        if !send(&mut socket, outbound(&first)).await {
+            return;
+        }
     }
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
-                    if visible(&claims, &event) && !send(&mut socket, outbound(&event)).await {
+                    if !send(&mut socket, outbound(&event)).await {
                         return;
                     }
                 }
@@ -1351,10 +1372,11 @@ async fn console_socket(
                 let Ok(inbound) = serde_json::from_str::<Inbound>(text.as_str()) else {
                     continue;
                 };
-                if let Some(reply) = handle(&api, uuid, inbound, &claims).await
-                    && !send(&mut socket, reply).await {
+                for reply in handle(&api, uuid, inbound, &claims).await {
+                    if !send(&mut socket, reply).await {
                         return;
                     }
+                }
             }
         }
     }
@@ -1365,9 +1387,11 @@ async fn handle(
     uuid: Uuid,
     inbound: Inbound,
     claims: &Option<crate::tokens::Claims>,
-) -> Option<Value> {
-    let server = api.manager.get(uuid).ok()?;
-    let denied = || Some(json!({"event": "daemon error", "args": ["permission denied"]}));
+) -> Vec<Value> {
+    let Ok(server) = api.manager.get(uuid) else {
+        return Vec::new();
+    };
+    let denied = || vec![json!({"event": "daemon error", "args": ["permission denied"]})];
     let result = match inbound.event.as_str() {
         "send command" if !allowed(claims, "control.console") => return denied(),
         "send command" => match inbound.args.first() {
@@ -1388,31 +1412,26 @@ async fn handle(
                 return denied();
             }
             match action {
-                Some(action) => {
-                    let manager = Arc::clone(&api.manager);
-                    let target = Arc::clone(&server);
-                    tokio::spawn(async move {
-                        if let Err(e) = manager.power(uuid, action).await {
-                            target.console.emit(Event::Daemon(e.to_string()));
-                        }
-                    });
-                    Ok(())
-                }
+                Some(action) => api.manager.power_soon(uuid, action).await.map(|_| ()),
                 None => Err(Error::Invalid("unknown power action".into())),
             }
         }
         "send logs" => {
-            for line in server.console.history(100) {
-                server.console.emit(Event::Console(line));
-            }
-            return None;
+            return server
+                .console
+                .history(100)
+                .into_iter()
+                .map(|line| outbound(&Event::Console(line)))
+                .collect();
         }
-        "send stats" => return Some(outbound(&Event::Stats(server.stats()))),
-        _ => return None,
+        "send stats" => return vec![outbound(&Event::Stats(server.stats()))],
+        _ => return Vec::new(),
     };
     result
         .err()
         .map(|e| json!({"event": "daemon error", "args": [e.to_string()]}))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1436,6 +1455,15 @@ mod tests {
         assert_eq!(
             outbound(&Event::Status(ServerState::Crashed)),
             json!({"event": "status", "args": ["crashed"]})
+        );
+        let condition = outbound(&Event::Condition(Box::new(crate::server::Condition {
+            status: crate::model::Status::Suspended,
+            status_detail: None,
+            work: None,
+        })));
+        assert_eq!(
+            condition,
+            json!({"event": "server status", "args": ["{\"status\":\"suspended\"}"]})
         );
         let stats = outbound(&Event::Stats(Default::default()));
         let inner: Value = serde_json::from_str(stats["args"][0].as_str().unwrap()).unwrap();

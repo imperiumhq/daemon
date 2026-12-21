@@ -74,6 +74,7 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
         backups_kept: settings.backups_kept(),
         version: BuildInfo::current().version.to_string(),
         sftp: settings.sftp_listen,
+        node: settings.node(),
         updates,
     };
 

@@ -206,6 +206,7 @@ async fn send(
     delete_after: bool,
 ) -> Result<()> {
     let server = api.manager.get(uuid)?;
+    let _held = api.manager.hold(uuid, crate::server::Hold::Moving)?;
     if server.state().is_up() {
         api.manager.power(uuid, PowerAction::Stop).await?;
     }
