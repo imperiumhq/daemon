@@ -8,6 +8,7 @@ pub struct Limits {
     pub cooldown: Duration,
     pub sessions_per_user: usize,
     pub connections: usize,
+    pub offers: u32,
 }
 
 impl Default for Limits {
@@ -17,6 +18,7 @@ impl Default for Limits {
             cooldown: Duration::from_secs(60),
             sessions_per_user: 6,
             connections: 256,
+            offers: 120,
         }
     }
 }
@@ -24,6 +26,7 @@ impl Default for Limits {
 #[derive(Default)]
 struct State {
     failures: HashMap<IpAddr, (u32, Instant)>,
+    offers: HashMap<IpAddr, (u32, Instant)>,
     sessions: HashMap<String, usize>,
     connections: usize,
 }
@@ -81,6 +84,20 @@ impl Limiter {
         entry.1 = Instant::now();
     }
 
+    pub fn may_offer(&self, ip: Option<IpAddr>) -> bool {
+        let Some(ip) = ip else {
+            return true;
+        };
+        let cooldown = self.limits.cooldown;
+        let mut state = self.state();
+        state
+            .offers
+            .retain(|_, (_, since)| since.elapsed() < cooldown);
+        let entry = state.offers.entry(ip).or_insert((0, Instant::now()));
+        entry.0 += 1;
+        entry.0 <= self.limits.offers
+    }
+
     pub fn session(self: &Arc<Self>, ip: Option<IpAddr>, user: &str) -> Option<Session> {
         let mut state = self.state();
         let open = state.sessions.entry(user.to_string()).or_insert(0);
@@ -132,33 +149,52 @@ impl Drop for Link {
 mod tests {
     use super::*;
 
-    fn limiter() -> Arc<Limiter> {
+    fn limiter(cooldown: Duration) -> Arc<Limiter> {
         Limiter::new(Limits {
             failures: 3,
-            cooldown: Duration::from_millis(200),
+            cooldown,
             sessions_per_user: 2,
             connections: 2,
+            offers: 2,
         })
     }
 
+    const LONG: Duration = Duration::from_secs(3600);
+
     #[test]
     fn too_many_failures_block_an_address_for_a_while() {
-        let limiter = limiter();
         let ip = Some("203.0.113.9".parse().unwrap());
         let other = Some("203.0.113.10".parse().unwrap());
+        let strict = limiter(LONG);
         for _ in 0..3 {
-            assert!(!limiter.blocked(ip));
-            limiter.failed(ip);
+            assert!(!strict.blocked(ip));
+            strict.failed(ip);
         }
-        assert!(limiter.blocked(ip));
-        assert!(!limiter.blocked(other));
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(!limiter.blocked(ip));
+        assert!(strict.blocked(ip));
+        assert!(!strict.blocked(other));
+        let short = limiter(Duration::ZERO);
+        for _ in 0..4 {
+            short.failed(ip);
+        }
+        assert!(!short.blocked(ip));
+    }
+
+    #[test]
+    fn keys_can_only_be_offered_so_often() {
+        let ip = Some("203.0.113.9".parse().unwrap());
+        let strict = limiter(LONG);
+        assert!(strict.may_offer(ip));
+        assert!(strict.may_offer(ip));
+        assert!(!strict.may_offer(ip));
+        assert!(strict.may_offer(Some("203.0.113.10".parse().unwrap())));
+        assert!(!strict.blocked(ip));
+        let short = limiter(Duration::ZERO);
+        assert!((0..5).all(|_| short.may_offer(ip)));
     }
 
     #[test]
     fn logging_in_clears_failures() {
-        let limiter = limiter();
+        let limiter = limiter(LONG);
         let ip = Some("203.0.113.9".parse().unwrap());
         limiter.failed(ip);
         limiter.failed(ip);
@@ -169,7 +205,7 @@ mod tests {
 
     #[test]
     fn sessions_and_connections_are_capped_and_given_back() {
-        let limiter = limiter();
+        let limiter = limiter(LONG);
         let a = limiter.session(None, "steve").unwrap();
         let _b = limiter.session(None, "steve").unwrap();
         assert!(limiter.session(None, "steve").is_none());
