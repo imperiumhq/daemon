@@ -982,6 +982,7 @@ dependencies = [
  "md5",
  "nix 0.29.0",
  "rand 0.8.8",
+ "rcgen",
  "regex",
  "reqwest",
  "russh",

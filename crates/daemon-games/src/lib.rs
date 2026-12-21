@@ -35,6 +35,7 @@ pub mod runtime;
 pub mod s3;
 pub mod schedule;
 pub mod search;
+pub mod secure;
 pub mod serve;
 pub mod server;
 pub mod settings;
