@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::sessions::{Question, Rights, Sessions};
@@ -128,7 +128,14 @@ impl Asker {
             let body = Question::body(part);
             let answered = match self.panel.post(CHECK, &body, PATIENCE).await {
                 Ok(reply) if reply.ok() => {
-                    question.answered(part, &reply.body, std::time::Instant::now())
+                    let now = std::time::Instant::now();
+                    sessions.panel_checks(true, now);
+                    question.answered(part, &reply.body, now)
+                }
+                Ok(reply) if reply.status == 404 => {
+                    debug!("the panel is too old to check SFTP sessions");
+                    sessions.panel_checks(false, std::time::Instant::now());
+                    return;
                 }
                 _ => false,
             };
@@ -221,6 +228,38 @@ mod tests {
         ));
         panel.answer(503);
         assert_eq!(asker.login("a.b", None, proof).await, Answer::NotNow);
+    }
+
+    #[tokio::test]
+    async fn a_panel_without_checks_does_not_end_a_session() {
+        use crate::sftp::sessions::{Entrance, Rights, SILENCE};
+        use std::time::Instant;
+
+        let panel = FakePanel::start().await;
+        panel.answer_at(CHECK, 404);
+        let asker = Asker::new(Arc::new(panel.client()));
+        let sessions = Arc::new(Sessions::default());
+        let start = Instant::now();
+        let entrance = Entrance {
+            name: "lucky.a1b2".into(),
+            server: Uuid::from_u128(10),
+            user: Some(Uuid::from_u128(1)),
+            ip: None,
+            rights: Rights::ALL,
+            recheck: Some(Duration::from_secs(60)),
+            local: None,
+        };
+        let seat = sessions.enter(sessions.ticket(), entrance, start).unwrap();
+        asker.check(&sessions).await;
+        assert_eq!(sessions.close_silent(start + SILENCE), 0);
+        assert!(!seat.guest.is_closed());
+        panel.answer_at(CHECK, 503);
+        asker.check(&sessions).await;
+        assert_eq!(sessions.close_silent(start + SILENCE), 0);
+        panel.answer_at(CHECK, 200);
+        panel.reply(CHECK, json!({"nothing": 1}));
+        asker.check(&sessions).await;
+        assert_eq!(sessions.close_silent(start + SILENCE), 1);
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ use uuid::Uuid;
 use crate::sftp_users::User;
 
 pub const SILENCE: Duration = Duration::from_secs(300);
+pub const WITHOUT_CHECKS: Duration = Duration::from_secs(60 * 60);
+const ASK_AN_OLD_PANEL_EVERY: Duration = Duration::from_secs(60);
 const REMEMBERED: usize = 1000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -179,6 +181,7 @@ pub struct Sessions {
     all: Mutex<HashMap<u64, Arc<Guest>>>,
     past: Mutex<Past>,
     next: AtomicU64,
+    no_checks: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +259,15 @@ impl Sessions {
         closed
     }
 
+    pub fn panel_checks(&self, able: bool, now: Instant) {
+        *lock(&self.no_checks) = (!able).then_some(now);
+    }
+
     pub fn due(&self, now: Instant) -> bool {
+        let told = *lock(&self.no_checks);
+        if told.is_some_and(|at| now.saturating_duration_since(at) < ASK_AN_OLD_PANEL_EVERY) {
+            return false;
+        }
         self.guests().iter().any(|guest| {
             !guest.is_closed()
                 && guest
@@ -280,11 +291,15 @@ impl Sessions {
     }
 
     pub fn close_silent(&self, now: Instant) -> usize {
+        let longest = match *lock(&self.no_checks) {
+            Some(_) => WITHOUT_CHECKS,
+            None => SILENCE,
+        };
         let mut closed = 0;
         for guest in self.guests() {
             if guest.pair().is_some()
                 && !guest.is_closed()
-                && now.saturating_duration_since(guest.heard()) >= SILENCE
+                && now.saturating_duration_since(guest.heard()) >= longest
             {
                 guest.close();
                 closed += 1;
@@ -471,6 +486,26 @@ mod tests {
         assert_eq!(sessions.close_silent(start + SILENCE), 1);
         assert!(panel.guest.is_closed());
         assert!(!own.guest.is_closed());
+    }
+
+    #[test]
+    fn a_panel_that_can_not_check_keeps_sessions_for_an_hour() {
+        let sessions = Arc::new(Sessions::default());
+        let start = Instant::now();
+        let seat = enter(&sessions, 1, 10, start);
+        let asked = start + EVERY;
+        assert!(sessions.due(asked));
+        sessions.panel_checks(false, asked);
+        assert!(!sessions.due(asked + Duration::from_secs(30)));
+        assert!(sessions.due(asked + EVERY));
+        assert_eq!(sessions.close_silent(start + SILENCE * 2), 0);
+        assert_eq!(sessions.close_silent(start + WITHOUT_CHECKS), 1);
+        assert!(seat.guest.is_closed());
+
+        let seat = enter(&sessions, 1, 10, start);
+        sessions.panel_checks(true, asked);
+        assert_eq!(sessions.close_silent(start + SILENCE), 1);
+        assert!(seat.guest.is_closed());
     }
 
     #[test]
