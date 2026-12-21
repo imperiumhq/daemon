@@ -19,6 +19,8 @@ pub struct Entry {
     pub place: Place,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_up: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +61,17 @@ impl Journal {
         if let Some(entry) = self.servers.get_mut(&uuid) {
             entry.place = place;
             entry.note = note;
+            entry.was_up = false;
         }
+    }
+
+    pub fn moving(&mut self, uuid: Uuid, up: bool) -> bool {
+        self.servers.get_mut(&uuid).is_some_and(|entry| {
+            entry.was_up = up || (entry.place == Place::Moving && entry.was_up);
+            entry.place = Place::Moving;
+            entry.note = None;
+            entry.was_up
+        })
     }
 
     pub fn left(&self) -> usize {
@@ -94,10 +106,18 @@ mod tests {
                     name: "a".into(),
                     place: Place::Wings,
                     note: None,
+                    was_up: false,
                 },
             )]),
         };
         assert_eq!(j.left(), 1);
+        assert!(!j.moving(uuid, false));
+        assert!(j.moving(uuid, true));
+        j.save(dir.path()).unwrap();
+        let mut again = Journal::read(dir.path()).unwrap().unwrap();
+        assert!(again.moving(uuid, false));
+        again.set(uuid, Place::Failed, None);
+        assert!(!again.moving(uuid, false));
         j.set(uuid, Place::Imperium, None);
         j.save(dir.path()).unwrap();
         let back = Journal::read(dir.path()).unwrap().unwrap();

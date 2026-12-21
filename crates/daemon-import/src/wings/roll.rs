@@ -36,7 +36,7 @@ pub enum Outcome {
     Kept(String),
 }
 
-async fn wait_down(side: &impl Side, uuid: Uuid) -> bool {
+pub async fn wait_down(side: &impl Side, uuid: Uuid) -> bool {
     let end = tokio::time::Instant::now() + STOP_WAIT;
     while tokio::time::Instant::now() < end {
         if matches!(
@@ -69,7 +69,7 @@ async fn wait_up(side: &impl Side, uuid: Uuid) -> Result<(), String> {
     }
 }
 
-pub async fn hand_over(from: &impl Side, to: &impl Side, uuid: Uuid) -> Outcome {
+pub async fn hand_over(from: &impl Side, to: &impl Side, uuid: Uuid, was_up: bool) -> Outcome {
     let was = match from.status(uuid).await {
         Ok(Status::Busy) => {
             return Outcome::Kept("it is installing, moving or restoring a backup".into());
@@ -91,7 +91,10 @@ pub async fn hand_over(from: &impl Side, to: &impl Side, uuid: Uuid) -> Outcome 
         }
     }
     if !matches!(was, Status::Running | Status::Starting) {
-        return Outcome::Moved;
+        let there = to.status(uuid).await.is_ok_and(|status| status.up());
+        if was.up() || !was_up || there {
+            return Outcome::Moved;
+        }
     }
     let started = match to.start(uuid).await {
         Ok(()) => wait_up(to, uuid).await,
@@ -165,7 +168,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_running_server_stops_there_and_starts_here() {
         let (wings, ours) = (Fake::new(Status::Running), Fake::new(Status::Offline));
-        assert_eq!(hand_over(&wings, &ours, ID).await, Outcome::Moved);
+        assert_eq!(hand_over(&wings, &ours, ID, false).await, Outcome::Moved);
         assert_eq!(wings.log(), ["stop"]);
         assert_eq!(ours.log(), ["start"]);
     }
@@ -173,9 +176,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stopped_server_stays_stopped() {
         let (wings, ours) = (Fake::new(Status::Offline), Fake::new(Status::Offline));
-        assert_eq!(hand_over(&wings, &ours, ID).await, Outcome::Moved);
+        assert_eq!(hand_over(&wings, &ours, ID, false).await, Outcome::Moved);
         assert!(wings.log().is_empty());
         assert!(ours.log().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_that_was_cut_off_is_finished() {
+        let (wings, ours) = (Fake::new(Status::Offline), Fake::new(Status::Offline));
+        assert_eq!(hand_over(&wings, &ours, ID, true).await, Outcome::Moved);
+        assert_eq!(ours.log(), ["start"]);
+        assert_eq!(hand_over(&wings, &ours, ID, true).await, Outcome::Moved);
+        assert_eq!(ours.log(), ["start"]);
+        assert!(wings.log().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -184,7 +197,7 @@ mod tests {
         wings.stops = false;
         let ours = Fake::new(Status::Offline);
         assert!(matches!(
-            hand_over(&wings, &ours, ID).await,
+            hand_over(&wings, &ours, ID, false).await,
             Outcome::Kept(_)
         ));
         assert!(ours.log().is_empty());
@@ -195,7 +208,7 @@ mod tests {
         let wings = Fake::new(Status::Running);
         let mut ours = Fake::new(Status::Offline);
         ours.starts = Status::Crashed;
-        let Outcome::Kept(why) = hand_over(&wings, &ours, ID).await else {
+        let Outcome::Kept(why) = hand_over(&wings, &ours, ID, false).await else {
             panic!("it moved");
         };
         assert!(why.contains("crashed"));
@@ -207,7 +220,7 @@ mod tests {
     async fn a_busy_server_is_left_alone() {
         let (wings, ours) = (Fake::new(Status::Busy), Fake::new(Status::Offline));
         assert!(matches!(
-            hand_over(&wings, &ours, ID).await,
+            hand_over(&wings, &ours, ID, false).await,
             Outcome::Kept(_)
         ));
         assert!(wings.log().is_empty());

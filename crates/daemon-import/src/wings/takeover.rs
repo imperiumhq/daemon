@@ -465,6 +465,7 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
                 name: spec.name.clone(),
                 place: Place::Wings,
                 note: None,
+                was_up: false,
             },
         );
     }
@@ -534,13 +535,14 @@ pub async fn takeover(paths: &Paths, options: &Options) -> anyhow::Result<()> {
     order.sort_by_key(|s| !status.get(&s.uuid).copied().unwrap_or(false));
     let total = order.len();
     for (i, spec) in order.into_iter().enumerate() {
-        journal.set(spec.uuid, Place::Moving, None);
+        let up = status.get(&spec.uuid).copied().unwrap_or(false);
+        let was_up = journal.moving(spec.uuid, up);
         journal.save(&paths.state_dir)?;
         report(&r.panel, own_voice(paths), "moving", &journal, None).await;
         let outcome = match here.know(spec).await {
             Err(e) => Outcome::Kept(e.to_string()),
             Ok(()) if status.contains_key(&spec.uuid) => {
-                hand_over(&r.wings, &here, spec.uuid).await
+                hand_over(&r.wings, &here, spec.uuid, was_up).await
             }
             Ok(()) => Outcome::Moved,
         };
@@ -653,7 +655,9 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
         {
             continue;
         }
-        match hand_over(&here, &wings, *id).await {
+        let was_up = journal.moving(*id, up_here(&here, *id).await);
+        journal.save(&paths.state_dir)?;
+        match hand_over(&here, &wings, *id, was_up).await {
             Outcome::Moved => {
                 forget(&here, &data, *id).await?;
                 println!("  {} is back on Wings", entry.name);
@@ -673,8 +677,22 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
         report(&panel, own_voice(paths), "failed", &journal, Some(&why)).await;
         anyhow::bail!("{why}");
     }
+    let mut running = Vec::new();
     for id in &new {
         super::roll::Side::stop(&here, *id).await.ok();
+    }
+    for id in &new {
+        if up_here(&here, *id).await && !super::roll::wait_down(&here, *id).await {
+            running.push(id.to_string());
+        }
+    }
+    if !running.is_empty() {
+        let why = format!(
+            "these servers did not stop within 3 minutes: {}. Stop them, then run the command again.",
+            running.join(", ")
+        );
+        report(&panel, own_voice(paths), "failed", &journal, Some(&why)).await;
+        anyhow::bail!("{why}");
     }
     systemctl(&["disable", "--now", UNIT])?;
     let own = own_voice(paths);
