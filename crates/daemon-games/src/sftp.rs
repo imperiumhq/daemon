@@ -3,7 +3,7 @@ pub mod sessions;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,6 +13,7 @@ use axum::extract::State;
 use axum::http::StatusCode as HttpCode;
 use axum::routing::post;
 use axum::{Json, Router};
+use nix::fcntl::OFlag;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
@@ -31,6 +32,7 @@ use crate::files::VolumeFiles;
 use crate::report::{Event, Reporter};
 use crate::sftp_users::{User, Users};
 use crate::store::Store;
+use crate::within::{self, Last, Spot};
 
 const SWEEP: Duration = Duration::from_secs(1);
 const LOOK_AT_FILES_EVERY: u32 = 5;
@@ -562,6 +564,22 @@ fn attrs(meta: &std::fs::Metadata) -> FileAttributes {
     attrs
 }
 
+fn from_here(link: &Path, target: &Path) -> PathBuf {
+    let here: Vec<_> = link
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .collect();
+    let there: Vec<_> = target.components().collect();
+    let same = here.iter().zip(&there).take_while(|(a, b)| a == b).count();
+    let mut out: PathBuf = here[same..].iter().map(|_| "..").collect();
+    out.extend(&there[same..]);
+    match out.as_os_str().is_empty() {
+        true => ".".into(),
+        false => out,
+    }
+}
+
 impl Sftp {
     pub fn new(root: PathBuf, rights: Rights, server: Uuid) -> Self {
         Sftp {
@@ -641,22 +659,37 @@ impl Sftp {
         Ok(())
     }
 
-    fn resolve(&self, path: &str) -> Result<PathBuf, StatusCode> {
-        let path = clean(path);
-        if path == "/" {
-            return Ok(self.files.root().to_path_buf());
+    fn find(&self, path: &str, last: Last) -> Result<PathBuf, StatusCode> {
+        let path = self
+            .files
+            .path(&clean(path))
+            .map_err(|_| StatusCode::NoSuchFile)?;
+        let root = self.files.root();
+        let asked = path.strip_prefix(root).unwrap_or(Path::new(""));
+        let inside = within::resolve(root, asked, last).map_err(|e| io_code(&e))?;
+        let real = match inside.as_os_str().is_empty() {
+            true => root.to_path_buf(),
+            false => root.join(inside),
+        };
+        match self.files.denied(&real) {
+            true => Err(StatusCode::NoSuchFile),
+            false => Ok(real),
         }
-        let real = self.files.real(&path).map_err(|_| StatusCode::NoSuchFile)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&real)
-            && meta.file_type().is_symlink()
-        {
-            let target = std::fs::canonicalize(&real).map_err(|_| StatusCode::NoSuchFile)?;
-            if !target.starts_with(self.files.root()) {
-                return Err(StatusCode::PermissionDenied);
-            }
-            return Ok(target);
-        }
-        Ok(real)
+    }
+
+    fn spot(&self, path: &str, last: Last) -> Result<(PathBuf, Spot), StatusCode> {
+        let real = self.find(path, last)?;
+        let spot = self.files.at(&real).map_err(|e| io_code(&e))?;
+        Ok((real, spot))
+    }
+
+    fn about(&self, path: &str, last: Last) -> Result<FileAttributes, StatusCode> {
+        let real = self.find(path, last)?;
+        let meta = match real == self.files.root() {
+            true => self.files.folder(&real).and_then(|dir| within::about(&dir)),
+            false => self.files.at(&real).and_then(|spot| spot.about()),
+        };
+        Ok(attrs(&meta.map_err(|e| io_code(&e))?))
     }
 
     fn changeable(&self) -> Result<(), StatusCode> {
@@ -676,13 +709,17 @@ impl Sftp {
 
     fn listing(&self, dir: &Path) -> Result<Vec<File>, StatusCode> {
         let mut out = vec![];
-        if let Ok(meta) = std::fs::metadata(dir) {
+        let dir = self.files.folder(dir).map_err(|e| io_code(&e))?;
+        if let Ok(meta) = within::about(&dir) {
             out.push(File::new(".", attrs(&meta)));
         }
-        let entries = std::fs::read_dir(dir).map_err(|e| io_code(&e))?;
-        for entry in entries.filter_map(|e| e.ok()) {
-            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
-                out.push(File::new(entry.file_name().to_string_lossy(), attrs(&meta)));
+        for name in dir.names().map_err(|e| io_code(&e))? {
+            let spot = Spot {
+                dir: dir.try_clone().map_err(|e| io_code(&e))?,
+                name,
+            };
+            if let Ok(meta) = spot.about() {
+                out.push(File::new(spot.name.to_string_lossy(), attrs(&meta)));
             }
         }
         Ok(out)
@@ -720,33 +757,28 @@ impl russh_sftp::server::Handler for Sftp {
         if !writing || flags.contains(OpenFlags::READ) {
             self.readable()?;
         }
-        let path = match self.resolve(&filename) {
-            Ok(path) => path,
-            Err(StatusCode::NoSuchFile) if flags.contains(OpenFlags::CREATE) => self
-                .files
-                .real_new(&clean(&filename))
-                .map_err(|_| StatusCode::NoSuchFile)?,
-            Err(e) => return Err(e),
+        let (path, spot) = self.spot(&filename, Last::Follow)?;
+        let mut how = match (
+            flags.contains(OpenFlags::READ) || !writing,
+            flags.intersects(OpenFlags::WRITE | OpenFlags::APPEND),
+        ) {
+            (true, true) => OFlag::O_RDWR,
+            (false, true) => OFlag::O_WRONLY,
+            (true, false) if !flags.contains(OpenFlags::TRUNCATE) => OFlag::O_RDONLY,
+            _ => return Err(StatusCode::Failure),
         };
-        if path == self.files.root() || path.is_dir() {
-            return Err(StatusCode::Failure);
+        for (flag, means) in [
+            (OpenFlags::APPEND, OFlag::O_APPEND),
+            (OpenFlags::TRUNCATE, OFlag::O_TRUNC),
+            (OpenFlags::CREATE, OFlag::O_CREAT),
+        ] {
+            how.set(means, flags.contains(flag));
         }
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .read(flags.contains(OpenFlags::READ) || !writing)
-            .write(flags.intersects(OpenFlags::WRITE | OpenFlags::APPEND))
-            .append(flags.contains(OpenFlags::APPEND))
-            .truncate(flags.contains(OpenFlags::TRUNCATE))
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
-        if flags.contains(OpenFlags::CREATE) {
-            if flags.contains(OpenFlags::EXCLUDE) {
-                options.create_new(true);
-            } else {
-                options.create(true);
-            }
+        if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE) {
+            how |= OFlag::O_EXCL;
         }
-        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let file = options.open(&path).map_err(|e| io_code(&e))?;
+        let before = spot.bytes();
+        let file = spot.open(how, 0o644).map_err(|e| io_code(&e))?;
         if flags.contains(OpenFlags::TRUNCATE) {
             self.files.shrink(before);
         }
@@ -805,29 +837,14 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         self.visible()?;
-        let clean_path = clean(&path);
-        let real = if clean_path == "/" {
-            self.files.root().to_path_buf()
-        } else {
-            self.files
-                .real(&clean_path)
-                .map_err(|_| StatusCode::NoSuchFile)?
-        };
-        let meta = std::fs::symlink_metadata(real).map_err(|e| io_code(&e))?;
-        Ok(Attrs {
-            id,
-            attrs: attrs(&meta),
-        })
+        let attrs = self.about(&path, Last::Keep)?;
+        Ok(Attrs { id, attrs })
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         self.visible()?;
-        let real = self.resolve(&path)?;
-        let meta = std::fs::metadata(real).map_err(|e| io_code(&e))?;
-        Ok(Attrs {
-            id,
-            attrs: attrs(&meta),
-        })
+        let attrs = self.about(&path, Last::Follow)?;
+        Ok(Attrs { id, attrs })
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
@@ -849,16 +866,22 @@ impl russh_sftp::server::Handler for Sftp {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.writable()?;
-        let real = self.resolve(&path)?;
+        let real = self.find(&path, Last::Follow)?;
+        if real == self.files.root() {
+            if let Some(mode) = attrs.permissions {
+                self.files
+                    .folder(&real)
+                    .and_then(|dir| dir.set_mode(mode & 0o777))
+                    .map_err(|e| io_code(&e))?;
+            }
+            return Ok(status(id, StatusCode::Ok));
+        }
+        let spot = self.files.at(&real).map_err(|e| io_code(&e))?;
         if let Some(mode) = attrs.permissions {
-            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode & 0o777))
-                .map_err(|e| io_code(&e))?;
+            spot.chmod(mode & 0o777).map_err(|e| io_code(&e))?;
         }
         if let Some(size) = attrs.size {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&real)
-                .map_err(|e| io_code(&e))?;
+            let file = spot.open(OFlag::O_WRONLY, 0).map_err(|e| io_code(&e))?;
             self.resize(&file, size)?;
         }
         Ok(status(id, StatusCode::Ok))
@@ -886,11 +909,8 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.readable()?;
-        let real = self.resolve(&path)?;
-        if !real.is_dir() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        let listing = self.listing(&real)?;
+        let real = self.find(&path, Last::Follow)?;
+        let listing = self.listing(&real).map_err(|_| StatusCode::NoSuchFile)?;
         let handle = self.handle(Open::Dir(listing.into_iter()));
         Ok(Handle { id, handle })
     }
@@ -909,16 +929,13 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         self.deletable()?;
-        let real = self
-            .files
-            .real(&clean(&filename))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        let meta = std::fs::symlink_metadata(&real).map_err(|e| io_code(&e))?;
-        if meta.is_dir() {
+        let (_, spot) = self.spot(&filename, Last::Keep)?;
+        let stat = spot.stat().map_err(|e| io_code(&e))?;
+        if stat.is_dir() {
             return Err(StatusCode::Failure);
         }
-        std::fs::remove_file(real).map_err(|e| io_code(&e))?;
-        self.files.shrink(meta.len());
+        spot.remove_file().map_err(|e| io_code(&e))?;
+        self.files.shrink(stat.size);
         self.note("sftp.delete", clean(&filename), json!({}));
         Ok(status(id, StatusCode::Ok))
     }
@@ -930,11 +947,8 @@ impl russh_sftp::server::Handler for Sftp {
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.writable()?;
-        let real = self
-            .files
-            .real(&clean(&path))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        std::fs::create_dir(&real).map_err(|e| io_code(&e))?;
+        let (real, spot) = self.spot(&path, Last::Keep)?;
+        spot.make_dir(0o755).map_err(|e| io_code(&e))?;
         self.files.hand_over(&real);
         self.note("sftp.mkdir", clean(&path), json!({}));
         Ok(status(id, StatusCode::Ok))
@@ -946,11 +960,8 @@ impl russh_sftp::server::Handler for Sftp {
         if clean_path == "/" {
             return Err(StatusCode::PermissionDenied);
         }
-        let real = self
-            .files
-            .real(&clean_path)
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        std::fs::remove_dir(real).map_err(|e| io_code(&e))?;
+        let (_, spot) = self.spot(&clean_path, Last::Keep)?;
+        spot.remove_dir().map_err(|e| io_code(&e))?;
         self.note("sftp.delete", clean_path, json!({}));
         Ok(status(id, StatusCode::Ok))
     }
@@ -964,34 +975,31 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, Self::Error> {
         self.writable()?;
-        let source = self
-            .files
-            .real(&clean(&from))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        let target = self
-            .files
-            .real(&clean(&to))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        if std::fs::symlink_metadata(&target).is_ok() {
+        let (_, source) = self.spot(&from, Last::Keep)?;
+        let (_, target) = self.spot(&to, Last::Keep)?;
+        if target.exists() {
             return Err(StatusCode::Failure);
         }
-        std::fs::rename(source, target).map_err(|e| io_code(&e))?;
+        source.rename(&target).map_err(|e| io_code(&e))?;
         self.note("sftp.rename", clean(&from), json!({"to": clean(&to)}));
         Ok(status(id, StatusCode::Ok))
     }
 
     async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
         self.visible()?;
-        let real = self
-            .files
-            .real(&clean(&path))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        let target = std::fs::read_link(&real).map_err(|e| io_code(&e))?;
-        let absolute = real.parent().unwrap_or(self.files.root()).join(target);
-        let inside = absolute
-            .strip_prefix(self.files.root())
-            .map(|p| clean(&p.to_string_lossy()))
-            .unwrap_or_else(|_| "/".into());
+        let (real, spot) = self.spot(&path, Last::Keep)?;
+        let target = spot.read_link().map_err(|e| io_code(&e))?;
+        let root = self.files.root();
+        let inside = match target.strip_prefix(within::HOME) {
+            Ok(rest) => clean(&rest.to_string_lossy()),
+            Err(_) => real
+                .parent()
+                .unwrap_or(root)
+                .join(target)
+                .strip_prefix(root)
+                .map(|p| clean(&p.to_string_lossy()))
+                .unwrap_or_else(|_| "/".into()),
+        };
         Ok(Name {
             id,
             files: vec![File::dummy(inside)],
@@ -1005,12 +1013,11 @@ impl russh_sftp::server::Handler for Sftp {
         target: String,
     ) -> Result<Status, Self::Error> {
         self.writable()?;
-        let link_path = self
-            .files
-            .real(&clean(&link))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        let target_path = self.resolve(&target)?;
-        std::os::unix::fs::symlink(target_path, link_path).map_err(|e| io_code(&e))?;
+        let (link, spot) = self.spot(&link, Last::Keep)?;
+        let target = self.find(&target, Last::Follow)?;
+        spot.link_to(&from_here(&link, &target))
+            .map_err(|e| io_code(&e))?;
+        self.files.hand_over(&link);
         Ok(status(id, StatusCode::Ok))
     }
 }
@@ -1390,6 +1397,98 @@ mod tests {
             .await;
         assert!(made.is_ok());
         assert!(root.join("new.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn links_inside_the_server_work_over_sftp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("vol");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/a.log"), b"line").unwrap();
+        std::os::unix::fs::symlink("/home/container/logs", root.join("game")).unwrap();
+        std::os::unix::fs::symlink("logs/later", root.join("later")).unwrap();
+        let mut sftp = Sftp::new(root.clone(), Rights::ALL, Uuid::new_v4());
+        let plain = FileAttributes::default;
+        let read = sftp
+            .open(1, "/game/a.log".into(), OpenFlags::READ, plain())
+            .await
+            .unwrap();
+        assert_eq!(sftp.read(1, read.handle, 0, 9).await.unwrap().data, b"line");
+        assert!(sftp.opendir(1, "/game".into()).await.is_ok());
+        assert!(sftp.stat(1, "/game".into()).await.unwrap().attrs.is_dir());
+        let new = OpenFlags::WRITE | OpenFlags::CREATE;
+        assert!(sftp.open(1, "/later".into(), new, plain()).await.is_ok());
+        assert!(root.join("logs/later").is_file());
+
+        sftp.symlink(1, "/logs/up".into(), "/later".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_link(root.join("logs/up")).unwrap(),
+            Path::new("later")
+        );
+        sftp.symlink(1, "/logs/root".into(), "/".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_link(root.join("logs/root")).unwrap(),
+            Path::new("..")
+        );
+        let shown = sftp.readlink(1, "/game".into()).await.unwrap();
+        assert_eq!(shown.files[0].filename, "/logs");
+    }
+
+    #[tokio::test]
+    async fn every_request_stays_in_the_server_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("vol");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(base.join("outside/empty")).unwrap();
+        std::fs::write(base.join("outside/x"), b"host").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), root.join("out")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside/x"), root.join("x")).unwrap();
+        std::fs::write(root.join("mine"), b"m").unwrap();
+        let before = std::fs::metadata(base.join("outside/x")).unwrap();
+        let mut sftp = Sftp::new(root.clone(), Rights::ALL, Uuid::new_v4());
+        let plain = FileAttributes::default;
+        let (x, new) = (|| "/out/x".to_string(), || "/out/new".to_string());
+        for path in ["/x", "/out/x", "/out/new"] {
+            for flags in [
+                OpenFlags::READ,
+                OpenFlags::WRITE,
+                OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                OpenFlags::WRITE | OpenFlags::CREATE,
+            ] {
+                assert!(sftp.open(1, path.into(), flags, plain()).await.is_err());
+            }
+        }
+        let changed = FileAttributes {
+            permissions: Some(0o777),
+            size: Some(0),
+            ..plain()
+        };
+        for path in ["/x", "/out/x", "/out"] {
+            assert!(sftp.setstat(1, path.into(), changed.clone()).await.is_err());
+            assert!(sftp.stat(1, path.into()).await.is_err());
+        }
+        assert!(sftp.lstat(1, x()).await.is_err());
+        assert!(sftp.lstat(1, "/x".into()).await.is_ok());
+        assert!(sftp.opendir(1, "/out".into()).await.is_err());
+        assert!(sftp.remove(1, x()).await.is_err());
+        assert!(sftp.mkdir(1, new(), plain()).await.is_err());
+        assert!(sftp.rmdir(1, "/out/empty".into()).await.is_err());
+        assert!(sftp.rename(1, x(), "/y".into()).await.is_err());
+        assert!(sftp.rename(1, "/mine".into(), new()).await.is_err());
+        assert!(sftp.readlink(1, x()).await.is_err());
+        assert!(sftp.symlink(1, new(), "/mine".into()).await.is_err());
+        assert!(sftp.symlink(1, "/z".into(), x()).await.is_err());
+        let after = std::fs::metadata(base.join("outside/x")).unwrap();
+        assert_eq!(after.permissions(), before.permissions());
+        assert_eq!(std::fs::read(base.join("outside/x")).unwrap(), b"host");
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 2);
+        assert!(sftp.remove(1, "/x".into()).await.is_ok());
+        assert!(base.join("outside/x").exists());
     }
 
     #[tokio::test]
