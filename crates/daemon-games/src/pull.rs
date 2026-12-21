@@ -114,20 +114,41 @@ pub fn blocked(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                || v4.octets()[0] == 0
                 || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
+                || v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0
+                || v4.octets()[0] == 198 && (18..20).contains(&v4.octets()[1])
                 || v4.octets()[0] >= 224
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return blocked(IpAddr::V4(v4));
             }
+            let w = v6.segments();
+            let inside = match w {
+                [0x64, 0xff9b, ..] | [0, 0, 0, 0, 0, 0, ..] => Some((w[6], w[7])),
+                [0x2002, ..] => Some((w[1], w[2])),
+                _ => None,
+            };
+            if let Some((a, b)) = inside {
+                let bits = (u32::from(a) << 16) | u32::from(b);
+                return blocked(IpAddr::V4(bits.into()));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xffc0) == 0xfec0
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0xdb8)
         }
     }
+}
+
+fn blocked_literal(url: &reqwest::Url) -> Option<IpAddr> {
+    url.host_str()
+        .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .filter(|ip| blocked(*ip))
 }
 
 struct PublicOnly;
@@ -158,13 +179,7 @@ fn client(allow_private: bool) -> Result<reqwest::Client> {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error("too many redirects");
             }
-            if !allow_private
-                && let Some(ip) = attempt
-                    .url()
-                    .host_str()
-                    .and_then(|h| h.parse::<IpAddr>().ok())
-                && blocked(ip)
-            {
+            if !allow_private && blocked_literal(attempt.url()).is_some() {
                 return attempt.error("redirected to a private address");
             }
             attempt.follow()
@@ -206,12 +221,7 @@ pub async fn pull(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Error::Invalid("only http and https can be pulled".into()));
     }
-    if !allow_private
-        && let Some(ip) = parsed
-            .host_str()
-            .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-        && blocked(ip)
-    {
+    if !allow_private && let Some(ip) = blocked_literal(&parsed) {
         return Err(Error::Invalid(format!("{ip} is a private address")));
     }
     let dir = files.real_dir(root)?;
@@ -301,11 +311,40 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "0.1.2.3",
+            "192.0.0.8",
+            "198.18.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "::10.0.0.1",
+            "fec0::1",
+            "2001:db8::1",
         ] {
             assert!(blocked(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
             assert!(!blocked(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn addresses_in_brackets_are_checked_too() {
+        for url in [
+            "http://[::1]:9000/x",
+            "http://[fd00::1]/x",
+            "http://127.0.0.1/x",
+            "http://[::ffff:10.0.0.1]/x",
+        ] {
+            assert!(
+                blocked_literal(&reqwest::Url::parse(url).unwrap()).is_some(),
+                "{url}"
+            );
+        }
+        for url in ["https://[2606:4700::1111]/x", "https://example.com/x"] {
+            assert!(
+                blocked_literal(&reqwest::Url::parse(url).unwrap()).is_none(),
+                "{url}"
+            );
         }
     }
 
