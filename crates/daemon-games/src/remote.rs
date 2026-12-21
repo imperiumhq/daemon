@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,16 +36,39 @@ pub struct Entry {
     pub location: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ignored: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schedule: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Label {
+    pub id: Option<Uuid>,
+    pub schedule: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Source {
+    pub url: String,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct Remote {
     root: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl Remote {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Remote { root: root.into() }
+        Remote {
+            root: root.into(),
+            lock: Default::default(),
+        }
+    }
+
+    pub fn clean(&self) {
+        let _ = std::fs::remove_dir_all(self.work());
     }
 
     pub fn targets(&self) -> Result<Targets> {
@@ -80,6 +104,28 @@ impl Remote {
         std::fs::write(&tmp, serde_json::to_vec_pretty(entries)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
+    }
+
+    fn edit(&self, uuid: Uuid, change: impl FnOnce(&mut Vec<Entry>)) -> Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list(uuid);
+        change(&mut all);
+        self.save(uuid, &all)
+    }
+
+    pub fn scheduled(&self) -> Vec<(Uuid, Entry)> {
+        let Ok(files) = std::fs::read_dir(self.root.join("remote")) else {
+            return Vec::new();
+        };
+        files
+            .flatten()
+            .filter_map(|f| {
+                let name = f.file_name().to_string_lossy().into_owned();
+                Uuid::parse_str(name.strip_suffix(".json")?).ok()
+            })
+            .flat_map(|uuid| self.list(uuid).into_iter().map(move |e| (uuid, e)))
+            .filter(|(_, e)| !e.schedule.is_empty())
+            .collect()
     }
 
     pub fn find(&self, uuid: Uuid, id: &str) -> Option<Entry> {
@@ -122,8 +168,23 @@ impl Remote {
         adapter: Adapter,
         ignore: &str,
     ) -> Result<Entry> {
+        self.take_as(uuid, volume, adapter, ignore, Label::default())
+            .await
+    }
+
+    pub async fn take_as(
+        &self,
+        uuid: Uuid,
+        volume: &Path,
+        adapter: Adapter,
+        ignore: &str,
+        label: Label,
+    ) -> Result<Entry> {
         let targets = self.targets()?;
-        let id = Uuid::new_v4().to_string();
+        let id = label.id.unwrap_or_else(Uuid::new_v4).to_string();
+        if self.find(uuid, &id).is_some() {
+            return Err(Error::Conflict(format!("backup {id} already exists")));
+        }
         std::fs::create_dir_all(self.work())?;
         let mut entry = Entry {
             id: id.clone(),
@@ -134,11 +195,17 @@ impl Remote {
             sha256: String::new(),
             location: String::new(),
             ignored: ignore.to_string(),
+            schedule: label.schedule,
         };
         match adapter {
             Adapter::Archive => {
                 let out = self.archive(uuid, &id);
-                let packed = packed(volume, ignore, out.clone()).await?;
+                let partial = self.work().join(format!("{id}.tar.zst"));
+                let packed = packed(volume, ignore, partial.clone()).await?;
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(partial, &out)?;
                 entry.bytes = packed.bytes;
                 entry.files = packed.files as u64;
                 entry.sha256 = packed.sha256;
@@ -173,10 +240,65 @@ impl Remote {
                 entry.location = snap.id;
             }
         }
-        let mut all = self.list(uuid);
-        all.push(entry.clone());
-        self.save(uuid, &all)?;
+        self.edit(uuid, |all| all.push(entry.clone()))?;
         Ok(entry)
+    }
+
+    pub async fn send_own(&self, uuid: Uuid, id: &str) -> Result<Entry> {
+        let mut entry = self
+            .find(uuid, id)
+            .ok_or_else(|| Error::Invalid(format!("backup {id} not found")))?;
+        if entry.adapter != Adapter::Archive {
+            return Ok(entry);
+        }
+        let bucket = Self::s3(self.targets()?)?;
+        let file = PathBuf::from(&entry.location);
+        let key = bucket.key(&format!("{uuid}/{id}.tar.zst"));
+        bucket.put(&key, &file).await?;
+        entry.adapter = Adapter::S3;
+        entry.location = key;
+        let mut kept = false;
+        self.edit(uuid, |all| {
+            if let Some(e) = all.iter_mut().find(|e| e.id == entry.id) {
+                *e = entry.clone();
+                kept = true;
+            }
+        })?;
+        if !kept {
+            bucket.delete(&entry.location).await?;
+            return Err(Error::Invalid(format!("backup {id} was deleted")));
+        }
+        let _ = std::fs::remove_file(file);
+        Ok(entry)
+    }
+
+    pub async fn restore_from(
+        &self,
+        volume: &Path,
+        id: Uuid,
+        source: &Source,
+        truncate: bool,
+    ) -> Result<()> {
+        if source.sha256.len() != 64 {
+            return Err(Error::Invalid("the backup needs its sha256".into()));
+        }
+        std::fs::create_dir_all(self.work())?;
+        let file = self.work().join(format!("{id}.restore.tar.zst"));
+        let _ = std::fs::remove_file(&file);
+        let done = match crate::upload::download(&source.url, &file, source.bytes).await {
+            Ok(()) => {
+                unpacked(
+                    file.clone(),
+                    volume,
+                    source.sha256.to_ascii_lowercase(),
+                    truncate,
+                )
+                .await
+            }
+            Err(fault) => Err(Error::Runtime(format!("download failed: {fault}"))),
+        };
+        let _ = std::fs::remove_file(&file);
+        done
     }
 
     pub async fn restore(
@@ -237,8 +359,7 @@ impl Remote {
             Adapter::S3 => Self::s3(targets)?.delete(&entry.location).await?,
             Adapter::Restic => Self::restic(targets)?.forget(&entry.location).await?,
         }
-        let rest: Vec<Entry> = self.list(uuid).into_iter().filter(|e| e.id != id).collect();
-        self.save(uuid, &rest)
+        self.edit(uuid, |all| all.retain(|e| e.id != id))
     }
 }
 
@@ -337,5 +458,59 @@ mod tests {
         assert!(err.to_string().contains("no s3 bucket"), "{err}");
         assert!(remote.list(uuid).is_empty());
         assert!(remote.delete(uuid, "nope").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn scheduled_backups_are_labelled_and_ids_can_be_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path().join("backups"));
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a"), b"a").unwrap();
+        let server = Uuid::new_v4();
+        remote
+            .take(server, &volume, Adapter::Archive, "")
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let label = || Label {
+            id: Some(id),
+            schedule: "nightly".into(),
+        };
+        let entry = remote
+            .take_as(server, &volume, Adapter::Archive, "", label())
+            .await
+            .unwrap();
+        assert_eq!(entry.id, id.to_string());
+        assert_eq!(remote.scheduled(), vec![(server, entry)]);
+        assert!(matches!(
+            remote
+                .take_as(server, &volume, Adapter::Archive, "", label())
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(remote.list(server).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_own_upload_keeps_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups");
+        let remote = Remote::new(&root);
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        let server = Uuid::new_v4();
+        let entry = remote
+            .take(server, &volume, Adapter::Archive, "")
+            .await
+            .unwrap();
+        assert!(remote.send_own(server, &entry.id).await.is_err());
+        std::fs::write(
+            root.join("targets.json"),
+            r#"{"s3": {"endpoint": "http://127.0.0.1:1", "bucket": "b", "access_key": "a", "secret_key": "s", "path_style": true}}"#,
+        )
+        .unwrap();
+        assert!(remote.send_own(server, &entry.id).await.is_err());
+        assert!(remote.archive_file(server, &entry.id).unwrap().is_file());
     }
 }

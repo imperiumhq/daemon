@@ -204,12 +204,16 @@ pub struct Runner {
     pub activity: Option<Arc<crate::activity::Activity>>,
 }
 
-async fn task(runner: &Runner, server: Uuid, task: &Task) -> Result<()> {
+async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Result<()> {
     match &task.action {
         Action::Command { command } => runner.manager.send_command(server, command).await,
         Action::Power { power } => runner.manager.power(server, *power).await,
         Action::Backup { adapter, ignore } => {
             let volume = runner.manager.store.volume(server);
+            let label = crate::remote::Label {
+                id: None,
+                schedule: schedule.to_string(),
+            };
             match adapter.as_deref().unwrap_or("local") {
                 "snapshot" => runner
                     .backups
@@ -219,19 +223,31 @@ async fn task(runner: &Runner, server: Uuid, task: &Task) -> Result<()> {
                 "local" | "wings" | "archive" => runner
                     .backups
                     .remote
-                    .take(server, &volume, crate::remote::Adapter::Archive, ignore)
+                    .take_as(
+                        server,
+                        &volume,
+                        crate::remote::Adapter::Archive,
+                        ignore,
+                        label,
+                    )
                     .await
                     .map(|_| ()),
                 "s3" => runner
                     .backups
                     .remote
-                    .take(server, &volume, crate::remote::Adapter::S3, ignore)
+                    .take_as(server, &volume, crate::remote::Adapter::S3, ignore, label)
                     .await
                     .map(|_| ()),
                 "restic" => runner
                     .backups
                     .remote
-                    .take(server, &volume, crate::remote::Adapter::Restic, ignore)
+                    .take_as(
+                        server,
+                        &volume,
+                        crate::remote::Adapter::Restic,
+                        ignore,
+                        label,
+                    )
                     .await
                     .map(|_| ()),
                 other => Err(Error::Invalid(format!("unknown backup adapter {other:?}"))),
@@ -275,7 +291,7 @@ impl Runner {
                 if t.delay_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(t.delay_secs)).await;
                 }
-                if let Err(e) = task(self, server, t).await {
+                if let Err(e) = task(self, server, &schedule.name, t).await {
                     live.console
                         .emit(Event::Daemon(format!("schedule {}: {e}", schedule.name)));
                     if !t.continue_on_failure {
