@@ -215,6 +215,19 @@ impl Store {
         all
     }
 
+    pub fn drop_unfinished_dumps(&self) {
+        let Ok(entries) = std::fs::read_dir(self.backups()) else {
+            return;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().is_some_and(|x| x == "dump")
+                && !path.with_extension("json").exists()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     pub fn prune_backups(&self) {
         for old in self.list_backups().into_iter().skip(KEEP_BACKUPS) {
             let _ = std::fs::remove_file(self.dump_path(old.id));
@@ -266,6 +279,19 @@ mod tests {
         store.prune_backups();
         let left: Vec<_> = store.list_backups().iter().map(|b| b.at).collect();
         assert_eq!(left, [5, 4, 3]);
+    }
+
+    #[test]
+    fn dumps_that_never_finished_are_cleared() {
+        let (_dir, store) = store();
+        let whole = backup(1);
+        std::fs::write(store.dump_path(whole.id), "x").unwrap();
+        store.save_backup(&whole).unwrap();
+        let half = store.dump_path(Uuid::new_v4());
+        std::fs::write(&half, "x").unwrap();
+        store.drop_unfinished_dumps();
+        assert!(!half.exists());
+        assert!(store.dump_path(whole.id).exists());
     }
 
     #[test]

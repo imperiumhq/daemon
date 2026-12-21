@@ -236,12 +236,13 @@ pub fn update<S: Stack>(
 
     run.step(Step::Backup)?;
     let busy = database_users(&services);
+    let backup_id = Uuid::new_v4();
     let saved = stack.migrations().and_then(|before| {
         store.save_migrations(id, &before)?;
         stack.stop(&busy)?;
-        let bytes = stack.dump(&store.dump_path(id), limit)?;
+        let bytes = stack.dump(&store.dump_path(backup_id), limit)?;
         let backup = Backup {
-            id,
+            id: backup_id,
             at: now(),
             bytes,
             from: installed.clone(),
@@ -253,7 +254,7 @@ pub fn update<S: Stack>(
     match saved {
         Ok(backup) => run.status.backup = Some(backup),
         Err(e) => {
-            let _ = std::fs::remove_file(store.dump_path(id));
+            store.drop_unfinished_dumps();
             return run.go_back(&services, format!("The database backup failed: {e}."));
         }
     }
@@ -289,9 +290,7 @@ pub fn recover<S: Stack>(stack: &S, store: &Store) -> anyhow::Result<Option<Stat
         store,
         status,
     };
-    if run.status.backup.is_none() {
-        let _ = std::fs::remove_file(store.dump_path(run.status.id));
-    }
+    store.drop_unfinished_dumps();
     let cut = "The machine or the updater stopped in the middle of the update.";
     let ended = match step {
         Step::Check | Step::Download => run.finish(State::Failed, Some(cut.into())),
@@ -583,6 +582,19 @@ mod tests {
             ]
         );
         assert_eq!(store.list_backups()[0].from, "1.0.0");
+    }
+
+    #[test]
+    fn a_reused_request_id_can_not_replace_an_older_backup() {
+        let (_dir, store) = store();
+        let id = Uuid::new_v4();
+        let stack = Fake::new("1.0.0");
+        update(&stack, &store, &index(), id, "1.1.0", 1).unwrap();
+        let first = store.list_backups().remove(0);
+        let stack = Fake::new("1.0.0").broken(&["dump"]);
+        update(&stack, &store, &index(), id, "1.1.0", 1).unwrap();
+        assert_eq!(store.list_backups(), [first.clone()]);
+        assert!(store.dump_path(first.id).exists());
     }
 
     #[test]
