@@ -51,6 +51,10 @@ pub enum BootDecision {
     },
 }
 
+pub fn same_version(a: &str, b: &str) -> bool {
+    a.trim_start_matches('v') == b.trim_start_matches('v')
+}
+
 pub struct RollbackGuard {
     pub binary: PathBuf,
     pub state_dir: PathBuf,
@@ -62,8 +66,8 @@ impl RollbackGuard {
             return BootDecision::Normal;
         };
 
-        if marker.to != running_version {
-            if marker.from == running_version {
+        if !same_version(&marker.to, running_version) {
+            if same_version(&marker.from, running_version) {
                 warn!(from = %marker.from, to = %marker.to, "previous binary is running; clearing update marker");
                 Marker::clear(&self.state_dir);
             }
@@ -109,6 +113,12 @@ impl RollbackGuard {
         Marker::clear(&self.state_dir);
         info!(from = %marker.from, to = %marker.to, "update confirmed");
         Some(marker)
+    }
+
+    pub fn undo(&self) -> std::io::Result<()> {
+        self.restore_previous()?;
+        Marker::clear(&self.state_dir);
+        Ok(())
     }
 
     fn restore_previous(&self) -> std::io::Result<()> {
@@ -180,6 +190,43 @@ mod tests {
         );
         assert_eq!(std::fs::read(&guard.binary).unwrap(), b"old");
         assert!(guard.binary.with_extension("failed").exists());
+        assert!(Marker::read(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_leading_v_does_not_hide_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard(dir.path());
+        Marker {
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            installed_at: 0,
+            attempts: 0,
+        }
+        .write(dir.path())
+        .unwrap();
+
+        assert!(matches!(
+            guard.on_boot("v1.1.0"),
+            BootDecision::OnTrial { attempt: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn undo_puts_the_previous_binary_back_and_forgets_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard(dir.path());
+        Marker {
+            from: "1.0.0".into(),
+            to: "1.1.0".into(),
+            installed_at: 0,
+            attempts: 0,
+        }
+        .write(dir.path())
+        .unwrap();
+
+        guard.undo().unwrap();
+        assert_eq!(std::fs::read(&guard.binary).unwrap(), b"old");
         assert!(Marker::read(dir.path()).is_none());
     }
 
