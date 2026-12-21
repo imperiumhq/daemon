@@ -369,6 +369,11 @@ impl Remote {
                         .await
                         .map_err(|e| Error::Runtime(e.to_string()))??;
                 }
+                let vol = volume.to_path_buf();
+                let _aside =
+                    tokio::task::spawn_blocking(move || crate::pack::SetAside::links_out(&vol))
+                        .await
+                        .map_err(|e| Error::Runtime(e.to_string()))??;
                 repo.restore(&entry.location, volume).await?;
             }
         }

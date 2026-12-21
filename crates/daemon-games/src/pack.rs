@@ -387,6 +387,45 @@ impl Write for Sparse {
     }
 }
 
+fn links_out(volume: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut out = Vec::new();
+    within::walk(&Dir::open(volume)?, Order::Any, &mut |seen| {
+        if seen.stat.is_symlink()
+            && within::resolve(volume, seen.inside, Last::Follow).is_err()
+            && let Ok(target) = seen.dir.read_link(seen.name)
+        {
+            out.push((seen.inside.to_path_buf(), target));
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+pub struct SetAside(PathBuf, Vec<(PathBuf, PathBuf)>);
+
+impl SetAside {
+    pub fn links_out(volume: &Path) -> Result<Self> {
+        let aside = SetAside(volume.to_path_buf(), links_out(volume)?);
+        for (inside, _) in &aside.1 {
+            within::spot(volume, inside)?.remove_file()?;
+        }
+        Ok(aside)
+    }
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        for (inside, target) in &self.1 {
+            let back = within::spot(&self.0, inside).and_then(|spot| spot.link_to(target));
+            if let Err(e) = back
+                && e.kind() != ErrorKind::AlreadyExists
+            {
+                tracing::warn!(link = %inside.display(), error = %e, "couldn't put a link back");
+            }
+        }
+    }
+}
+
 pub fn clear(volume: &Path) -> Result<()> {
     let Ok(top) = Dir::open(volume) else {
         return Ok(());
@@ -634,6 +673,27 @@ mod tests {
         assert!(unpack_from(reader, &base.join("vol")).is_err());
         assert!(base.join("vol/old/a").exists());
         assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn links_out_are_set_aside_and_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("a")).unwrap();
+        std::fs::write(volume.join("a/x"), b"x").unwrap();
+        for (target, name) in [("/etc", "a/out"), ("/etc/hosts", "taken"), ("a/x", "in")] {
+            std::os::unix::fs::symlink(target, volume.join(name)).unwrap();
+        }
+        let aside = SetAside::links_out(&volume).unwrap();
+        assert!(!volume.join("a/out").is_symlink() && !volume.join("taken").is_symlink());
+        assert!(volume.join("in").is_symlink());
+        std::fs::write(volume.join("taken"), b"restored").unwrap();
+        drop(aside);
+        assert_eq!(
+            std::fs::read_link(volume.join("a/out")).unwrap(),
+            Path::new("/etc")
+        );
+        assert_eq!(std::fs::read(volume.join("taken")).unwrap(), b"restored");
     }
 
     #[test]
