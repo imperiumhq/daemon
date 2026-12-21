@@ -95,7 +95,6 @@ pub async fn serve(
         activity: Some(Arc::clone(&activity)),
     });
     schedules.schedules.report_to(Arc::clone(&reporter));
-    Arc::clone(&schedules).start();
 
     let api = Arc::new(Api {
         manager: Arc::clone(&manager),
@@ -116,6 +115,8 @@ pub async fn serve(
         token: options.token.clone(),
         version: options.version.clone(),
     });
+    crate::transfer::resume(&api);
+    Arc::clone(&api.schedules).start();
     let listener = tokio::net::TcpListener::bind(options.listen).await?;
     info!(listen = %options.listen, "game server API listening");
     let trial = Arc::clone(&options.updates);
