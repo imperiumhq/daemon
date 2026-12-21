@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Signed, policy-gated self-update with automatic rollback: the way everything else gets fixed in the field"
 
+[features]
+test-keys = []
+
 [dependencies]
 daemon-core.workspace = true
 daemon-http.workspace = true

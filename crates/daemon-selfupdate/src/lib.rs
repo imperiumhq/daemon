@@ -1,5 +1,6 @@
 pub mod index;
 pub mod install;
+pub mod keys;
 pub mod policy;
 pub mod rollback;
 pub mod verify;
@@ -13,8 +14,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
-    #[error("this build carries no release public key, so it cannot verify updates; install releases manually")]
-    NoReleaseKey,
     #[error("the download did not match the expected checksum")]
     ChecksumMismatch,
     #[error("the release signature did not verify; the binary was not installed")]

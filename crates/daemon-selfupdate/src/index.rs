@@ -1,27 +1,30 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use base64::Engine;
 use daemon_core::buildinfo::compare_versions;
 use daemon_http::{Client, Trust};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::Candidate;
-use crate::{verify, UpdateError};
+use crate::{keys, verify, UpdateError};
 
-pub const INDEX_URL: &str = match option_env!("IMPERIUM_INDEX_URL") {
-    Some(url) => url,
-    None => "https://github.com/imperiumhq/daemon/releases/download/release-index/index.json",
-};
 pub const SCHEMA: u32 = 1;
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_NOTES: usize = 20_000;
 const CONTEXT: &[u8] = b"imperium-release-index-v1\n";
+const LIST_CONTEXT: &str = "imperium-install-list-v1\n";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Envelope {
     payload: String,
     signature: String,
+    #[serde(default)]
+    list: String,
+    #[serde(default)]
+    list_signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub struct Release {
     #[serde(default)]
     pub min_from: Option<String>,
     pub layout: u32,
+    #[serde(default)]
+    pub withdrawn: Option<String>,
     #[serde(default)]
     pub notes: String,
     pub images: BTreeMap<String, String>,
@@ -61,11 +66,55 @@ impl Index {
         }
     }
 
-    pub fn put(&mut self, release: Release) {
+    pub fn put(&mut self, mut release: Release) -> Result<(), UpdateError> {
+        if let Some(old) = self.find(&release.version) {
+            if old.images != release.images || old.daemon != release.daemon {
+                return Err(UpdateError::Refused(format!(
+                    "{} is already published with other files; a version never changes, so publish a new one",
+                    release.version
+                )));
+            }
+            release.withdrawn = old.withdrawn.clone();
+        }
         self.releases.retain(|r| r.version != release.version);
         self.releases.push(release);
         self.releases
             .sort_by(|a, b| compare_versions(&b.version, &a.version).unwrap_or(Ordering::Equal));
+        Ok(())
+    }
+
+    pub fn withdraw(&mut self, version: &str, why: &str) -> Result<(), UpdateError> {
+        let release = self
+            .releases
+            .iter_mut()
+            .find(|r| r.version == version)
+            .ok_or_else(|| UpdateError::Refused(format!("{version} is not in the list")))?;
+        release.withdrawn = Some(why.trim().chars().take(300).collect());
+        Ok(())
+    }
+
+    fn install_list(&self) -> String {
+        let mut out = format!("issued {}\n", self.issued_at);
+        for r in &self.releases {
+            out.push_str(&format!(
+                "{} {} layout={}",
+                if r.withdrawn.is_some() {
+                    "withdrawn"
+                } else {
+                    "release"
+                },
+                r.version,
+                r.layout
+            ));
+            for (name, digest) in &r.images {
+                out.push_str(&format!(" {name}={digest}"));
+            }
+            for (target, binary) in &r.daemon {
+                out.push_str(&format!(" {target}={}", binary.sha256));
+            }
+            out.push('\n');
+        }
+        out
     }
 
     pub fn find(&self, version: &str) -> Option<&Release> {
@@ -81,22 +130,50 @@ impl Index {
             ));
         }
         for r in &self.releases {
-            if !valid_version(&r.version) {
-                return refuse(format!("{:?} is not a release version", r.version));
-            }
-            if let Some((name, digest)) = r.images.iter().find(|(_, d)| !valid_digest(d)) {
-                return refuse(format!(
-                    "{} has a bad digest for {name}: {digest:?}",
-                    r.version
-                ));
-            }
+            r.check()
+                .map_err(|why| UpdateError::Refused(format!("{:?}: {why}", r.version)))?;
         }
         Ok(())
     }
 }
 
 impl Release {
+    fn check(&self) -> Result<(), String> {
+        if !valid_version(&self.version) {
+            return Err("that is not a release version".into());
+        }
+        if !matches!(self.channel.as_str(), "stable" | "beta") {
+            return Err(format!("{:?} is not a channel", self.channel));
+        }
+        if self.released_at < 0 {
+            return Err("the release date is not a date".into());
+        }
+        if let Some(from) = self.min_from.as_deref().filter(|v| !valid_version(v)) {
+            return Err(format!("min_from is {from:?}, write it like 1.2.3"));
+        }
+        if self.notes.chars().count() > MAX_NOTES {
+            return Err("the notes are too long".into());
+        }
+        for (name, digest) in &self.images {
+            if !valid_name(name) || !valid_digest(digest) {
+                return Err(format!("bad digest for {name}: {digest:?}"));
+            }
+        }
+        for (target, binary) in &self.daemon {
+            if !valid_name(target) || !valid_hash(&binary.sha256) {
+                return Err(format!("bad checksum for {target}: {:?}", binary.sha256));
+            }
+        }
+        Ok(())
+    }
+
     pub fn allows(&self, installed: &str) -> Result<(), UpdateError> {
+        if let Some(why) = &self.withdrawn {
+            return Err(UpdateError::Refused(format!(
+                "{} was withdrawn: {why}",
+                self.version
+            )));
+        }
         if compare_versions(&self.version, installed) != Some(Ordering::Greater) {
             return Err(UpdateError::Refused(format!(
                 "{} is not newer than the installed {installed}",
@@ -145,13 +222,23 @@ pub fn valid_version(v: &str) -> bool {
         && pre.is_none_or(|p| p.split('.').all(word))
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_hash(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn valid_digest(d: &str) -> bool {
-    d.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    d.strip_prefix("sha256:").is_some_and(valid_hash)
 }
 
 pub fn target() -> &'static str {
@@ -176,28 +263,27 @@ pub fn seal(key: &SigningKey, index: &Index) -> Result<String, UpdateError> {
     index.check()?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let payload = serde_json::to_vec(index).map_err(|e| UpdateError::Refused(e.to_string()))?;
+    let list = index.install_list();
     let signature = key.sign(&message(&payload));
+    let list_signature = key.sign(format!("{LIST_CONTEXT}{list}").as_bytes());
     let envelope = Envelope {
         payload: b64.encode(&payload),
         signature: b64.encode(signature.to_bytes()),
+        list: b64.encode(list),
+        list_signature: b64.encode(list_signature.to_bytes()),
     };
     serde_json::to_string(&envelope).map_err(|e| UpdateError::Refused(e.to_string()))
 }
 
-pub fn open(key: &VerifyingKey, bytes: &[u8]) -> Result<Index, UpdateError> {
-    let b64 = base64::engine::general_purpose::STANDARD;
+pub fn open(keys: &[VerifyingKey], bytes: &[u8]) -> Result<Index, UpdateError> {
     let envelope: Envelope =
         serde_json::from_slice(bytes).map_err(|_| UpdateError::BadSignature)?;
-    let payload = b64
+    let payload = base64::engine::general_purpose::STANDARD
         .decode(envelope.payload.trim())
         .map_err(|_| UpdateError::BadSignature)?;
-    let signature = b64
-        .decode(envelope.signature.trim())
-        .ok()
-        .and_then(|s| Signature::from_slice(&s).ok())
-        .ok_or(UpdateError::BadSignature)?;
-    key.verify(&message(&payload), &signature)
-        .map_err(|_| UpdateError::BadSignature)?;
+    if !verify::signed_by(keys, &message(&payload), &envelope.signature) {
+        return Err(UpdateError::BadSignature);
+    }
 
     let index: Index = serde_json::from_slice(&payload)
         .map_err(|e| UpdateError::Refused(format!("the release index was not understood: {e}")))?;
@@ -206,13 +292,12 @@ pub fn open(key: &VerifyingKey, bytes: &[u8]) -> Result<Index, UpdateError> {
 }
 
 pub async fn fetch(current_version: &str) -> Result<Index, UpdateError> {
-    let key = verify::release_key().ok_or(UpdateError::NoReleaseKey)?;
     let client = Client::new(
         Trust::WebPki,
         format!("imperiumd/{current_version} (release-index)"),
     )
     .with_max_body(MAX_BYTES);
-    let response = client.get_through(INDEX_URL, release_host).await?;
+    let response = client.get_through(keys::INDEX_URL, release_host).await?;
 
     if response.status != 200 {
         return Err(UpdateError::Refused(format!(
@@ -220,7 +305,34 @@ pub async fn fetch(current_version: &str) -> Result<Index, UpdateError> {
             response.status
         )));
     }
-    open(&key, &response.body)
+    open(&keys::trusted(), &response.body)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Seen {
+    issued_at: i64,
+}
+
+pub fn not_older_than_seen(path: &Path, issued_at: i64) -> Result<(), UpdateError> {
+    let seen: Seen = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if issued_at < seen.issued_at {
+        return Err(UpdateError::Refused(
+            "the release list that was downloaded is older than one seen before, so it was not used"
+                .into(),
+        ));
+    }
+    if issued_at > seen.issued_at {
+        let staged = path.with_extension("new");
+        std::fs::write(
+            &staged,
+            serde_json::json!({"issued_at": issued_at}).to_string(),
+        )?;
+        std::fs::rename(&staged, path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -234,13 +346,14 @@ mod tests {
             released_at: 1,
             min_from: None,
             layout: 1,
+            withdrawn: None,
             notes: "Fixes".into(),
             images: BTreeMap::from([("api".into(), format!("sha256:{}", "a".repeat(64)))]),
             daemon: BTreeMap::from([(
                 "linux-amd64".into(),
                 Binary {
                     url: "https://github.com/imperiumhq/daemon/releases/download/v1/x".into(),
-                    sha256: "00".into(),
+                    sha256: "0f".repeat(32),
                     signature: "sig".into(),
                 },
             )]),
@@ -255,15 +368,15 @@ mod tests {
     fn a_signed_index_opens_with_its_key_only() {
         let signing = key();
         let mut index = Index::empty();
-        index.put(release("1.2.0"));
+        index.put(release("1.2.0")).unwrap();
         let sealed = seal(&signing, &index).unwrap();
 
         assert_eq!(
-            open(&signing.verifying_key(), sealed.as_bytes()).unwrap(),
+            open(&[signing.verifying_key()], sealed.as_bytes()).unwrap(),
             index
         );
         assert!(matches!(
-            open(&key().verifying_key(), sealed.as_bytes()),
+            open(&[key().verifying_key()], sealed.as_bytes()),
             Err(UpdateError::BadSignature)
         ));
     }
@@ -273,7 +386,7 @@ mod tests {
         let signing = key();
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut index = Index::empty();
-        index.put(release("1.2.0"));
+        index.put(release("1.2.0")).unwrap();
         let mut envelope: Envelope =
             serde_json::from_str(&seal(&signing, &index).unwrap()).unwrap();
         index.releases[0].version = "9.0.0".into();
@@ -281,14 +394,14 @@ mod tests {
         envelope.payload = b64.encode(&forged);
         let bytes = serde_json::to_vec(&envelope).unwrap();
         assert!(matches!(
-            open(&signing.verifying_key(), &bytes),
+            open(&[signing.verifying_key()], &bytes),
             Err(UpdateError::BadSignature)
         ));
 
         envelope.signature = b64.encode(signing.sign(&forged).to_bytes());
         let bytes = serde_json::to_vec(&envelope).unwrap();
         assert!(matches!(
-            open(&signing.verifying_key(), &bytes),
+            open(&[signing.verifying_key()], &bytes),
             Err(UpdateError::BadSignature)
         ));
     }
@@ -299,16 +412,100 @@ mod tests {
         let mut index = Index::empty();
         let mut bad = release("1.2.0");
         bad.images.insert("panel".into(), "latest; rm -rf /".into());
-        index.put(bad);
+        index.put(bad).unwrap();
         assert!(seal(&signing, &index).is_err());
 
         let mut index = Index::empty();
-        index.put(release("../../etc"));
+        index.put(release("../../etc")).unwrap();
         assert!(index.check().is_err());
 
         let mut index = Index::empty();
         index.schema = 2;
         assert!(index.check().is_err());
+    }
+
+    #[test]
+    fn a_typo_never_reaches_the_published_list() {
+        let signing = key();
+        for (what, change) in [
+            (
+                "min_from",
+                (|r| r.min_from = Some("v0.5.0".into())) as fn(&mut Release),
+            ),
+            ("channel", |r| r.channel = "canary".into()),
+            ("date", |r| r.released_at = -1),
+            ("notes", |r| r.notes = "x".repeat(MAX_NOTES + 1)),
+            ("checksum", |r| {
+                r.daemon.get_mut("linux-amd64").unwrap().sha256 = "00".into()
+            }),
+        ] {
+            let mut index = Index::empty();
+            let mut bad = release("1.2.0");
+            change(&mut bad);
+            index.put(bad).unwrap();
+            assert!(seal(&signing, &index).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_published_version_never_changes_its_files() {
+        let mut index = Index::empty();
+        index.put(release("1.2.0")).unwrap();
+        let mut again = release("1.2.0");
+        again.notes = "Better words".into();
+        index.put(again.clone()).unwrap();
+        again
+            .images
+            .insert("api".into(), format!("sha256:{}", "b".repeat(64)));
+        assert!(index.put(again).is_err());
+        assert_eq!(index.releases[0].notes, "Better words");
+    }
+
+    #[test]
+    fn a_withdrawn_release_is_never_installed() {
+        let mut index = Index::empty();
+        index.put(release("1.2.0")).unwrap();
+        index.withdraw("1.2.0", " loses backups ").unwrap();
+        assert!(index.withdraw("1.3.0", "x").is_err());
+        index.put(release("1.2.0")).unwrap();
+        let refused = index.releases[0].allows("1.0.0").unwrap_err().to_string();
+        assert!(refused.contains("loses backups"));
+        assert!(index.install_list().contains("\nwithdrawn 1.2.0 "));
+    }
+
+    #[test]
+    fn the_installer_gets_a_plain_list_with_its_own_signature() {
+        let signing = key();
+        let mut index = Index::empty();
+        index.issued_at = 7;
+        index.put(release("1.2.0")).unwrap();
+        let envelope: Envelope = serde_json::from_str(&seal(&signing, &index).unwrap()).unwrap();
+        let list = base64::engine::general_purpose::STANDARD
+            .decode(envelope.list)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(list.clone()).unwrap(),
+            format!(
+                "issued 7\nrelease 1.2.0 layout=1 api=sha256:{} linux-amd64={}\n",
+                "a".repeat(64),
+                "0f".repeat(32)
+            )
+        );
+        let keys = [signing.verifying_key()];
+        let message = [LIST_CONTEXT.as_bytes(), &list].concat();
+        assert!(verify::signed_by(&keys, &message, &envelope.list_signature));
+        assert!(!verify::signed_by(&keys, &message, &envelope.signature));
+    }
+
+    #[test]
+    fn an_older_list_than_one_seen_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seen.json");
+        not_older_than_seen(&path, 100).unwrap();
+        not_older_than_seen(&path, 100).unwrap();
+        assert!(not_older_than_seen(&path, 99).is_err());
+        not_older_than_seen(&path, 101).unwrap();
+        assert!(not_older_than_seen(&path, 100).is_err());
     }
 
     #[test]
@@ -350,7 +547,7 @@ mod tests {
     fn releases_stay_sorted_and_unique() {
         let mut index = Index::empty();
         for v in ["1.0.0", "1.2.0", "1.1.0-beta.1", "1.1.0", "1.2.0"] {
-            index.put(release(v));
+            index.put(release(v)).unwrap();
         }
         let versions: Vec<_> = index.releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, ["1.2.0", "1.1.0", "1.1.0-beta.1", "1.0.0"]);
