@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+daemon-selfupdate.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true
 sha2.workspace = true
@@ -20,3 +21,6 @@ hex.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
