@@ -509,6 +509,18 @@ impl Runtime {
         }
     }
 
+    pub async fn image_user(&self, image: &str) -> Result<String> {
+        let found = self
+            .docker()?
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .map_err(runtime)?;
+        Ok(found.config.and_then(|c| c.user).unwrap_or_default())
+    }
+
     pub async fn remove(&self, name: &str) -> Result<()> {
         let options = RemoveContainerOptionsBuilder::new()
             .force(true)

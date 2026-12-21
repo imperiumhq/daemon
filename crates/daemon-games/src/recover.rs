@@ -138,8 +138,10 @@ impl Manager {
             }
             _ => server.set_state(ServerState::Running),
         }
+        let was_root = server.record().applied.is_none() && self.starts_as_root(&spec).await;
         self.note(server, |r| {
             r.wanted = true;
+            r.was_root |= was_root;
             if r.applied.is_none() {
                 r.applied = Some(crate::limits::as_made(&spec, &found.made, self.node()));
             }

@@ -17,6 +17,8 @@ use crate::stats::Stats;
 use crate::store::Record;
 use crate::{Error, Result};
 
+pub(crate) const WAS_ROOT: &str = "this image starts as root. From the next start on it runs as the game user, with a read-only system and a small /tmp. If it stops working, an admin can set the container user of its template to 0";
+
 pub type Stdin = Pin<Box<dyn AsyncWrite + Send>>;
 
 pub struct Server {
@@ -387,6 +389,10 @@ impl Server {
             }
             _ => Vec::new(),
         };
+        let mut unmet = lock(&self.unmet).clone();
+        if record.was_root && !spec.has_own_user() {
+            unmet.push(Unmet::new("user", WAS_ROOT));
+        }
         Summary {
             uuid: self.uuid,
             name: spec.name.clone(),
@@ -398,7 +404,7 @@ impl Server {
             condition: self.condition(),
             disk: self.gate.usage(),
             pending_restart,
-            unmet: lock(&self.unmet).clone(),
+            unmet,
             spec,
         }
     }
@@ -463,6 +469,18 @@ mod tests {
         assert_eq!(shown["install_error"], "cut off");
         server.set_state(ServerState::Installing);
         assert_eq!(server.condition().status, Status::Installing);
+    }
+
+    #[test]
+    fn an_image_that_ran_as_root_is_pointed_out_until_a_user_is_set() {
+        let server = server();
+        assert!(server.summary().unmet.is_empty());
+        server.change_record(|r| r.was_root = true);
+        assert_eq!(server.summary().unmet[0].what, "user");
+        let mut spec = server.spec();
+        spec.egg = Some(serde_json::from_value(serde_json::json!({"user": "0"})).unwrap());
+        server.set_spec(spec);
+        assert!(server.summary().unmet.is_empty());
     }
 
     #[test]

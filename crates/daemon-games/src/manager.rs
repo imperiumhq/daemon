@@ -431,11 +431,28 @@ impl Manager {
         }
     }
 
+    pub(crate) async fn starts_as_root(&self, spec: &ServerSpec) -> bool {
+        spec.egg.is_some()
+            && !spec.has_own_user()
+            && self
+                .runtime
+                .image_user(&spec.image)
+                .await
+                .is_ok_and(|user| owner::is_root(&user))
+    }
+
     async fn boot(self: &Arc<Self>, server: &Arc<Server>) -> Result<()> {
         let spec = server.spec();
         let facts = self.runtime.check().await?;
         self.check_disk(server).await?;
         self.fetch(server, &spec.image, "start").await?;
+        let record = server.record();
+        let from_before = record.applied.is_none() && record.install == Install::Unknown;
+        if record.was_root || (from_before && self.starts_as_root(&spec).await) {
+            server
+                .console
+                .emit(Event::Daemon(crate::server::WAS_ROOT.into()));
+        }
         step(server, "start", "prepare");
         let volume = self.store.volume(spec.uuid);
         std::fs::create_dir_all(&volume)?;
@@ -485,7 +502,10 @@ impl Manager {
         }
         self.follow(server, &name).await?;
         self.runtime.start(&name).await?;
-        self.note(server, |r| r.applied = Some(spec));
+        self.note(server, |r| {
+            r.applied = Some(spec);
+            r.was_root = false;
+        });
         if !waits && server.state() == ServerState::Starting {
             server.set_state(ServerState::Running);
         }

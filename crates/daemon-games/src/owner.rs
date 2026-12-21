@@ -17,6 +17,11 @@ pub fn parse(user: &str) -> Option<(u32, u32)> {
     Some((uid.trim().parse().ok()?, gid.trim().parse().ok()?))
 }
 
+pub fn is_root(user: &str) -> bool {
+    let user = user.trim().split(':').next().unwrap_or_default();
+    matches!(user, "" | "root") || user.parse() == Ok(0u32)
+}
+
 pub fn running_as_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
@@ -213,6 +218,16 @@ mod tests {
         assert_eq!(parse("988:1000"), Some((988, 1000)));
         assert_eq!(parse("container"), None);
         assert_eq!(parse("0"), Some((0, 0)));
+    }
+
+    #[test]
+    fn an_image_without_a_user_starts_as_root() {
+        for user in ["", "root", "0", "0:0", "root:root", " ", "0:988"] {
+            assert!(is_root(user), "{user:?}");
+        }
+        for user in ["container", "988", "1000:0", "rooted"] {
+            assert!(!is_root(user), "{user:?}");
+        }
     }
 
     #[test]

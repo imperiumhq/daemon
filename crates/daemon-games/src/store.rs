@@ -24,6 +24,7 @@ pub struct Record {
     pub files_changed: bool,
     pub applied: Option<ServerSpec>,
     pub disk_grace_hours: u32,
+    pub was_root: bool,
 }
 
 impl Store {

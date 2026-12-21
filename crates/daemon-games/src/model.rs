@@ -320,6 +320,13 @@ impl ServerSpec {
         render(&self.startup, &self.variables())
     }
 
+    pub fn has_own_user(&self) -> bool {
+        self.egg
+            .as_ref()
+            .and_then(|egg| egg.user.as_deref())
+            .is_some_and(|user| !user.trim().is_empty())
+    }
+
     pub fn environment(&self) -> Vec<String> {
         let mut vars = self.variables();
         vars.insert("STARTUP".into(), self.rendered_startup());
