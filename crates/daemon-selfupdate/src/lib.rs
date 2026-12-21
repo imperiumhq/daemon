@@ -1,8 +1,10 @@
+pub mod index;
 pub mod install;
 pub mod policy;
 pub mod rollback;
 pub mod verify;
 
+pub use index::{Index, Release};
 pub use install::{install, Installed};
 pub use policy::{decide, Candidate, Decision, Policy};
 pub use rollback::{Marker, RollbackGuard};
