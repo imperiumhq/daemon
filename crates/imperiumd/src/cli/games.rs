@@ -60,9 +60,6 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
     let (settings, token) = load(&paths, config, flags)?;
 
     let listen = settings.listen();
-    if !listen.ip().is_loopback() {
-        tracing::warn!(listen = %listen, "the game server API is listening beyond this machine; put TLS in front of it");
-    }
     let options = Options {
         listen,
         data_dir: settings
@@ -71,6 +68,7 @@ pub fn serve(paths: Paths, config: Option<PathBuf>, flags: Settings) -> anyhow::
             .unwrap_or_else(|| paths.state_dir.join("games")),
         socket: settings.socket(),
         token,
+        token_file: settings.token_file.clone(),
         backups_kept: settings.backups_kept(),
         version: BuildInfo::current().version.to_string(),
         sftp: settings.sftp_listen,

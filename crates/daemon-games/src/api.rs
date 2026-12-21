@@ -37,7 +37,7 @@ pub struct Api {
     pub sftp: Arc<crate::sftp::Desk>,
     pub logs: crate::logs::Logs,
     pub jobs: Arc<crate::jobs::Jobs>,
-    pub token: String,
+    pub token: crate::secure::Channel,
     pub version: String,
 }
 
@@ -142,6 +142,7 @@ pub fn router(api: Arc<Api>) -> Router {
             post(crate::transfer::receive).layer(DefaultBodyLimit::disable()),
         )
         .merge(crate::wings::public())
+        .merge(crate::secure::public())
         .with_state(Arc::clone(&api));
 
     Router::new()
@@ -159,11 +160,16 @@ pub fn router(api: Arc<Api>) -> Router {
         .merge(crate::parts::routes())
         .merge(crate::logs::routes())
         .merge(crate::wings::routes())
+        .merge(crate::secure::routes())
         .nest("/api/servers", servers)
         .layer(middleware::from_fn_with_state(Arc::clone(&api), authorise))
         .with_state(Arc::clone(&api))
         .merge(public)
-        .layer(middleware::from_fn_with_state(api, crate::update::track))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&api),
+            crate::update::track,
+        ))
+        .layer(middleware::from_fn_with_state(api, crate::secure::guard))
 }
 
 #[derive(Deserialize)]
@@ -272,7 +278,8 @@ async fn authorise(
                 .into_response(),
         };
     }
-    if api.token.is_empty() || !same(given.as_bytes(), api.token.as_bytes()) {
+    let key = api.token.key();
+    if key.is_empty() || !same(given.as_bytes(), key.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "unauthorised"})),
@@ -306,6 +313,9 @@ fn features(api: &Api) -> Vec<&'static str> {
     on.extend(crate::jobs::FEATURES);
     if api.logs.works() {
         on.push("logs");
+    }
+    if api.token.identity().is_some() {
+        on.push(crate::secure::FEATURE);
     }
     on
 }

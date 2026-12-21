@@ -92,6 +92,12 @@ impl Asker {
         let mut body = json!({"username": name, "ip": ip});
         match proof {
             Proof::Password("") => return Answer::NotNow,
+            Proof::Password(_) if !self.panel.takes_passwords() => {
+                warn!(
+                    "an SFTP password was refused: the panel is reached over http, so others could read it. Give the panel https, use an SSH key, or allow it on the node's page"
+                );
+                return Answer::NotNow;
+            }
             Proof::Password(password) => body["password"] = json!(password),
             Proof::Offered(key) => {
                 body["publicKey"] = json!(key);
@@ -215,6 +221,21 @@ mod tests {
         ));
         panel.answer(503);
         assert_eq!(asker.login("a.b", None, proof).await, Answer::NotNow);
+    }
+
+    #[tokio::test]
+    async fn a_password_never_leaves_over_an_open_connection() {
+        let pairing = crate::report::panel::Pairing {
+            url: "http://203.0.113.9".into(),
+            node: Uuid::from_u128(7),
+            local: None,
+        };
+        let panel = Panel::new(&pairing, "secret".into(), None).unwrap();
+        let asker = Asker::new(Arc::new(panel));
+        asker.lines.close();
+        let answer = asker.login("a.b", None, Proof::Password("x")).await;
+        assert_eq!(answer, Answer::NotNow);
+        assert!(!asker.panel.takes_passwords());
     }
 
     #[tokio::test]

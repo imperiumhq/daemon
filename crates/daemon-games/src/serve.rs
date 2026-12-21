@@ -9,6 +9,9 @@ use crate::api::{self, Api};
 use crate::backup::Backups;
 use crate::report::panel::Panel;
 use crate::runtime::Runtime;
+use crate::secure::cert::Identity;
+use crate::secure::door::{Door, Peer};
+use crate::secure::{Channel, Files};
 use crate::{Error, Manager, Result, Store};
 
 pub const DEFAULT_SOCKET: &str = "/var/run/docker.sock";
@@ -19,6 +22,7 @@ pub struct Options {
     pub data_dir: PathBuf,
     pub socket: String,
     pub token: String,
+    pub token_file: Option<PathBuf>,
     pub backups_kept: usize,
     pub version: String,
     pub sftp: Option<SocketAddr>,
@@ -44,7 +48,19 @@ pub async fn serve(
     let runtime = Runtime::with(&options.socket, options.node.clone());
     let store = Store::open(&options.data_dir)?;
     let config_dir = crate::report::panel::config_dir(&options.data_dir);
-    let (panel, unsure) = match Panel::load(&config_dir, &options.token) {
+    let files = Files {
+        key: options.token_file.clone(),
+        conf: Some(config_dir.join(crate::report::panel::NODE_CONF)),
+    };
+    let channel = Channel::open(&options.token, files)?;
+    match Identity::open(&config_dir) {
+        Ok(identity) => channel.show(identity),
+        Err(e) if channel.only() => return Err(e),
+        Err(e) => {
+            error!(error = %e, "this node has no certificate, so the panel can't talk to it encrypted")
+        }
+    }
+    let (panel, unsure) = match Panel::load(&config_dir, channel.clone()) {
         Ok(panel) => (panel, false),
         Err(e) => {
             error!(error = %e, "the pairing with the panel can't be read, so nothing is reported and SFTP stays off");
@@ -110,21 +126,24 @@ pub async fn serve(
         updates: Arc::clone(&options.updates),
         reporter: Arc::clone(&reporter),
         sftp: desk,
-        logs: crate::logs::Logs::open(&options.token).await,
+        logs: crate::logs::Logs::open(channel.clone()).await,
         jobs: Default::default(),
-        token: options.token.clone(),
+        token: channel.clone(),
         version: options.version.clone(),
     });
     crate::transfer::resume(&api);
     Arc::clone(&api.schedules).start();
     let listener = tokio::net::TcpListener::bind(options.listen).await?;
-    info!(listen = %options.listen, "game server API listening");
+    let tls = channel.identity().map(|own| Arc::clone(&own.config));
+    let door = Door::new(listener, tls)?;
+    info!(listen = %options.listen, encrypted_only = channel.only(), "game server API listening");
     let trial = Arc::clone(&options.updates);
     tokio::spawn(async move {
         tokio::time::sleep(crate::update::TRIAL).await;
         trial.confirm();
     });
-    let serving = axum::serve(listener, api::router(api)).with_graceful_shutdown(shutdown);
+    let app = api::router(api).into_make_service_with_connect_info::<Peer>();
+    let serving = axum::serve(door, app).with_graceful_shutdown(shutdown);
     let ended = tokio::select! {
         done = std::future::IntoFuture::into_future(serving) => {
             done?;

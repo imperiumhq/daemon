@@ -145,7 +145,11 @@ fn engine(socket: &str) -> &'static str {
 
 pub async fn system(api: &Api) -> Map<String, Value> {
     let mut answer = Map::new();
-    answer.insert("sftp".into(), api.sftp.facts());
+    let mut sftp = api.sftp.facts();
+    if let Some(panel) = api.reporter.panel() {
+        sftp["passwords"] = json!(panel.passwords());
+    }
+    answer.insert("sftp".into(), sftp);
     let percent = cpu_percent().await;
     let root = api.manager.store.root().to_path_buf();
     let read = tokio::task::spawn_blocking(move || {

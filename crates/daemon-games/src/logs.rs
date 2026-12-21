@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use crate::api::{Api, Reply, Shared};
 use crate::console::strip_ansi;
+use crate::secure::Channel;
 use crate::{Error, Result};
 
 const USUAL: usize = 500;
@@ -41,7 +42,7 @@ pub struct Line {
 #[derive(Default)]
 pub struct Logs {
     unit: Option<String>,
-    secrets: Vec<String>,
+    channel: Channel,
 }
 
 static HIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -197,11 +198,11 @@ impl Collector<'_> {
 }
 
 impl Logs {
-    pub async fn open(token: &str) -> Self {
+    pub async fn open(channel: Channel) -> Self {
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let mut logs = Logs {
             unit: unit_of(&cgroup),
-            secrets: vec![token.to_string()],
+            channel,
         };
         if let Err(e) = logs.page(1, Level::Trace, None).await {
             tracing::debug!(error = %e, "the daemon's own log can't be read");
@@ -238,10 +239,11 @@ impl Logs {
             .stdout
             .take()
             .ok_or_else(|| Error::Runtime("journalctl has no output".into()))?;
+        let secrets = [self.channel.key()];
         let mut collector = Collector {
             wanted,
             level,
-            secrets: &self.secrets,
+            secrets: &secrets,
             page: Page::default(),
             last: None,
         };

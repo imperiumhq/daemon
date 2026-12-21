@@ -926,11 +926,12 @@ async fn move_in(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::report::Reporter;
     use crate::report::testing::FakePanel;
     use crate::runtime::Runtime;
+    use crate::secure::Channel;
     use crate::{Manager, Store};
     use std::net::SocketAddr;
 
@@ -941,6 +942,14 @@ mod tests {
     }
 
     fn api(dir: &std::path::Path, panel: Option<&FakePanel>) -> Arc<Api> {
+        api_with(dir, panel, "a token for tests".into())
+    }
+
+    pub(crate) fn api_with(
+        dir: &std::path::Path,
+        panel: Option<&FakePanel>,
+        channel: Channel,
+    ) -> Arc<Api> {
         let store = Store::open(dir.join("games")).unwrap();
         let root = store.root().to_path_buf();
         let runtime = Runtime::connect("/nowhere/docker.sock").unwrap();
@@ -950,7 +959,7 @@ mod tests {
         let updates = crate::update::Updates::boot(dir.join("bin"), dir.into(), "1.0.0", false);
         Arc::new(Api {
             manager: Arc::clone(&manager),
-            signer: Arc::new(crate::tokens::Signer::new("a token for tests")),
+            signer: Arc::new(crate::tokens::Signer::new(&channel.key())),
             backups: backups.clone(),
             sftp_users: Arc::new(crate::sftp_users::Users::new(dir.join("users.json"))),
             schedules: Arc::new(crate::schedule::Runner {
@@ -969,7 +978,7 @@ mod tests {
             sftp: Default::default(),
             logs: Default::default(),
             jobs: Default::default(),
-            token: "a token for tests".into(),
+            token: channel,
             version: "1.0.0".into(),
         })
     }
