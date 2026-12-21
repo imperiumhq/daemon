@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,12 +22,14 @@ enum Outcome {
 }
 
 type Progress = Option<(Instant, Outcome)>;
+pub type HowFar = Box<dyn Fn() -> Value + Send + Sync>;
 
 struct Task {
     server: Uuid,
     kind: &'static str,
     progress: watch::Receiver<Progress>,
     abort: AbortHandle,
+    how_far: Option<Arc<HowFar>>,
 }
 
 impl Task {
@@ -71,6 +73,16 @@ impl Tasks {
         kind: &'static str,
         work: impl Future<Output = Result<Value>> + Send + 'static,
     ) -> Result<Value> {
+        self.start_with(server, kind, None, work)
+    }
+
+    pub fn start_with(
+        &self,
+        server: Uuid,
+        kind: &'static str,
+        how_far: Option<HowFar>,
+        work: impl Future<Output = Result<Value>> + Send + 'static,
+    ) -> Result<Value> {
         let mut all = self.lock();
         prune(&mut all);
         let running = all
@@ -101,22 +113,38 @@ impl Tasks {
                 kind,
                 progress,
                 abort: handle.abort_handle(),
+                how_far: how_far.map(Arc::new),
             },
         );
         Ok(view(id, kind, &None, true))
     }
 
     pub async fn get(&self, server: Uuid, id: Uuid, wait: Duration) -> Option<Value> {
-        let (kind, mut progress) = {
+        let (kind, mut progress, how_far) = {
             let mut all = self.lock();
             prune(&mut all);
             let task = all.get(&id).filter(|t| t.server == server)?;
-            (task.kind, task.progress.clone())
+            (task.kind, task.progress.clone(), task.how_far.clone())
         };
         let _ = tokio::time::timeout(wait.min(MAX_WAIT), progress.wait_for(Option::is_some)).await;
         let alive = progress.has_changed().is_ok();
         let now = progress.borrow().clone();
-        Some(view(id, kind, &now, alive))
+        let mut shown = view(id, kind, &now, alive);
+        if let Some(how_far) = how_far {
+            shown["progress"] = how_far();
+        }
+        Some(shown)
+    }
+
+    pub fn stop(&self, server: Uuid, id: Uuid, kind: &str) -> Option<bool> {
+        let mut all = self.lock();
+        let task = all.get(&id).filter(|t| t.server == server)?;
+        if task.kind != kind {
+            return Some(false);
+        }
+        task.abort.abort();
+        all.remove(&id);
+        Some(true)
     }
 
     pub fn running(&self) -> bool {
@@ -192,6 +220,39 @@ mod tests {
         assert_eq!(done["state"], "failed");
         assert_eq!(done["status"], 400);
         assert_eq!(done["error"], "not an archive");
+    }
+
+    #[tokio::test]
+    async fn work_tells_how_far_it_is_and_can_be_stopped() {
+        struct Gone(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = self.0.take().map(|tell| tell.send(()));
+            }
+        }
+        let tasks = Tasks::default();
+        let server = Uuid::new_v4();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let gone = Gone(Some(tell));
+        let started = tasks
+            .start_with(
+                server,
+                "remote",
+                Some(Box::new(|| json!({"files_done": 3}))),
+                async move {
+                    let _gone = gone;
+                    std::future::pending().await
+                },
+            )
+            .unwrap();
+        let id = id_of(&started);
+        let now = tasks.get(server, id, Duration::ZERO).await.unwrap();
+        assert_eq!(now["progress"]["files_done"], 3);
+        assert_eq!(tasks.stop(server, id, "pull"), Some(false));
+        assert_eq!(tasks.stop(Uuid::new_v4(), id, "remote"), None);
+        assert_eq!(tasks.stop(server, id, "remote"), Some(true));
+        tokio::time::timeout(SOON, told).await.unwrap().unwrap();
+        assert!(tasks.get(server, id, Duration::ZERO).await.is_none());
     }
 
     #[tokio::test]
