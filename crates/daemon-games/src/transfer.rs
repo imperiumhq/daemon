@@ -20,6 +20,7 @@ use crate::carry::{Arriving, Piece, Sending, WAITING};
 use crate::jobs::Progress;
 use crate::model::{PowerAction, ServerSpec};
 use crate::schedule::Schedule;
+use crate::secure::pin;
 use crate::server::{Held, Hold};
 use crate::settings::write_private;
 use crate::tokens::{Claims, Kind, MAX_TTL};
@@ -78,6 +79,8 @@ struct Note {
     #[serde(default)]
     sha256: String,
     delete_after: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
 }
 
 #[derive(Default)]
@@ -206,6 +209,8 @@ pub struct SendBody {
     token: String,
     #[serde(default = "yes")]
     delete_after: bool,
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 fn yes() -> bool {
@@ -222,6 +227,13 @@ pub async fn start(
         .map_err(|_| Error::Invalid(format!("{} isn't a url", body.url)))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Error::Invalid("the target must be http or https".into()));
+    }
+    if let Some(fingerprint) = &body.fingerprint
+        && (url.scheme() != "https" || !pin::good_fingerprint(fingerprint))
+    {
+        return Err(Error::Invalid(
+            "a target with a certificate needs https and its fingerprint".into(),
+        ));
     }
     api.transfers.begin(uuid, url.as_str())?;
     let shared = Arc::clone(&api);
@@ -290,6 +302,7 @@ async fn go(api: &Arc<Api>, uuid: Uuid, body: SendBody) {
         token: body.token,
         sha256: String::new(),
         delete_after: body.delete_after,
+        fingerprint: body.fingerprint,
     };
     let held = match api.manager.hold(uuid, Hold::Moving) {
         Ok(held) => held,
@@ -320,6 +333,10 @@ async fn leave(api: &Arc<Api>, uuid: Uuid, held: Held) {
     api.activity.forget_server(uuid);
     let _ = std::fs::remove_file(note_file(api, uuid));
     info!(server = %uuid, "the moved server was removed from this node");
+}
+
+fn client(note: &Note) -> Result<reqwest::Client> {
+    pin::client(note.fingerprint.as_deref())
 }
 
 fn target(note: &Note) -> Result<reqwest::Url> {
@@ -382,7 +399,7 @@ async fn send_straight(
         from.recv().await.map(|piece| (piece, from))
     });
     let body = futures_util::stream::once(async move { Ok(axum::body::Bytes::from(head)) });
-    let request = reqwest::Client::new()
+    let request = client(note)?
         .post(target(note)?)
         .header(MOVE_HEADER, &note.sha256)
         .header(SIZE_HEADER, size)
@@ -430,7 +447,7 @@ async fn send_packed(
         Ok::<_, std::io::Error>(axum::body::Bytes::from(head))
     })
     .chain(tokio_util::io::ReaderStream::new(file));
-    let request = reqwest::Client::new()
+    let request = client(note)?
         .post(target(note)?)
         .header(SHA_HEADER, &note.sha256)
         .header("content-type", "application/octet-stream")
@@ -486,7 +503,7 @@ fn arrival(status: u16, answer: &str) -> Arrival {
 }
 
 async fn call(note: &Note) -> Result<(u16, String)> {
-    let reply = reqwest::Client::new()
+    let reply = client(note)?
         .post(target(note)?)
         .header(ASK_HEADER, &note.sha256)
         .timeout(ASK_TIMEOUT)
@@ -932,6 +949,8 @@ pub(crate) mod tests {
     use crate::report::testing::FakePanel;
     use crate::runtime::Runtime;
     use crate::secure::Channel;
+    use crate::secure::cert::Identity;
+    use crate::secure::door::Door;
     use crate::{Manager, Store};
     use std::net::SocketAddr;
 
@@ -994,6 +1013,18 @@ pub(crate) mod tests {
             Node { dir, api, address }
         }
 
+        async fn encrypted() -> (Self, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let own = Identity::open(dir.path()).unwrap();
+            let api = api(dir.path(), None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let door = Door::new(listener, Some(own.config)).unwrap();
+            let router = crate::api::router(Arc::clone(&api));
+            tokio::spawn(async move { axum::serve(door, router).await });
+            (Node { dir, api, address }, own.fingerprint)
+        }
+
         async fn server(&self) -> Uuid {
             let server = self.api.manager.create(spec()).await.unwrap();
             let files = self.api.manager.store.files(&server.spec()).unwrap();
@@ -1043,6 +1074,7 @@ pub(crate) mod tests {
                 token: self.token(uuid),
                 sha256: sha256.into(),
                 delete_after: true,
+                fingerprint: None,
             }
         }
 
@@ -1136,6 +1168,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_move_to_a_node_with_a_certificate_is_encrypted() {
+        let old = Node::new(None).await;
+        let (new, fingerprint) = Node::encrypted().await;
+        let uuid = old.server().await;
+        let mut note = new.note(uuid, "", Stage::Stopping);
+        note.status.target = format!("https://{}", new.address);
+        note.fingerprint = Some(fingerprint);
+        old.api.transfers.begin(uuid, &note.status.target).unwrap();
+        send(&old.api, uuid, &mut note).await.unwrap();
+        assert!(new.has_files(uuid));
+        assert_eq!(ask(&note).await, Arrival::Here);
+    }
+
+    #[tokio::test]
+    async fn a_move_to_someone_else_never_sends_the_files_or_the_token() {
+        let old = Node::new(None).await;
+        let (stranger, _) = Node::encrypted().await;
+        let uuid = old.server().await;
+        let mut note = stranger.note(uuid, "", Stage::Stopping);
+        note.status.target = format!("https://{}", stranger.address);
+        note.fingerprint = Some("ab".repeat(32));
+        old.api.transfers.begin(uuid, &note.status.target).unwrap();
+        assert!(send(&old.api, uuid, &mut note).await.is_err());
+        note.status.target = format!("http://{}", stranger.address);
+        assert!(send(&old.api, uuid, &mut note).await.is_err());
+        assert!(!stranger.has_files(uuid) && old.has_files(uuid));
+        assert!(!stranger.api.transfers.running());
+    }
+
+    #[tokio::test]
     async fn without_a_panel_the_schedules_come_along() {
         let (old, new) = (Node::new(None).await, Node::new(None).await);
         let uuid = old.server().await;
@@ -1160,6 +1222,7 @@ pub(crate) mod tests {
             url: note.status.target,
             token: note.token,
             delete_after: true,
+            fingerprint: None,
         };
         go(&old.api, uuid, body).await;
         let status = old.api.transfers.get(uuid).unwrap();
