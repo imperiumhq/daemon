@@ -33,14 +33,6 @@ fn join(root: &str, name: &str) -> String {
     )
 }
 
-pub fn fresh(path: &Path) -> std::io::Result<std::fs::File> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    std::fs::File::create_new(path)
-}
-
 impl VolumeFiles {
     pub fn real(&self, requested: &str) -> Result<PathBuf> {
         let path = self.find(requested, Last::Keep)?;

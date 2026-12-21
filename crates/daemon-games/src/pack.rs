@@ -1,20 +1,29 @@
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{File, Permissions};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, UNIX_EPOCH};
 
+use daemon_core::safefs::Dir;
 use flate2::read::MultiGzDecoder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
 
 use crate::jobs::Progress;
+use crate::within::{self, Last, Order, Spot};
 use crate::{Error, Result};
 
 pub const IGNORE_FILE: &str = ".pteroignore";
+const MOST_RULES: u64 = 1024 * 1024;
 
 pub fn rules(volume: &Path, extra: &str) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(volume);
-    let from_file = std::fs::read_to_string(volume.join(IGNORE_FILE)).unwrap_or_default();
+    let mut from_file = String::new();
+    let _ = within::resolve(volume, Path::new(IGNORE_FILE), Last::Follow)
+        .and_then(|inside| within::spot(volume, &inside))
+        .and_then(|spot| spot.read())
+        .and_then(|file| file.take(MOST_RULES).read_to_string(&mut from_file));
     for line in from_file.lines().chain(extra.lines()) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -35,27 +44,17 @@ fn ignored(rules: &Gitignore, path: &Path, dir: bool) -> bool {
 
 pub fn walk(volume: &Path, rules: &Gitignore) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![volume.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries.into_iter().rev() {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if ignored(rules, &path, meta.is_dir()) {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(path.clone());
-            }
-            out.push(path);
+    let Ok(top) = Dir::open(volume) else {
+        return out;
+    };
+    let _ = within::walk(&top, Order::Any, &mut |seen| {
+        let path = volume.join(seen.inside);
+        if ignored(rules, &path, seen.stat.is_dir()) {
+            return Ok(false);
         }
-    }
+        out.push(path);
+        Ok(true)
+    });
     out.sort();
     out
 }
@@ -131,35 +130,41 @@ impl Read for Exactly<'_> {
     }
 }
 
-fn add<W: Write>(
-    tar: &mut tar::Builder<W>,
-    volume: &Path,
-    path: &Path,
-    progress: &Progress,
-) -> std::io::Result<bool> {
-    let rel = path.strip_prefix(volume).unwrap_or(path);
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        tar.append_dir(rel, path)?;
-        return Ok(false);
+pub(crate) fn header(spot: &Spot) -> std::io::Result<Option<tar::Header>> {
+    let meta = spot.about()?;
+    let kind = meta.file_type();
+    if !kind.is_dir() && !kind.is_symlink() && !kind.is_file() {
+        return Ok(None);
     }
     let mut header = tar::Header::new_gnu();
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(path)?;
-        header.set_metadata(&meta);
-        header.set_entry_type(tar::EntryType::Symlink);
+    header.set_metadata(&meta);
+    if !kind.is_file() {
         header.set_size(0);
-        tar.append_link(&mut header, rel, target)?;
+    }
+    Ok(Some(header))
+}
+
+fn add<W: Write>(
+    tar: &mut tar::Builder<W>,
+    top: &Dir,
+    rel: &Path,
+    progress: &Progress,
+) -> std::io::Result<bool> {
+    let spot = Spot::below(top, rel)?;
+    let Some(mut header) = header(&spot)? else {
+        return Ok(false);
+    };
+    let kind = header.entry_type();
+    if kind.is_dir() {
+        tar.append_data(&mut header, rel, std::io::empty())?;
+        return Ok(false);
+    }
+    if kind.is_symlink() {
+        tar.append_link(&mut header, rel, spot.read_link()?)?;
         return Ok(true);
     }
-    if !meta.is_file() {
-        return Ok(false);
-    }
-    let mut file = crate::within::read(volume, rel)?;
+    let mut file = spot.read()?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Ok(false);
-    }
     let len = meta.len();
     if crate::quota::weight(&meta) < len {
         tar.append_file(rel, &mut file)?;
@@ -183,25 +188,41 @@ fn pack_into<W: Write>(
     out: W,
     progress: &Progress,
 ) -> Result<(W, usize)> {
-    let paths = walk(volume, rules);
-    let size = |path: &PathBuf| std::fs::symlink_metadata(path).map_or(0, |m| m.len());
-    let total = paths.iter().filter(|p| !p.is_dir()).map(size).sum();
+    let top = Dir::open(volume)?;
+    let mut total = 0;
+    let mut paths = Vec::new();
+    within::walk(&top, Order::Any, &mut |seen| {
+        let dir = seen.stat.is_dir();
+        if ignored(rules, &volume.join(seen.inside), dir) {
+            return Ok(false);
+        }
+        if !dir {
+            total += seen.stat.size;
+        }
+        paths.push(seen.inside.to_path_buf());
+        Ok(true)
+    })?;
+    paths.sort();
     progress.total.store(total, Ordering::Relaxed);
     let mut tar = tar::Builder::new(zstd::Encoder::new(out, 3)?);
     tar.follow_symlinks(false);
     let mut files = 0;
-    for path in &paths {
-        match add(&mut tar, volume, path, progress) {
+    for rel in &paths {
+        match add(&mut tar, &top, rel, progress) {
             Ok(true) => {
                 files += 1;
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }
             Ok(false) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if gone(&top, rel, &e) => {}
             Err(e) => return Err(e.into()),
         }
     }
     Ok((tar.into_inner()?.finish()?, files))
+}
+
+fn gone(top: &Dir, rel: &Path, e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || Spot::below(top, rel).is_err()
 }
 
 fn pack_with(volume: &Path, rules: &Gitignore, out: &Path, progress: &Progress) -> Result<Packed> {
@@ -226,62 +247,156 @@ fn pack_with(volume: &Path, rules: &Gitignore, out: &Path, progress: &Progress) 
 const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 pub fn unpack(archive: &Path, volume: &Path) -> Result<usize> {
+    unpack_without(archive, volume, Path::new(""))
+}
+
+pub fn unpack_without(archive: &Path, volume: &Path, prefix: &Path) -> Result<usize> {
     let mut file = File::open(archive)?;
     let mut magic = [0u8; 2];
     let gzip = file.read(&mut magic)? == 2 && magic == GZIP;
     file.seek(SeekFrom::Start(0))?;
     if gzip {
-        unpack_from(MultiGzDecoder::new(BufReader::new(file)), volume)
+        let reader = MultiGzDecoder::new(BufReader::new(file));
+        unpack_entries(reader, volume, prefix)
     } else {
-        unpack_from(zstd::Decoder::new(file)?, volume)
+        unpack_entries(zstd::Decoder::new(file)?, volume, prefix)
     }
 }
 
 pub fn unpack_from(reader: impl Read, volume: &Path) -> Result<usize> {
+    unpack_entries(reader, volume, Path::new(""))
+}
+
+fn plain(path: &Path) -> bool {
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn unpack_entries(reader: impl Read, volume: &Path, prefix: &Path) -> Result<usize> {
     std::fs::create_dir_all(volume)?;
-    let root = std::fs::canonicalize(volume)?;
+    let top = Dir::open(volume)?;
+    let find = |path: &Path, last| {
+        within::resolve(volume, path, last).map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => {
+                Error::Invalid(format!("{} leads outside the volume", path.display()))
+            }
+            _ => e.into(),
+        })
+    };
+    let ours = |path: &Path| match plain(path) {
+        true => path.strip_prefix(prefix).ok().map(Path::to_path_buf),
+        false => None,
+    };
     let mut entries = 0;
     let mut tar = tar::Archive::new(reader);
-    tar.set_preserve_permissions(true);
-    tar.set_overwrite(true);
     for entry in tar.entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if path.components().any(|c| {
-            !matches!(
-                c,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            )
-        }) {
+        let Some(path) = ours(&entry.path()?) else {
+            continue;
+        };
+        if path.components().all(|c| c == Component::CurDir) {
             continue;
         }
-        if let Some(parent) = root.join(&path).parent() {
-            std::fs::create_dir_all(parent)?;
-            if !std::fs::canonicalize(parent)?.starts_with(&root) {
-                return Err(Error::Invalid(format!(
-                    "{} leads outside the volume",
-                    path.display()
-                )));
-            }
-        }
-        if entry.unpack_in(&root)? {
+        if folder(&entry) {
+            let real = find(&path, Last::Follow)?;
+            let dir = top.descend_or_create(&real, None)?;
+            dir.set_mode(mode(&entry) | 0o700)?;
             entries += 1;
+            continue;
         }
+        let real = find(&path, Last::Keep)?;
+        if let Some(parent) = real.parent() {
+            top.descend_or_create(parent, None)?;
+        }
+        let spot = Spot::below(&top, &real)?;
+        if entry.header().entry_type().is_hard_link() {
+            let target = entry.link_name()?.and_then(|target| ours(&target));
+            let Some(target) = target else { continue };
+            let source = Spot::below(&top, &find(&target, Last::Keep)?)?;
+            clear_name(&spot)?;
+            spot.same_as(&source)?;
+        } else if !put(&mut entry, &spot)? {
+            continue;
+        }
+        entries += 1;
     }
     Ok(entries)
 }
 
+pub(crate) fn mode<R: Read>(entry: &tar::Entry<'_, R>) -> u32 {
+    entry.header().mode().unwrap_or(0o644) & 0o777
+}
+
+pub(crate) fn folder<R: Read>(entry: &tar::Entry<'_, R>) -> bool {
+    let old = entry.header().as_ustar().is_none() && entry.header().as_gnu().is_none();
+    entry.header().entry_type().is_dir() || (old && entry.path_bytes().ends_with(b"/"))
+}
+
+fn clear_name(spot: &Spot) -> std::io::Result<()> {
+    match spot.remove_file() {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn put<R: Read>(entry: &mut tar::Entry<'_, R>, spot: &Spot) -> std::io::Result<bool> {
+    let kind = entry.header().entry_type();
+    if kind.is_symlink() {
+        let target = entry
+            .link_name()?
+            .filter(|target| !target.as_os_str().is_empty())
+            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "a link leads nowhere"))?
+            .into_owned();
+        clear_name(spot)?;
+        spot.link_to(&target)?;
+        return Ok(true);
+    }
+    if kind.is_fifo()
+        || kind.is_character_special()
+        || kind.is_block_special()
+        || kind.is_pax_global_extensions()
+        || kind.is_pax_local_extensions()
+    {
+        return Ok(false);
+    }
+    let mut out = Sparse(spot.fresh(0o600)?);
+    std::io::copy(entry, &mut out)?;
+    let end = out.0.stream_position()?;
+    out.0.set_len(end)?;
+    if let Ok(at) = entry.header().mtime() {
+        out.0
+            .set_modified(UNIX_EPOCH + Duration::from_secs(at.max(1).min(u32::MAX.into())))?;
+    }
+    out.0.set_permissions(Permissions::from_mode(mode(entry)))?;
+    Ok(true)
+}
+
+struct Sparse(File);
+
+impl Write for Sparse {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() >= 4096 && bytes.iter().all(|b| *b == 0) {
+            self.0.seek(SeekFrom::Current(bytes.len() as i64))?;
+            return Ok(bytes.len());
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub fn clear(volume: &Path) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(volume) else {
+    let Ok(top) = Dir::open(volume) else {
         return Ok(());
     };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if std::fs::symlink_metadata(&path)?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
+    for name in top.names()? {
+        let spot = Spot {
+            dir: top.try_clone()?,
+            name,
+        };
+        spot.remove_all()?;
     }
     Ok(())
 }
@@ -403,6 +518,148 @@ mod tests {
             std::fs::read(volume.join("world/level.dat")).unwrap(),
             b"level"
         );
+    }
+
+    fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, kind, what) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_mode(0o4755);
+            header.set_mtime(1_700_000_000);
+            header.set_size(0);
+            if kind.is_symlink() || kind.is_hard_link() {
+                tar.append_link(&mut header, path, what).unwrap();
+            } else {
+                header.set_size(what.len() as u64);
+                tar.append_data(&mut header, path, what.as_bytes()).unwrap();
+            }
+        }
+        tar.into_inner().unwrap()
+    }
+
+    #[test]
+    fn unpacking_stays_in_the_volume() {
+        use tar::EntryType as Kind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let volume = base.join("vol");
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(volume.join("maps/world")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside/file"), volume.join("file")).unwrap();
+        std::os::unix::fs::symlink("maps/world", volume.join("world")).unwrap();
+        let outside = base.join("outside").display().to_string();
+        let raw = archive(&[
+            ("file", Kind::Regular, "mine"),
+            ("world", Kind::Directory, ""),
+            ("world/level.dat", Kind::Regular, "level"),
+            ("same.dat", Kind::Link, "world/level.dat"),
+            ("pipe", Kind::Fifo, ""),
+            ("up", Kind::Symlink, &outside),
+        ]);
+        assert_eq!(unpack_from(&raw[..], &volume).unwrap(), 5);
+        assert_eq!(std::fs::read(volume.join("file")).unwrap(), b"mine");
+        assert_eq!(
+            std::fs::read(volume.join("maps/world/level.dat")).unwrap(),
+            b"level"
+        );
+        assert_eq!(std::fs::read(volume.join("same.dat")).unwrap(), b"level");
+        assert!(!volume.join("pipe").exists());
+        let meta = std::fs::metadata(volume.join("file")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+        let at = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(at.as_secs(), 1_700_000_000);
+
+        for (path, kind) in [
+            ("up/file", Kind::Regular),
+            ("up", Kind::Directory),
+            ("up/deep/file", Kind::Regular),
+        ] {
+            let raw = archive(&[(path, kind, "")]);
+            assert!(unpack_from(&raw[..], &volume).is_err(), "{path}");
+        }
+        let raw = archive(&[("stolen", Kind::Link, "up/file")]);
+        assert!(unpack_from(&raw[..], &volume).is_err());
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_archive_with_full_paths_goes_back_into_the_volume() {
+        use tar::EntryType as Kind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("files.tar");
+        let raw = archive(&[
+            ("srv/vol/a", Kind::Regular, "a"),
+            ("srv/other/b", Kind::Regular, "b"),
+        ]);
+        std::fs::write(&file, zstd::encode_all(&raw[..], 1).unwrap()).unwrap();
+        let volume = dir.path().join("vol");
+        let done = unpack_without(&file, &volume, Path::new("srv/vol")).unwrap();
+        assert_eq!(done, 1);
+        assert_eq!(std::fs::read(volume.join("a")).unwrap(), b"a");
+        assert_eq!(std::fs::read_dir(&volume).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_folder_swapped_while_unpacking_is_not_followed() {
+        struct Swapping<'a>(&'a [u8], usize, PathBuf);
+        impl Read for Swapping<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.len() <= self.1 {
+                    let world = self.2.join("vol/world");
+                    if world.is_dir() && !world.is_symlink() {
+                        std::fs::rename(&world, self.2.join("vol/old")).unwrap();
+                        std::os::unix::fs::symlink(self.2.join("outside"), &world).unwrap();
+                    }
+                }
+                let n = out.len().min(self.0.len()).min(512);
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        use tar::EntryType as Kind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let raw = archive(&[
+            ("world", Kind::Directory, ""),
+            ("world/a", Kind::Regular, "a"),
+            ("world/b", Kind::Regular, "b"),
+        ]);
+        let reader = Swapping(&raw, 4 * 512, base.clone());
+        assert!(unpack_from(reader, &base.join("vol")).is_err());
+        assert!(base.join("vol/old/a").exists());
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rules_are_only_read_from_a_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(dir.path().join("list"), "a\n").unwrap();
+        std::fs::write(volume.join("a"), b"a").unwrap();
+        std::os::unix::fs::symlink("../list", volume.join(IGNORE_FILE)).unwrap();
+        assert_eq!(walk(&volume, &rules(&volume, "").unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn empty_stretches_take_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        let mut content = vec![0u8; 3 * 1024 * 1024];
+        content[2_000_000] = 7;
+        std::fs::write(volume.join("map"), &content).unwrap();
+        let out = dir.path().join("b.tar.zst");
+        pack(&volume, "", &out).unwrap();
+        let back = dir.path().join("back");
+        unpack(&out, &back).unwrap();
+        assert_eq!(std::fs::read(back.join("map")).unwrap(), content);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::VolumeFiles;
 use crate::quota::Metered;
+use crate::within::{Last, Order, Spot, walk};
 use crate::{Error, Result};
 
 pub const MAX_EXTRACTED: u64 = 50 * 1024 * 1024 * 1024;
@@ -68,22 +69,6 @@ impl Format {
     }
 }
 
-fn walk(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    out.push(path.to_path_buf());
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        let mut entries: Vec<_> = std::fs::read_dir(path)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
-        entries.sort();
-        for entry in entries {
-            walk(&entry, out)?;
-        }
-    }
-    Ok(())
-}
-
 fn relative(base: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(base).unwrap_or(path).to_path_buf()
 }
@@ -103,13 +88,20 @@ pub fn compress(
     let mut paths = Vec::new();
     for item in names {
         let path = files.real(&format!("{}/{}", root.trim_end_matches('/'), item))?;
-        if std::fs::symlink_metadata(&path).is_err() {
+        let spot = files.at(&path)?;
+        if !spot.exists() {
             return Err(Error::Invalid(format!(
                 "{} does not exist",
                 files.inside(&path)
             )));
         }
-        walk(&path, &mut paths)?;
+        paths.push(path.clone());
+        if spot.is_dir() {
+            walk(&spot.folder()?, Order::Names, &mut |seen| {
+                paths.push(path.join(seen.inside));
+                Ok(true)
+            })?;
+        }
     }
 
     let stamp = crate::crash::now();
@@ -128,21 +120,22 @@ pub fn compress(
         _ => format!("archive-{stamp}.{}", format.extension()),
     };
     let target = base.join(&archive_name);
-    if std::fs::symlink_metadata(&target).is_ok() {
+    let spot = files.at(&target)?;
+    if spot.exists() {
         return Err(Error::Conflict(format!(
             "{} already exists",
             files.inside(&target)
         )));
     }
-    let partial = base.join(format!(".{archive_name}.part"));
+    let partial = spot.beside(format!(".{archive_name}.part"))?;
     let written = write_archive(files, &base, &paths, format, &partial);
     if let Err(e) = written {
-        let bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-        let _ = std::fs::remove_file(&partial);
+        let bytes = partial.bytes();
+        let _ = partial.remove_file();
         files.shrink(bytes);
         return Err(quota(files, e));
     }
-    std::fs::rename(&partial, &target)?;
+    partial.rename(&spot)?;
     files.hand_over(&target);
     Ok(files.inside(&target))
 }
@@ -164,50 +157,51 @@ fn write_archive(
     base: &Path,
     paths: &[PathBuf],
     format: Format,
-    out: &Path,
+    out: &Spot,
 ) -> Result<()> {
-    let file = BufWriter::new(Metered::new(crate::fileops::fresh(out)?, files.room()));
+    let file = BufWriter::new(Metered::new(out.fresh(0o644)?, files.room()));
     match format {
         Format::Zip => {
             let mut zip = zip::ZipWriter::new(file);
             for path in paths {
-                let rel = relative(base, path);
-                let name = rel.to_string_lossy().replace('\\', "/");
-                let meta = std::fs::symlink_metadata(path)?;
+                let name = relative(base, path).to_string_lossy().replace('\\', "/");
+                let spot = files.at(path)?;
+                let stat = spot.stat()?;
                 let options = zip::write::SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
-                    .unix_permissions(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()));
-                if meta.is_dir() {
+                    .unix_permissions(stat.mode);
+                if stat.is_dir() {
                     zip.add_directory(format!("{name}/"), options)
                         .map_err(|e| Error::Runtime(e.to_string()))?;
-                } else if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(path)?;
+                } else if stat.is_symlink() {
+                    let target = spot.read_link()?;
                     zip.add_symlink(name, target.to_string_lossy(), options)
                         .map_err(|e| Error::Runtime(e.to_string()))?;
-                } else {
+                } else if stat.is_file() {
+                    let mut source = spot.read()?;
                     zip.start_file(name, options)
                         .map_err(|e| Error::Runtime(e.to_string()))?;
-                    std::io::copy(&mut File::open(path)?, &mut zip)?;
+                    std::io::copy(&mut source, &mut zip)?;
                 }
             }
             zip.finish().map_err(|e| Error::Runtime(e.to_string()))?;
         }
-        Format::Tar => tar_into(base, paths, file)?.flush()?,
+        Format::Tar => tar_into(files, base, paths, file)?.flush()?,
         Format::TarGz => {
             let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            tar_into(base, paths, gz)?.finish()?.flush()?;
+            tar_into(files, base, paths, gz)?.finish()?.flush()?;
         }
         Format::TarZst => {
             let zst = zstd::Encoder::new(file, 3)?;
-            tar_into(base, paths, zst)?.finish()?.flush()?;
+            tar_into(files, base, paths, zst)?.finish()?.flush()?;
         }
         Format::TarXz => {
             let xz = lzma_rust2::XzWriter::new(file, lzma_rust2::XzOptions::with_preset(6))?;
-            tar_into(base, paths, xz)?.finish()?.flush()?;
+            tar_into(files, base, paths, xz)?.finish()?.flush()?;
         }
         Format::TarBz2 => {
             let bz = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
-            tar_into(base, paths, bz)?.finish()?.flush()?;
+            tar_into(files, base, paths, bz)?.finish()?.flush()?;
         }
         Format::SevenZ | Format::Gz => {
             return Err(Error::Invalid(
@@ -218,16 +212,22 @@ fn write_archive(
     Ok(())
 }
 
-fn tar_into<W: Write>(base: &Path, paths: &[PathBuf], out: W) -> Result<W> {
+fn tar_into<W: Write>(files: &VolumeFiles, base: &Path, paths: &[PathBuf], out: W) -> Result<W> {
     let mut builder = tar::Builder::new(out);
     builder.follow_symlinks(false);
     for path in paths {
         let rel = relative(base, path);
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            builder.append_dir(&rel, path)?;
+        let spot = files.at(path)?;
+        let Some(mut header) = crate::pack::header(&spot)? else {
+            continue;
+        };
+        let kind = header.entry_type();
+        if kind.is_dir() {
+            builder.append_data(&mut header, &rel, std::io::empty())?;
+        } else if kind.is_symlink() {
+            builder.append_link(&mut header, &rel, spot.read_link()?)?;
         } else {
-            builder.append_path_with_name(path, &rel)?;
+            builder.append_file(&rel, &mut spot.read()?)?;
         }
     }
     Ok(builder.into_inner()?)
@@ -266,9 +266,11 @@ pub fn unpack(files: &VolumeFiles, root: &str, file: &str, overwrite: bool) -> R
     let archive = files.real(&format!("{}/{}", root.trim_end_matches('/'), file))?;
     let format = Format::guess(file)
         .ok_or_else(|| Error::Invalid(format!("{file} isn't an archive this daemon can open")))?;
-    let meta = std::fs::symlink_metadata(&archive)
+    let spot = files.at(&archive)?;
+    let stat = spot
+        .stat()
         .map_err(|_| Error::Invalid(format!("{} does not exist", files.inside(&archive))))?;
-    if !meta.is_file() {
+    if !stat.is_file() {
         return Err(Error::Invalid(format!(
             "{} isn't a file",
             files.inside(&archive)
@@ -281,7 +283,7 @@ pub fn unpack(files: &VolumeFiles, root: &str, file: &str, overwrite: bool) -> R
         keep: !overwrite,
         done: Unpacked::default(),
     };
-    let reader = BufReader::new(File::open(&archive)?);
+    let reader = BufReader::new(spot.read()?);
     let unpacked = match format {
         Format::Zip => into.unzip(reader),
         Format::Tar => into.untar(reader),
@@ -289,7 +291,7 @@ pub fn unpack(files: &VolumeFiles, root: &str, file: &str, overwrite: bool) -> R
         Format::TarZst => into.untar(zstd::Decoder::new(reader)?),
         Format::TarXz => into.untar(lzma_rust2::XzReader::new(reader, true)),
         Format::TarBz2 => into.untar(bzip2::read::MultiBzDecoder::new(reader)),
-        Format::SevenZ => into.un7z(File::open(&archive)?),
+        Format::SevenZ => into.un7z(spot.read()?),
         Format::Gz => into.gunzip(&archive, flate2::read::MultiGzDecoder::new(reader)),
     };
     unpacked.map_err(|e| quota(files, e))?;
@@ -301,8 +303,15 @@ fn too_much() -> Error {
 }
 
 impl Opening<'_> {
+    fn folder(&self, rel: &Path) -> Result<PathBuf> {
+        let shown = self.files.inside(&self.dest.join(rel));
+        let target = self.files.find(&shown, Last::Follow)?;
+        self.files.make_dirs(&target)?;
+        Ok(target)
+    }
+
     fn kept(&mut self, target: &Path) -> bool {
-        let kept = self.keep && std::fs::symlink_metadata(target).is_ok();
+        let kept = self.keep && self.files.there(target);
         self.done.skipped += usize::from(kept);
         kept
     }
@@ -313,25 +322,26 @@ impl Opening<'_> {
         if self.kept(&target) {
             return Ok(());
         }
-        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+        let spot = self.files.at(&target)?;
+        if spot.is_dir() {
             return Err(Error::Conflict(format!(
                 "{} is a folder",
                 self.files.inside(&target)
             )));
         }
-        let partial = self.dest.join(format!(".{}.part", uuid::Uuid::new_v4()));
-        let mut out = Metered::new(File::create_new(&partial)?, self.files.room());
+        let partial = spot.beside(format!(".{}.part", uuid::Uuid::new_v4()))?;
+        let mut out = Metered::new(partial.create(0o644)?, self.files.room());
         let copied = std::io::copy(&mut reader.take(MAX_EXTRACTED + 1), &mut out);
         let put = match copied {
             Ok(bytes) if bytes > MAX_EXTRACTED => Err(too_much()),
             Ok(_) => {
-                replace(self.files, &target);
-                std::fs::rename(&partial, &target).map_err(Error::Io)
+                replace(self.files, &spot);
+                partial.rename(&spot).map_err(Error::Io)
             }
             Err(e) => Err(e.into()),
         };
         if let Err(e) = put {
-            let _ = std::fs::remove_file(&partial);
+            let _ = partial.remove_file();
             self.files.shrink(out.taken);
             return Err(e);
         }
@@ -363,12 +373,12 @@ impl Opening<'_> {
                     }
                 };
                 let put = if entry.is_directory() {
-                    self.files.make_dirs(&target)
+                    self.folder(&rel).map(|_| ())
                 } else if self.kept(&target) {
                     std::io::copy(reader, &mut std::io::sink())?;
                     return Ok(true);
                 } else {
-                    fill(self.files, &target, &mut reader.take(entry.size()))
+                    fill(self.files, &target, &mut reader.take(entry.size()), 0o644)
                 };
                 if let Err(e) = put {
                     failed = Some(e);
@@ -387,8 +397,6 @@ impl Opening<'_> {
     fn untar(&mut self, reader: impl Read) -> Result<()> {
         let files = self.files;
         let mut archive = tar::Archive::new(reader);
-        archive.set_preserve_permissions(true);
-        archive.set_overwrite(true);
         let mut total = 0u64;
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -403,27 +411,29 @@ impl Opening<'_> {
             if kind.is_hard_link() {
                 continue;
             }
+            let mode = crate::pack::mode(&entry);
+            if crate::pack::folder(&entry) {
+                let target = self.folder(&rel)?;
+                if target != files.root() {
+                    files.at(&target)?.chmod(mode | 0o700)?;
+                }
+                self.done.entries += 1;
+                continue;
+            }
             let target = place(files, &self.dest, &rel)?;
-            if !kind.is_dir() && self.kept(&target) {
+            if self.kept(&target) {
                 continue;
             }
             if let Some(parent) = target.parent() {
                 files.make_dirs(parent)?;
-                let real_parent = std::fs::canonicalize(parent)?;
-                if !real_parent.starts_with(files.root()) {
-                    return Err(Error::Invalid(format!(
-                        "{} leads outside the server's files",
-                        rel.display()
-                    )));
-                }
             }
-            if kind.is_file() {
-                replace(files, &target);
-            }
+            let spot = files.at(&target)?;
+            replace(files, &spot);
             files.grow(entry.size())?;
-            entry.unpack_in(&self.dest)?;
-            files.hand_over(&target);
-            self.done.entries += 1;
+            if crate::pack::put(&mut entry, &spot)? {
+                files.hand_over(&target);
+                self.done.entries += 1;
+            }
         }
         Ok(())
     }
@@ -445,17 +455,17 @@ impl Opening<'_> {
             }
             let target = place(self.files, &self.dest, &rel)?;
             if item.is_dir() {
-                self.files.make_dirs(&target)?;
+                self.folder(&rel)?;
             } else if item.is_symlink() || self.kept(&target) {
                 continue;
             } else {
                 let mode = item.unix_mode();
-                fill(self.files, &target, &mut item)?;
-                if let Some(mode) = mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::Permissions::from_mode(mode & 0o777);
-                    std::fs::set_permissions(&target, mode)?;
-                }
+                fill(
+                    self.files,
+                    &target,
+                    &mut item,
+                    mode.unwrap_or(0o644) & 0o777,
+                )?;
             }
             self.done.entries += 1;
         }
@@ -463,27 +473,25 @@ impl Opening<'_> {
     }
 }
 
-fn fill(files: &VolumeFiles, target: &Path, reader: &mut dyn Read) -> Result<()> {
+fn fill(files: &VolumeFiles, target: &Path, reader: &mut dyn Read, mode: u32) -> Result<()> {
     if let Some(parent) = target.parent() {
         files.make_dirs(parent)?;
     }
-    replace(files, target);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
+    let spot = files.at(target)?;
+    replace(files, &spot);
+    let file = spot.create(0o644)?;
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
     let mut out = Metered::new(file, files.room());
     let copied = std::io::copy(reader, &mut out);
     files.hand_over(target);
     copied?;
+    out.inner.set_permissions(permissions)?;
     Ok(())
 }
 
-fn replace(files: &VolumeFiles, target: &Path) {
-    let before = std::fs::symlink_metadata(target)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if std::fs::remove_file(target).is_ok() {
+fn replace(files: &VolumeFiles, spot: &Spot) {
+    let before = spot.bytes();
+    if spot.remove_file().is_ok() {
         files.shrink(before);
     }
 }
@@ -619,6 +627,72 @@ mod tests {
         std::fs::write(files.root().join("link.tar"), raw).unwrap();
         assert!(decompress(&files, "/", "link.tar").is_err());
         assert!(!dir.path().join("through.txt").exists());
+    }
+
+    #[test]
+    fn links_from_an_archive_do_not_carry_files_out() {
+        let (dir, files) = volume();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(base.join("outside")).unwrap();
+        for target in [base.join("outside"), PathBuf::from("../outside")] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            tar.append_link(&mut header, "world/up", &target).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "world/up/new", &b"x"[..])
+                .unwrap();
+            let raw = tar.into_inner().unwrap();
+            std::fs::write(files.root().join("a.tar"), raw).unwrap();
+            assert!(decompress(&files, "/", "a.tar").is_err());
+            assert!(files.root().join("world/up").is_symlink());
+            assert!(files.read("world/up").is_err());
+        }
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn archives_open_through_links_inside_the_server() {
+        let (_dir, files) = volume();
+        let root = files.root().to_path_buf();
+        for format in [Format::Zip, Format::TarGz] {
+            let made = compress(&files, "/", &["world".into()], format, Some("snap")).unwrap();
+            std::fs::rename(root.join("world"), root.join("maps")).unwrap();
+            std::fs::remove_file(root.join("maps/level.dat")).unwrap();
+            std::os::unix::fs::symlink("/home/container/maps", root.join("world")).unwrap();
+            decompress(&files, "/", &made).unwrap();
+            assert!(root.join("world").is_symlink(), "{format:?}");
+            assert_eq!(
+                std::fs::read(root.join("maps/level.dat")).unwrap(),
+                b"level"
+            );
+            std::fs::remove_file(root.join("world")).unwrap();
+            std::fs::rename(root.join("maps"), root.join("world")).unwrap();
+        }
+    }
+
+    #[test]
+    fn pipes_are_left_out_of_archives() {
+        let (_dir, files) = volume();
+        let pipe = files.root().join("world/pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for format in [Format::Zip, Format::Tar] {
+            let made = compress(&files, "/", &["world".into()], format, Some("snap")).unwrap();
+            std::fs::create_dir(files.root().join("back")).unwrap();
+            let name = made.trim_start_matches('/').to_string();
+            std::fs::rename(
+                files.root().join(&name),
+                files.root().join("back").join(&name),
+            )
+            .unwrap();
+            decompress(&files, "/back", &name).unwrap();
+            assert!(files.root().join("back/world/level.dat").exists());
+            assert!(!files.root().join("back/world/pipe").exists());
+            std::fs::remove_dir_all(files.root().join("back")).unwrap();
+        }
     }
 
     #[test]

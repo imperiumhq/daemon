@@ -448,18 +448,6 @@ pub fn resolve(root: &Path, asked: &Path, last: Last) -> Result<PathBuf> {
     Ok(at.into_iter().map(|(name, _)| name).collect())
 }
 
-pub fn read(root: &Path, inside: &Path) -> Result<File> {
-    spot(root, inside)?.read()
-}
-
-pub fn create(root: &Path, inside: &Path, mode: u32) -> Result<File> {
-    spot(root, inside)?.create(mode)
-}
-
-pub fn append(root: &Path, inside: &Path) -> Result<File> {
-    spot(root, inside)?.append()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
