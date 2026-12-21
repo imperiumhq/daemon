@@ -31,6 +31,7 @@ pub struct Api {
     pub activity: Arc<crate::activity::Activity>,
     pub ws: Arc<crate::ws_control::Control>,
     pub tasks: Arc<crate::tasks::Tasks>,
+    pub uploads: crate::upload::Uploads,
     pub token: String,
     pub version: String,
 }
@@ -107,6 +108,12 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/{uuid}/backup", post(take_backup))
         .route("/{uuid}/backups/{id}/restore", post(restore_backup))
         .route("/{uuid}/backups/{id}", delete(delete_backup))
+        .route(
+            "/{uuid}/backups/{id}/upload",
+            get(upload_status)
+                .post(start_upload)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/{uuid}/activity", get(list_activity))
         .layer(middleware::from_fn_with_state(Arc::clone(&api), record));
 
@@ -125,6 +132,8 @@ pub fn router(api: Arc<Api>) -> Router {
 
     Router::new()
         .route("/api/system", get(system))
+        .route("/api/backups/scheduled", get(scheduled_backups))
+        .route("/api/backups/test", post(test_storage))
         .route("/api/transfers/token", post(crate::transfer::mint))
         .route("/api/eggs/parse", post(parse_egg))
         .nest("/api/servers", servers)
@@ -259,6 +268,7 @@ async fn system(State(api): Shared) -> Json<Value> {
         "version": api.version,
         "servers": api.manager.list().len(),
         "container_runtime": runtime,
+        "features": ["backup-upload"],
     }))
 }
 
@@ -936,6 +946,8 @@ struct BackupBody {
     adapter: Option<String>,
     #[serde(default)]
     ignore: String,
+    #[serde(default)]
+    id: Option<Uuid>,
 }
 
 fn adapter(name: Option<&str>) -> Reply<Option<crate::remote::Adapter>> {
@@ -960,13 +972,17 @@ async fn take_backup(
     let volume = api.manager.store.volume(uuid);
     let kind = adapter(body.adapter.as_deref())?;
     let backups = api.backups.clone();
+    let label = crate::remote::Label {
+        id: body.id,
+        schedule: String::new(),
+    };
     let work = async move {
         Ok(match kind {
             None => json!(backups.take(uuid, volume, "manual").await?),
             Some(kind) => json!(
                 backups
                     .remote
-                    .take(uuid, &volume, kind, &body.ignore)
+                    .take_as(uuid, &volume, kind, &body.ignore, label)
                     .await?
             ),
         })
@@ -982,44 +998,157 @@ async fn take_backup(
 struct RestoreBody {
     #[serde(default)]
     truncate_directory: bool,
+    #[serde(default)]
+    source: Option<crate::remote::Source>,
 }
 
 async fn restore_backup(
     State(api): Shared,
     Path((uuid, id)): Path<(Uuid, String)>,
+    Query(mode): Query<Mode>,
     body: Option<Json<RestoreBody>>,
-) -> Reply<Json<Value>> {
+) -> Reply<Response> {
     let server = api.manager.get(uuid)?;
     if server.state().is_up() || server.state() == ServerState::Installing {
         return Err(Error::Conflict(
             "stop the server before restoring a backup".into(),
         ));
     }
-    let truncate = body.map(|Json(b)| b.truncate_directory).unwrap_or(false);
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let truncate = body.truncate_directory;
     let volume = api.manager.store.volume(uuid);
-    if api.backups.remote.find(uuid, &id).is_some() {
-        let entry = api
-            .backups
-            .remote
-            .restore(uuid, &volume, &id, truncate)
-            .await?;
-        return Ok(Json(json!(entry)));
+    let backups = api.backups.clone();
+    if let Some(source) = body.source {
+        crate::upload::web(&source.url)?;
+        let id =
+            Uuid::parse_str(&id).map_err(|_| Error::Invalid(format!("bad backup id {id:?}")))?;
+        let work = async move {
+            backups
+                .remote
+                .restore_from(&volume, id, &source, truncate)
+                .await?;
+            Ok(json!({"id": id, "bytes": source.bytes, "sha256": source.sha256}))
+        };
+        return now_or_later(&api, uuid, "restore", &mode, work).await;
     }
-    let manifest = api.backups.restore(uuid, volume, &id).await?;
-    Ok(Json(json!(manifest)))
+    let work = async move {
+        if backups.remote.find(uuid, &id).is_some() {
+            let entry = backups.remote.restore(uuid, &volume, &id, truncate).await?;
+            return Ok(json!(entry));
+        }
+        Ok(json!(backups.restore(uuid, volume, &id).await?))
+    };
+    now_or_later(&api, uuid, "restore", &mode, work).await
 }
 
 async fn delete_backup(
     State(api): Shared,
     Path((uuid, id)): Path<(Uuid, String)>,
 ) -> Reply<StatusCode> {
-    api.manager.get(uuid)?;
+    api.uploads.cancel(uuid, &id);
     if api.backups.remote.find(uuid, &id).is_some() {
         api.backups.remote.delete(uuid, &id).await?;
     } else {
+        api.manager.get(uuid)?;
         api.backups.delete(uuid, &id)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UploadBody {
+    #[serde(default)]
+    own: bool,
+    #[serde(default)]
+    part_size: u64,
+    #[serde(default)]
+    parts: Vec<crate::upload::Part>,
+}
+
+async fn start_upload(
+    State(api): Shared,
+    Path((uuid, id)): Path<(Uuid, String)>,
+    Json(body): Json<UploadBody>,
+) -> Reply<(StatusCode, Json<Value>)> {
+    use crate::upload::{Fault, MAX_PARTS, Outcome, send_parts, web};
+    let entry = api
+        .backups
+        .remote
+        .find(uuid, &id)
+        .ok_or_else(|| Error::Invalid(format!("backup {id} not found")))?;
+    if body.own {
+        if api.backups.remote.targets()?.s3.is_none() {
+            return Err(Error::Invalid("no s3 bucket is set up for backups".into()));
+        }
+        let remote = api.backups.remote.clone();
+        let backup = id.clone();
+        let shown = api.uploads.start(uuid, &id, entry.bytes, |_| async move {
+            Outcome {
+                fault: remote.send_own(uuid, &backup).await.err().map(|e| Fault {
+                    kind: "own",
+                    message: e.to_string(),
+                    ..Fault::default()
+                }),
+                ..Outcome::default()
+            }
+        });
+        return Ok((StatusCode::ACCEPTED, Json(shown)));
+    }
+    if entry.adapter != crate::remote::Adapter::Archive {
+        return Err(Error::Conflict(format!(
+            "backup {id} is not kept on this node"
+        )));
+    }
+    if body.part_size < 1024 * 1024 || body.parts.len() > MAX_PARTS {
+        return Err(Error::Invalid(format!(
+            "send up to {MAX_PARTS} parts of at least 1 MiB"
+        )));
+    }
+    for part in &body.parts {
+        web(&part.url)?;
+    }
+    let shown = api.uploads.start(uuid, &id, entry.bytes, move |meter| {
+        send_parts(
+            entry.location.into(),
+            entry.sha256,
+            body.part_size,
+            body.parts,
+            meter,
+        )
+    });
+    Ok((StatusCode::ACCEPTED, Json(shown)))
+}
+
+async fn upload_status(State(api): Shared, Path((uuid, id)): Path<(Uuid, String)>) -> Response {
+    match api.uploads.get(uuid, &id) {
+        Some(status) => Json(status).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "the node does not know this upload any more"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn scheduled_backups(State(api): Shared) -> Reply<Json<Value>> {
+    let remote = api.backups.remote.clone();
+    let all = blocking(move || Ok(remote.scheduled())).await?;
+    Ok(Json(json!(
+        all.into_iter()
+            .map(|(server, entry)| {
+                let mut v = json!(entry);
+                v["server"] = json!(server);
+                v
+            })
+            .collect::<Vec<_>>()
+    )))
+}
+
+async fn test_storage(Json(links): Json<crate::upload::Probe>) -> Reply<Json<Value>> {
+    for link in [&links.put, &links.get, &links.delete] {
+        crate::upload::web(link)?;
+    }
+    Ok(Json(crate::upload::probe(links).await))
 }
 
 async fn websocket(

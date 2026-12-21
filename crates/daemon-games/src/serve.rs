@@ -39,6 +39,7 @@ pub async fn serve(
         store.root().join("activity"),
     ));
     let backups = Backups::new(store.backups_dir(), options.backups_kept)?;
+    backups.remote.clean();
     let sftp_users = Arc::new(crate::sftp_users::Users::new(
         options.data_dir.join("sftp/users.json"),
     ));
@@ -78,6 +79,7 @@ pub async fn serve(
         activity,
         ws: Default::default(),
         tasks: Default::default(),
+        uploads: Default::default(),
         token: options.token.clone(),
         version: options.version.clone(),
     });
