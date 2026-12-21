@@ -66,7 +66,7 @@ Status: **done**, **partial** (works, not everything), **todo**, or **n/a**
 | List, read, write, delete, mkdir, jailed | `routes/api/servers/_server_/files/*` | done |
 | Rename, copy, copy many, symlink, stat, chmod | same | partial (rename, copy, chmod, recursive delete) |
 | Compress and extract (zip, tar, gz, xz, zstd, 7z, rar) | `server/filesystem/archive` | partial (zip, tar, tar.gz, tar.zst, tar.xz, tar.bz2; 7z opens only; rar n/a: unrar's licence forbids it in AGPL code) |
-| Pull from URL | `server/filesystem/pull` | done (private addresses refused, redirects checked) |
+| Pull from URL | `server/filesystem/pull` | done (private addresses refused, redirects checked, sha256 and sha512 verified) |
 | Trash | `server/filesystem/trash.rs` | done (list, restore, delete, empty) |
 | Diff and revisions | `server/diff`, `files/revisions` | todo |
 | Search, match counting, ignore matches | `files/search.rs`, `ignore_matches.rs` | partial (names and contents with match counts) |

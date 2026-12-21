@@ -123,7 +123,8 @@ websocket also takes `?token=`). The routes follow the Wings shape:
 | `GET /api/servers/{uuid}/logs?size=100` | The last console lines |
 | `POST /api/servers/{uuid}/reinstall` | Run the install script again |
 | `GET /api/servers/{uuid}/ws` | Console, status and stats as they happen |
-| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy`, `chmod`, `compress`, `decompress`, `pull`, `search`, `directory-sizes`, `trash` |
+| `/api/servers/{uuid}/files/...` | `list-directory`, `contents`, `write`, `delete`, `create-directory`, `rename`, `copy`, `chmod`, `compress`, `decompress`, `pull`, `search`, `directory-sizes`, `trash`. `pull` takes `sha256` and `sha512` and deletes a file that does not match; `bytes` reads part of a file as base64 |
+| `GET /api/servers/{uuid}/tasks/{id}?wait=20` | How a job is going. `?background=true` on `files/pull`, `files/compress`, `files/decompress` and `backup` answers at once with a job |
 | `POST /api/servers/{uuid}/query` | Ask the game itself: `{"protocol": "minecraft", "port": 25565}` |
 | `GET /api/servers/{uuid}/crashes` | The last crash reports, with the console lines before each |
 | `/api/servers/{uuid}/backup(s)` | Take, list, restore and delete backups |
