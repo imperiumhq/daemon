@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::jobs::Progress;
+use crate::pack::LeftOut;
 use crate::restic::Repository;
 use crate::s3::Bucket;
 use crate::{Error, Result};
@@ -39,6 +40,8 @@ pub struct Entry {
     pub ignored: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub schedule: String,
+    #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
+    pub left_out: LeftOut,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +229,7 @@ impl Remote {
             location: String::new(),
             ignored: ignore.to_string(),
             schedule: label.schedule.clone(),
+            left_out: LeftOut::default(),
         };
         match adapter {
             Adapter::Archive => {
@@ -239,6 +243,7 @@ impl Remote {
                 entry.bytes = packed.bytes;
                 entry.files = packed.files as u64;
                 entry.sha256 = packed.sha256;
+                entry.left_out = packed.left_out;
                 entry.location = out.display().to_string();
             }
             Adapter::S3 => {
@@ -252,6 +257,7 @@ impl Remote {
                 entry.bytes = packed.bytes;
                 entry.files = packed.files as u64;
                 entry.sha256 = packed.sha256;
+                entry.left_out = packed.left_out;
                 entry.location = key;
             }
             Adapter::Restic => {
@@ -259,7 +265,7 @@ impl Remote {
                 repo.init().await?;
                 let (vol, ign) = (volume.to_path_buf(), ignore.to_string());
                 let files = tokio::task::spawn_blocking(move || {
-                    crate::pack::rules(&vol, &ign).map(|rules| crate::pack::walk(&vol, &rules))
+                    crate::pack::rules(&vol, &ign).and_then(|rules| crate::pack::walk(&vol, &rules))
                 })
                 .await
                 .map_err(|e| Error::Runtime(e.to_string()))??;
@@ -484,6 +490,23 @@ mod tests {
         remote.delete(uuid, &entry.id).await.unwrap();
         assert!(remote.list(uuid).is_empty());
         assert!(!PathBuf::from(&entry.location).exists());
+    }
+
+    #[tokio::test]
+    async fn a_backup_says_what_it_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path().join("backups"));
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a"), b"a").unwrap();
+        let uuid = Uuid::new_v4();
+        let take = || remote.take(uuid, &volume, Adapter::Archive, "");
+        let whole = serde_json::to_value(take().await.unwrap()).unwrap();
+        assert!(whole.get("left_out").is_none());
+        let _socket = std::os::unix::net::UnixListener::bind(volume.join("socket")).unwrap();
+        let entry = take().await.unwrap();
+        assert_eq!((entry.files, entry.left_out.count), (1, 1));
+        assert_eq!(remote.find(uuid, &entry.id), Some(entry));
     }
 
     #[tokio::test]

@@ -401,6 +401,15 @@ fn walk_with(
     Ok(())
 }
 
+pub fn settle_on_disk(path: &Path) -> Result<()> {
+    let dir = Dir::open(path)?;
+    #[cfg(target_os = "linux")]
+    nix::unistd::syncfs(dir.as_fd().as_raw_fd())?;
+    #[cfg(not(target_os = "linux"))]
+    File::from(OwnedFd::from(dir)).sync_all()?;
+    Ok(())
+}
+
 pub fn remove_folder(path: &Path) -> Result<()> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(ErrorKind::InvalidInput.into());

@@ -166,6 +166,7 @@ async fn unpack_field(
         let done = crate::pack::unpack_from(MultiGzDecoder::new(&mut chunks), &volume);
         if done.is_ok() {
             std::io::copy(&mut chunks, &mut std::io::sink())?;
+            crate::within::settle_on_disk(&volume)?;
         }
         done
     });

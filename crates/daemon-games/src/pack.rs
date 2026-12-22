@@ -8,6 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use daemon_core::safefs::Dir;
 use flate2::read::MultiGzDecoder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::jobs::Progress;
@@ -16,6 +17,9 @@ use crate::{Error, Result};
 
 pub const IGNORE_FILE: &str = ".pteroignore";
 const MOST_RULES: u64 = 1024 * 1024;
+const LONGEST_PATH: usize = 4095;
+const MOST_NAMED: usize = 20;
+const TALLY: &str = "IMPERIUM.tally";
 
 pub fn rules(volume: &Path, extra: &str) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(volume);
@@ -42,21 +46,100 @@ fn ignored(rules: &Gitignore, path: &Path, dir: bool) -> bool {
     rules.matched_path_or_any_parents(path, dir).is_ignore()
 }
 
-pub fn walk(volume: &Path, rules: &Gitignore) -> Vec<PathBuf> {
+pub fn walk(volume: &Path, rules: &Gitignore) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(top) = Dir::open(volume) else {
-        return out;
-    };
-    let _ = within::walk(&top, Order::Any, &mut |seen| {
+    within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
         let path = volume.join(seen.inside);
         if ignored(rules, &path, seen.stat.is_dir()) {
             return Ok(false);
         }
         out.push(path);
         Ok(true)
-    });
+    })?;
     out.sort();
-    out
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub files: u64,
+    pub folders: u64,
+    pub links: u64,
+    pub bytes: u64,
+}
+
+impl Tally {
+    pub fn of(volume: &Path) -> Result<Self> {
+        let mut tally = Tally::default();
+        within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
+            if seen.stat.is_dir() {
+                tally.folders += 1;
+            } else if seen.stat.is_symlink() {
+                tally.links += 1;
+            } else if seen.stat.is_file() {
+                tally.files += 1;
+                tally.bytes += seen.stat.size;
+            }
+            Ok(true)
+        })?;
+        Ok(tally)
+    }
+
+    pub fn entries(&self) -> u64 {
+        self.files + self.folders + self.links
+    }
+
+    fn write<W: Write>(&self, tar: &mut tar::Builder<W>) -> Result<()> {
+        let value = serde_json::to_string(self)?;
+        let rest = format!(" {TALLY}={value}\n");
+        let mut len = rest.len();
+        while len != rest.len() + len.to_string().len() {
+            len = rest.len() + len.to_string().len();
+        }
+        let record = format!("{len}{rest}");
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_mode(0o644);
+        header.set_size(record.len() as u64);
+        Ok(tar.append_data(&mut header, "pax_global_header", record.as_bytes())?)
+    }
+
+    fn read(entry: impl Read) -> Option<Self> {
+        let mut text = String::new();
+        entry.take(4096).read_to_string(&mut text).ok()?;
+        let (_, value) = text.trim_end().split_once(&format!(" {TALLY}="))?;
+        serde_json::from_str(value).ok()
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} files, {} folders and {} links with {} bytes",
+            self.files, self.folders, self.links, self.bytes
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub count: u64,
+    pub files: Vec<String>,
+}
+
+impl LeftOut {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn add(&mut self, rel: &Path, why: &str) {
+        self.count += 1;
+        if self.files.len() < MOST_NAMED {
+            let path: String = rel.to_string_lossy().chars().take(300).collect();
+            self.files.push(format!("/{path} ({why})"));
+        }
+    }
 }
 
 struct Hashing<W> {
@@ -84,6 +167,14 @@ pub struct Packed {
     pub bytes: u64,
     pub sha256: String,
     pub files: usize,
+    pub tally: Tally,
+    pub left_out: LeftOut,
+}
+
+pub struct Sent<W> {
+    pub out: W,
+    pub tally: Tally,
+    pub left_out: LeftOut,
 }
 
 pub fn pack(volume: &Path, extra_ignore: &str, out: &Path) -> Result<Packed> {
@@ -97,15 +188,25 @@ pub fn pack_told(
     progress: &Progress,
 ) -> Result<Packed> {
     let rules = rules(volume, extra_ignore)?;
-    pack_with(volume, &rules, out, progress)
+    pack_with(volume, &rules, out, progress, false)
 }
 
-pub fn pack_everything(volume: &Path, out: &Path, progress: &Progress) -> Result<Packed> {
-    pack_with(volume, &Gitignore::empty(), out, progress)
+pub fn pack_everything(
+    volume: &Path,
+    out: &Path,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Packed> {
+    pack_with(volume, &Gitignore::empty(), out, progress, counted)
 }
 
-pub fn send_everything<W: Write>(volume: &Path, out: W, progress: &Progress) -> Result<W> {
-    pack_into(volume, &Gitignore::empty(), out, progress).map(|(out, _)| out)
+pub fn send_everything<W: Write>(
+    volume: &Path,
+    out: W,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Sent<W>> {
+    pack_into(volume, &Gitignore::empty(), out, progress, counted)
 }
 
 struct Exactly<'a> {
@@ -144,24 +245,31 @@ pub(crate) fn header(spot: &Spot) -> std::io::Result<Option<tar::Header>> {
     Ok(Some(header))
 }
 
+enum Added {
+    File(u64),
+    Folder,
+    Link,
+    Nothing,
+}
+
 fn add<W: Write>(
     tar: &mut tar::Builder<W>,
     top: &Dir,
     rel: &Path,
     progress: &Progress,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Added> {
     let spot = Spot::below(top, rel)?;
     let Some(mut header) = header(&spot)? else {
-        return Ok(false);
+        return Ok(Added::Nothing);
     };
     let kind = header.entry_type();
     if kind.is_dir() {
         tar.append_data(&mut header, rel, std::io::empty())?;
-        return Ok(false);
+        return Ok(Added::Folder);
     }
     if kind.is_symlink() {
         tar.append_link(&mut header, rel, spot.read_link()?)?;
-        return Ok(true);
+        return Ok(Added::Link);
     }
     let mut file = spot.read()?;
     let meta = file.metadata()?;
@@ -179,7 +287,7 @@ fn add<W: Write>(
         };
         tar.append_data(&mut header, rel, exactly)?;
     }
-    Ok(true)
+    Ok(Added::File(len))
 }
 
 fn pack_into<W: Write>(
@@ -187,14 +295,19 @@ fn pack_into<W: Write>(
     rules: &Gitignore,
     out: W,
     progress: &Progress,
-) -> Result<(W, usize)> {
+    counted: bool,
+) -> Result<Sent<W>> {
     let top = Dir::open(volume)?;
     let mut total = 0;
     let mut paths = Vec::new();
-    within::walk(&top, Order::Any, &mut |seen| {
+    within::walk_all(&top, Order::Any, &mut |seen| {
         let dir = seen.stat.is_dir();
         if ignored(rules, &volume.join(seen.inside), dir) {
             return Ok(false);
+        }
+        if seen.inside.as_os_str().len() > LONGEST_PATH {
+            let e = ErrorKind::InvalidFilename.into();
+            return Err(within::unread(seen.inside, &e));
         }
         if !dir {
             total += seen.stat.size;
@@ -206,26 +319,46 @@ fn pack_into<W: Write>(
     progress.total.store(total, Ordering::Relaxed);
     let mut tar = tar::Builder::new(zstd::Encoder::new(out, 3)?);
     tar.follow_symlinks(false);
-    let mut files = 0;
+    let (mut tally, mut left_out) = (Tally::default(), LeftOut::default());
     for rel in &paths {
         match add(&mut tar, &top, rel, progress) {
-            Ok(true) => {
-                files += 1;
+            Ok(Added::File(bytes)) => {
+                tally.files += 1;
+                tally.bytes += bytes;
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(false) => {}
-            Err(e) if gone(&top, rel, &e) => {}
-            Err(e) => return Err(e.into()),
+            Ok(Added::Link) => {
+                tally.links += 1;
+                progress.files.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Added::Folder) => tally.folders += 1,
+            Ok(Added::Nothing) => left_out.add(rel, "not a file or a folder"),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                left_out.add(rel, "gone before it was read");
+            }
+            Err(e) => return Err(within::unread(rel, &e).into()),
         }
     }
-    Ok((tar.into_inner()?.finish()?, files))
+    if counted {
+        tally.write(&mut tar)?;
+    }
+    if !left_out.is_empty() {
+        tracing::info!(volume = %volume.display(), count = left_out.count, files = ?left_out.files, "some files were not packed");
+    }
+    Ok(Sent {
+        out: tar.into_inner()?.finish()?,
+        tally,
+        left_out,
+    })
 }
 
-fn gone(top: &Dir, rel: &Path, e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::NotFound || Spot::below(top, rel).is_err()
-}
-
-fn pack_with(volume: &Path, rules: &Gitignore, out: &Path, progress: &Progress) -> Result<Packed> {
+fn pack_with(
+    volume: &Path,
+    rules: &Gitignore,
+    out: &Path,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Packed> {
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -234,23 +367,44 @@ fn pack_with(volume: &Path, rules: &Gitignore, out: &Path, progress: &Progress) 
         hash: Sha256::new(),
         bytes: 0,
     };
-    let (mut hashing, files) = pack_into(volume, rules, file, progress)?;
+    let sent = pack_into(volume, rules, file, progress, counted)?;
+    let mut hashing = sent.out;
     hashing.flush()?;
     Ok(Packed {
         path: out.to_path_buf(),
         bytes: hashing.bytes,
         sha256: hex::encode(hashing.hash.finalize()),
-        files,
+        files: (sent.tally.files + sent.tally.links) as usize,
+        tally: sent.tally,
+        left_out: sent.left_out,
     })
 }
 
 const GZIP: [u8; 2] = [0x1f, 0x8b];
 
-pub fn unpack(archive: &Path, volume: &Path) -> Result<usize> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unpacked {
+    pub entries: usize,
+    pub told: Option<Tally>,
+}
+
+impl Unpacked {
+    pub fn check(&self, volume: &Path) -> Result<Tally> {
+        let here = Tally::of(volume)?;
+        match self.told {
+            Some(told) if told != here => Err(Error::Runtime(format!(
+                "not everything arrived: {told} were sent, {here} are here"
+            ))),
+            _ => Ok(here),
+        }
+    }
+}
+
+pub fn unpack(archive: &Path, volume: &Path) -> Result<Unpacked> {
     unpack_without(archive, volume, Path::new(""))
 }
 
-pub fn unpack_without(archive: &Path, volume: &Path, prefix: &Path) -> Result<usize> {
+pub fn unpack_without(archive: &Path, volume: &Path, prefix: &Path) -> Result<Unpacked> {
     let mut file = File::open(archive)?;
     let mut magic = [0u8; 2];
     let gzip = file.read(&mut magic)? == 2 && magic == GZIP;
@@ -263,7 +417,7 @@ pub fn unpack_without(archive: &Path, volume: &Path, prefix: &Path) -> Result<us
     }
 }
 
-pub fn unpack_from(reader: impl Read, volume: &Path) -> Result<usize> {
+pub fn unpack_from(reader: impl Read, volume: &Path) -> Result<Unpacked> {
     unpack_entries(reader, volume, Path::new(""))
 }
 
@@ -272,7 +426,7 @@ fn plain(path: &Path) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-fn unpack_entries(reader: impl Read, volume: &Path, prefix: &Path) -> Result<usize> {
+fn unpack_entries(reader: impl Read, volume: &Path, prefix: &Path) -> Result<Unpacked> {
     std::fs::create_dir_all(volume)?;
     let top = Dir::open(volume)?;
     let find = |path: &Path, last| {
@@ -288,9 +442,14 @@ fn unpack_entries(reader: impl Read, volume: &Path, prefix: &Path) -> Result<usi
         false => None,
     };
     let mut entries = 0;
+    let mut told = None;
     let mut tar = tar::Archive::new(reader);
     for entry in tar.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type().is_pax_global_extensions() {
+            told = Tally::read(&mut entry).or(told);
+            continue;
+        }
         let Some(path) = ours(&entry.path()?) else {
             continue;
         };
@@ -320,7 +479,7 @@ fn unpack_entries(reader: impl Read, volume: &Path, prefix: &Path) -> Result<usi
         }
         entries += 1;
     }
-    Ok(entries)
+    Ok(Unpacked { entries, told })
 }
 
 pub(crate) fn mode<R: Read>(entry: &tar::Entry<'_, R>) -> u32 {
@@ -389,7 +548,7 @@ impl Write for Sparse {
 
 fn links_out(volume: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut out = Vec::new();
-    within::walk(&Dir::open(volume)?, Order::Any, &mut |seen| {
+    within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
         if seen.stat.is_symlink()
             && within::resolve(volume, seen.inside, Last::Follow).is_err()
             && let Ok(target) = seen.dir.read_link(seen.name)
@@ -503,7 +662,12 @@ mod tests {
         let _socket = std::os::unix::net::UnixListener::bind(volume.join("socket")).unwrap();
         let progress = Progress::default();
         let out = dir.path().join("b.tar.zst");
-        assert_eq!(pack_everything(&volume, &out, &progress).unwrap().files, 3);
+        assert_eq!(
+            pack_everything(&volume, &out, &progress, false)
+                .unwrap()
+                .files,
+            3
+        );
         assert_eq!(progress.view()["bytes_done"], 1000);
         assert_eq!(progress.view()["files_done"], 3);
         let back = dir.path().join("back");
@@ -514,6 +678,67 @@ mod tests {
             Path::new("../secret")
         );
         assert!(!back.join("socket").exists());
+    }
+
+    #[test]
+    fn what_was_left_out_is_named_and_the_count_travels_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("world/empty")).unwrap();
+        std::fs::write(volume.join("world/a"), vec![1; 700]).unwrap();
+        std::os::unix::fs::symlink("world/a", volume.join("link")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(volume.join("socket")).unwrap();
+        let tally = Tally {
+            files: 1,
+            folders: 2,
+            links: 1,
+            bytes: 700,
+        };
+        assert_eq!(Tally::of(&volume).unwrap(), tally);
+        for counted in [true, false] {
+            let out = dir.path().join("b.tar.zst");
+            let packed = pack_everything(&volume, &out, &Progress::default(), counted).unwrap();
+            assert_eq!((packed.tally, packed.files), (tally, 2));
+            assert_eq!(packed.left_out.count, 1);
+            assert_eq!(packed.left_out.files, ["/socket (not a file or a folder)"]);
+            let back = dir.path().join(format!("back-{counted}"));
+            let unpacked = unpack(&out, &back).unwrap();
+            assert_eq!(unpacked.entries as u64, tally.entries());
+            assert_eq!(unpacked.told, counted.then_some(tally));
+            assert_eq!(unpacked.check(&back).unwrap(), tally);
+            std::fs::remove_file(back.join("world/a")).unwrap();
+            assert_eq!(unpacked.check(&back).is_err(), counted);
+            assert!(!back.join("pax_global_header").exists());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_can_not_be_read_or_is_too_deep_stops_the_packing() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("world/closed")).unwrap();
+        let out = dir.path().join("b.tar.zst");
+        let progress = Progress::default();
+        let closed = volume.join("world/closed");
+        if !crate::owner::running_as_root() {
+            std::fs::set_permissions(&closed, Permissions::from_mode(0)).unwrap();
+            let e = pack(&volume, "", &out).unwrap_err().to_string();
+            assert!(e.contains("/world/closed can't be read"), "{e}");
+            assert!(send_everything(&volume, Vec::new(), &progress, true).is_err());
+            assert!(walk(&volume, &rules(&volume, "").unwrap()).is_err());
+            assert!(Tally::of(&volume).is_err());
+            pack(&volume, "closed", &out).unwrap();
+            std::fs::set_permissions(&closed, Permissions::from_mode(0o755)).unwrap();
+        }
+        pack(&volume, "", &out).unwrap();
+        let mut at = Dir::open(&closed).unwrap();
+        for _ in 0..3000 {
+            at.make_dir("d".as_ref(), 0o755).unwrap();
+            at = at.sub("d".as_ref()).unwrap();
+        }
+        let e = pack(&volume, "", &out).unwrap_err().to_string();
+        assert!(e.starts_with("/world/closed/d/d/"), "{e}");
+        clear(&volume).unwrap();
     }
 
     #[test]
@@ -552,7 +777,7 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap();
 
         let volume = dir.path().join("vol");
-        assert_eq!(unpack(&archive, &volume).unwrap(), 1);
+        assert_eq!(unpack(&archive, &volume).unwrap().entries, 1);
         assert_eq!(
             std::fs::read(volume.join("world/level.dat")).unwrap(),
             b"level"
@@ -597,7 +822,7 @@ mod tests {
             ("pipe", Kind::Fifo, ""),
             ("up", Kind::Symlink, &outside),
         ]);
-        assert_eq!(unpack_from(&raw[..], &volume).unwrap(), 5);
+        assert_eq!(unpack_from(&raw[..], &volume).unwrap().entries, 5);
         assert_eq!(std::fs::read(volume.join("file")).unwrap(), b"mine");
         assert_eq!(
             std::fs::read(volume.join("maps/world/level.dat")).unwrap(),
@@ -636,7 +861,7 @@ mod tests {
         std::fs::write(&file, zstd::encode_all(&raw[..], 1).unwrap()).unwrap();
         let volume = dir.path().join("vol");
         let done = unpack_without(&file, &volume, Path::new("srv/vol")).unwrap();
-        assert_eq!(done, 1);
+        assert_eq!(done.entries, 1);
         assert_eq!(std::fs::read(volume.join("a")).unwrap(), b"a");
         assert_eq!(std::fs::read_dir(&volume).unwrap().count(), 1);
     }
@@ -704,7 +929,10 @@ mod tests {
         std::fs::write(dir.path().join("list"), "a\n").unwrap();
         std::fs::write(volume.join("a"), b"a").unwrap();
         std::os::unix::fs::symlink("../list", volume.join(IGNORE_FILE)).unwrap();
-        assert_eq!(walk(&volume, &rules(&volume, "").unwrap()).len(), 2);
+        assert_eq!(
+            walk(&volume, &rules(&volume, "").unwrap()).unwrap().len(),
+            2
+        );
     }
 
     #[test]
@@ -731,6 +959,7 @@ mod tests {
         std::fs::write(volume.join("plugins/keep.jar"), b"k").unwrap();
         let rules = rules(&volume, "plugins/*.jar\n!plugins/keep.jar").unwrap();
         let names: Vec<String> = walk(&volume, &rules)
+            .unwrap()
             .iter()
             .map(|p| p.strip_prefix(&volume).unwrap().display().to_string())
             .collect();

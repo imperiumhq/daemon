@@ -154,7 +154,9 @@ fn put_back(archive: &Path, volumes: &[PathBuf]) -> std::result::Result<(), Stri
     for volume in volumes {
         let prefix = volume.strip_prefix("/").unwrap_or(volume);
         match crate::pack::unpack_without(archive, volume, prefix) {
-            Ok(0) => return Err("the backup holds nothing for this server".into()),
+            Ok(done) if done.entries == 0 => {
+                return Err("the backup holds nothing for this server".into());
+            }
             Ok(_) => {}
             Err(e) => return Err(e.to_string()),
         }
