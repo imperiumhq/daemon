@@ -183,7 +183,7 @@ impl VolumeFiles {
                 )));
             }
             let bytes = match self.room() {
-                Some(_) => spot.size(),
+                Some(_) => spot.sum(crate::quota::given_back),
                 None => 0,
             };
             spot.remove_all()?;

@@ -97,7 +97,7 @@ impl Spot {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.stat().map_or(0, |s| s.size)
+        self.stat().map_or(0, |s| crate::quota::given_back(&s))
     }
 
     fn raw(&self, flags: OFlag, mode: u32) -> Result<File> {
@@ -214,22 +214,26 @@ impl Spot {
     }
 
     pub fn size(&self) -> u64 {
-        match self.stat() {
-            Ok(stat) if stat.is_dir() => {
-                let mut total = 0;
-                if let Ok(dir) = self.folder() {
-                    let _ = walk(&dir, Order::Any, &mut |seen| {
-                        if !seen.stat.is_dir() {
-                            total += seen.stat.size;
-                        }
-                        Ok(true)
-                    });
-                }
-                total
-            }
-            Ok(stat) => stat.size,
-            Err(_) => 0,
+        self.sum(|stat| match stat.is_dir() {
+            true => 0,
+            false => stat.size,
+        })
+    }
+
+    pub fn sum(&self, count: impl Fn(&Stat) -> u64) -> u64 {
+        let Ok(stat) = self.stat() else {
+            return 0;
+        };
+        let mut total = count(&stat);
+        if stat.is_dir()
+            && let Ok(dir) = self.folder()
+        {
+            let _ = walk(&dir, Order::Any, &mut |seen| {
+                total = total.saturating_add(count(&seen.stat));
+                Ok(true)
+            });
         }
+        total
     }
 
     pub fn copy_to(&self, to: &Spot, owners: bool) -> Result<()> {

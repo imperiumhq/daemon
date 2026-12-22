@@ -58,11 +58,12 @@ impl Trash {
                 .stat()
                 .map_err(|_| Error::Invalid(format!("{} does not exist", files.inside(&path))))?;
             let id = Uuid::new_v4().to_string();
+            let counted = spot.sum(crate::quota::given_back);
             let entry = Trashed {
                 id: id.clone(),
                 path: files.inside(&path),
                 deleted_at: crate::crash::now(),
-                bytes: spot.size(),
+                bytes: spot.sum(crate::quota::weight),
                 directory: stat.is_dir(),
             };
             std::fs::write(self.meta(&id), serde_json::to_vec(&entry)?)?;
@@ -74,6 +75,7 @@ impl Trash {
                 return Err(e.into());
             }
             if let Some(room) = files.room() {
+                room.gate.add(entry.bytes.saturating_sub(counted));
                 room.gate.trashed(entry.bytes);
             }
             out.push(entry);
@@ -257,11 +259,11 @@ mod tests {
             put.deleted_at = 100 + n as u64;
             std::fs::write(trash.meta(&put.id), serde_json::to_vec(&put).unwrap()).unwrap();
         }
-        assert_eq!(trash.expire(101), 10);
-        assert_eq!(trash.free(5), 10);
+        assert_eq!(trash.expire(101), 4096);
+        assert_eq!(trash.free(5), 4096);
         let left: Vec<String> = trash.list().into_iter().map(|t| t.path).collect();
         assert_eq!(left, ["/c"]);
-        assert_eq!(trash.free(500), 10);
+        assert_eq!(trash.free(500), 4096);
     }
 
     #[test]
@@ -280,7 +282,7 @@ mod tests {
             .unwrap();
         assert_eq!(put.len(), 2);
         assert!(!root.join("world").exists());
-        assert_eq!(trash.bytes(), 7);
+        assert_eq!(trash.bytes(), 3 * 4096);
         assert_eq!(trash.list().len(), 2);
 
         let world = put.iter().find(|t| t.directory).unwrap();

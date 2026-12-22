@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use daemon_core::safefs::Dir;
+use daemon_core::safefs::{Dir, Stat};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -171,6 +171,10 @@ impl Gate {
         let _ = change(&self.used, |used| Some(used.saturating_sub(bytes)));
     }
 
+    pub fn add(&self, bytes: u64) {
+        let _ = change(&self.used, |used| Some(used.saturating_add(bytes)));
+    }
+
     pub fn trashed(&self, bytes: u64) {
         self.trash.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -323,16 +327,29 @@ pub fn free(path: &Path) -> Option<u64> {
         .map(|s| (s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64))
 }
 
-fn stored(size: u64, blocks: u64) -> u64 {
-    let stored = blocks.saturating_mul(512);
-    match size > 1024 * 1024 && stored < size / 2 {
-        true => stored,
-        false => size,
+const LEAST: u64 = 4096;
+
+fn has_holes(size: u64, blocks: u64) -> bool {
+    size > 1024 * 1024 && blocks.saturating_mul(512) < size / 2
+}
+
+pub(crate) fn sparse(meta: &std::fs::Metadata) -> bool {
+    has_holes(meta.len(), meta.blocks())
+}
+
+pub(crate) fn weight(stat: &Stat) -> u64 {
+    let taken = stat.blocks.saturating_mul(512).max(LEAST);
+    match stat.is_file() && !has_holes(stat.size, stat.blocks) {
+        true => taken.max(stat.size),
+        false => taken,
     }
 }
 
-pub(crate) fn weight(meta: &std::fs::Metadata) -> u64 {
-    stored(meta.len(), meta.blocks())
+pub(crate) fn given_back(stat: &Stat) -> u64 {
+    if stat.is_dir() || stat.links > 1 {
+        return 0;
+    }
+    stat.size.min(stat.blocks.saturating_mul(512))
 }
 
 pub fn measure(root: &Path) -> u64 {
@@ -348,8 +365,8 @@ pub fn measure(root: &Path) -> u64 {
             std::thread::sleep(BREATHER);
         }
         let stat = &found.stat;
-        if !stat.is_dir() && (stat.links < 2 || linked.insert((stat.device, stat.inode))) {
-            total = total.saturating_add(stored(stat.size, stat.blocks));
+        if stat.is_dir() || stat.links < 2 || linked.insert((stat.device, stat.inode)) {
+            total = total.saturating_add(weight(stat));
         }
         Ok(true)
     });
@@ -446,57 +463,77 @@ mod tests {
         room.take(1000).unwrap();
     }
 
+    const KB: u64 = 1024;
+
     #[test]
     fn old_trash_makes_room_before_a_write_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let room = room(dir.path(), 100);
-        std::fs::write(room.volume.join("old"), vec![0u8; 60]).unwrap();
+        let room = room(dir.path(), 100 * KB);
+        std::fs::write(room.volume.join("old"), vec![0u8; 60 * 1024]).unwrap();
         let files = crate::files::VolumeFiles::new(room.volume.canonicalize().unwrap());
         room.trash.put(&files, "/", &["old".into()]).unwrap();
-        room.gate.measured(30, 60, 5, Duration::ZERO);
-        room.take(50).unwrap();
+        room.gate.measured(30 * KB, 60 * KB, 5, Duration::ZERO);
+        room.take(50 * KB).unwrap();
         assert!(room.trash.list().is_empty());
         let usage = room.gate.usage();
-        assert_eq!((usage.used_bytes, usage.trash_bytes), (80, 0));
+        assert_eq!((usage.used_bytes, usage.trash_bytes), (80 * KB, 0));
     }
 
     #[test]
     fn trash_stays_when_it_would_not_make_enough_room() {
         let dir = tempfile::tempdir().unwrap();
-        let room = room(dir.path(), 100);
+        let room = room(dir.path(), 100 * KB);
         let files = crate::files::VolumeFiles::new(room.volume.canonicalize().unwrap());
         for name in ["one", "two"] {
-            std::fs::write(room.volume.join(name), vec![0u8; 20]).unwrap();
+            std::fs::write(room.volume.join(name), vec![0u8; 20 * 1024]).unwrap();
             room.trash.put(&files, "/", &[name.into()]).unwrap();
         }
-        room.gate.measured(50, 40, 5, Duration::ZERO);
-        assert!(matches!(room.take(500), Err(Error::Full(_))));
-        assert!(matches!(room.fits(51), Err(Error::Full(_))));
-        room.fits(50).unwrap();
+        room.gate.measured(50 * KB, 40 * KB, 5, Duration::ZERO);
+        assert!(matches!(room.take(500 * KB), Err(Error::Full(_))));
+        assert!(matches!(room.fits(51 * KB), Err(Error::Full(_))));
+        room.fits(50 * KB).unwrap();
         assert_eq!(room.trash.list().len(), 2);
-        assert_eq!(room.gate.usage().trash_bytes, 40);
-        room.take(25).unwrap();
+        assert_eq!(room.gate.usage().trash_bytes, 40 * KB);
+        room.take(25 * KB).unwrap();
         assert_eq!(room.trash.list().len(), 1);
-        assert_eq!(room.gate.take_freed(), 20);
+        assert_eq!(room.gate.take_freed(), 20 * KB);
         assert_eq!(room.gate.take_freed(), 0);
     }
 
     #[test]
     fn a_lenient_limit_refuses_nothing_and_keeps_the_trash() {
         let dir = tempfile::tempdir().unwrap();
-        let room = room(dir.path(), 100);
-        std::fs::write(room.volume.join("old"), vec![0u8; 60]).unwrap();
+        let room = room(dir.path(), 100 * KB);
+        std::fs::write(room.volume.join("old"), vec![0u8; 60 * 1024]).unwrap();
         let files = crate::files::VolumeFiles::new(room.volume.canonicalize().unwrap());
         room.trash.put(&files, "/", &["old".into()]).unwrap();
-        room.gate.measured(150, 60, 5, Duration::ZERO);
+        room.gate.measured(150 * KB, 60 * KB, 5, Duration::ZERO);
         room.gate.set_lenient(true);
-        room.fits(500).unwrap();
-        room.take(500).unwrap();
+        room.fits(500 * KB).unwrap();
+        room.take(500 * KB).unwrap();
         assert!(room.gate.usage().over && !room.gate.full());
         assert_eq!(room.trash.list().len(), 1);
         room.gate.set_lenient(false);
         assert!(room.gate.full());
-        assert!(room.take(1).is_err());
+        assert!(room.take(1 * KB).is_err());
+    }
+
+    #[test]
+    fn what_a_delete_gives_back_is_never_more_than_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hole = std::fs::File::create(root.join("hole")).unwrap();
+        hole.set_len(1 << 40).unwrap();
+        std::fs::write(root.join("one"), vec![1u8; 100_000]).unwrap();
+        std::fs::hard_link(root.join("one"), root.join("two")).unwrap();
+        let mut room = room(dir.path(), 0);
+        room.volume = root.clone();
+        room.gate.measured(500_000, 0, 5, Duration::ZERO);
+        let files = crate::files::VolumeFiles::new(root).with_room(room.clone());
+        for (name, left) in [("hole", 500_000), ("one", 500_000), ("two", 400_000)] {
+            files.delete_all("/", &[name.into()]).unwrap();
+            assert_eq!(room.gate.usage().used_bytes, left, "{name}");
+        }
     }
 
     #[test]
@@ -535,11 +572,42 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("a")).unwrap();
         std::fs::write(dir.path().join("a/x"), vec![1u8; 1000]).unwrap();
         std::fs::hard_link(dir.path().join("a/x"), dir.path().join("y")).unwrap();
-        assert_eq!(measure(dir.path()), 1000);
+        assert_eq!(measure(dir.path()), 2 * LEAST);
         let hole = std::fs::File::create(dir.path().join("hole")).unwrap();
         hole.set_len(64 * 1024 * 1024).unwrap();
         assert!(measure(dir.path()) < 1024 * 1024);
         assert_eq!(measure(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn reserved_blocks_small_files_and_folders_count() {
+        use nix::fcntl::{FallocateFlags, fallocate};
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            std::fs::write(dir.path().join(format!("{n}")), b"x").unwrap();
+            std::fs::create_dir(dir.path().join(format!("d{n}"))).unwrap();
+        }
+        assert!(measure(dir.path()) >= 200 * LEAST);
+        let before = measure(dir.path());
+        let mut at = Dir::open(dir.path()).unwrap();
+        for _ in 0..5000 {
+            at.make_dir("d".as_ref(), 0o755).unwrap();
+            at = at.sub("d".as_ref()).unwrap();
+        }
+        at.create_new("deep".as_ref(), 0o644).unwrap();
+        assert!(measure(dir.path()) >= before + 5001 * LEAST);
+        Dir::open(dir.path())
+            .unwrap()
+            .remove_all("d".as_ref())
+            .unwrap();
+        let kept = std::fs::File::create(dir.path().join("reserved")).unwrap();
+        let (keep, size) = (FallocateFlags::FALLOC_FL_KEEP_SIZE, 16 * 1024 * 1024);
+        if fallocate(kept.as_raw_fd(), keep, 0, size).is_ok() {
+            assert_eq!(kept.metadata().unwrap().len(), 0);
+            assert!(measure(dir.path()) >= before + size as u64);
+        }
     }
 
     #[test]

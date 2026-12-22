@@ -258,16 +258,16 @@ mod tests {
         assert_eq!(server.gate.usage().measured_at, None);
         std::fs::write(
             manager.store.volume(server.uuid).join("world"),
-            vec![1u8; 1024 * 1024 - 10],
+            vec![1u8; 1024 * 1024 - 8192],
         )
         .unwrap();
         manager.measure(&server).await.unwrap();
         let usage = server.gate.usage();
-        assert_eq!(usage.used_bytes, 1024 * 1024 - 10);
+        assert_eq!(usage.used_bytes, 1024 * 1024 - 8192);
         assert!(!usage.over);
         let files = manager.store.files(&server.spec()).unwrap();
         files.write("small", b"12345").unwrap();
-        assert!(files.write("big", &[0u8; 100]).is_err());
+        assert!(files.write("big", &[0u8; 8190]).is_err());
     }
 
     #[tokio::test]
@@ -361,17 +361,17 @@ mod tests {
         let files = manager.store.files(&server.spec()).unwrap();
         let trash = manager.store.trash(server.uuid);
         for name in ["one", "two"] {
-            files.write(name, &[1u8; 1000]).unwrap();
+            files.write(name, &[1u8; 8192]).unwrap();
             trash.put(&files, "/", &[name.into()]).unwrap();
         }
         server.set_state(ServerState::Running);
         server
             .gate
-            .measured(1024 * 1024 - 1500, 2000, 1, Duration::ZERO);
+            .measured(1024 * 1024 - 12_000, 16_384, 1, Duration::ZERO);
         manager.judge(&server).await;
         assert_eq!(trash.list().len(), 1);
         assert!(!server.gate.usage().over);
-        assert_eq!(server.gate.take_freed(), 1000);
+        assert_eq!(server.gate.take_freed(), 8192);
     }
 
     #[tokio::test]

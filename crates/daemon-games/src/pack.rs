@@ -274,7 +274,7 @@ fn add<W: Write>(
     let mut file = spot.read()?;
     let meta = file.metadata()?;
     let len = meta.len();
-    if crate::quota::weight(&meta) < len {
+    if crate::quota::sparse(&meta) {
         tar.append_file(rel, &mut file)?;
         progress.done.fetch_add(len, Ordering::Relaxed);
     } else {

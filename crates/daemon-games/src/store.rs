@@ -237,7 +237,7 @@ mod tests {
             store.save(&spec(uuid)).unwrap();
             std::fs::write(store.volume(uuid).join("world.dat"), b"12345").unwrap();
         }
-        assert_eq!(store.disk_usage(keep), 5);
+        assert_eq!(store.disk_usage(keep), 4096);
 
         store.remove(keep, false).unwrap();
         store.remove(drop, true).unwrap();

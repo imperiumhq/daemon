@@ -1066,7 +1066,7 @@ impl russh_sftp::server::Handler for Sftp {
             return Err(StatusCode::Failure);
         }
         spot.remove_file().map_err(|e| io_code(&e))?;
-        self.files.shrink(stat.size);
+        self.files.shrink(crate::quota::given_back(&stat));
         self.note("sftp.delete", clean(&filename), json!({}));
         Ok(status(id, StatusCode::Ok))
     }
