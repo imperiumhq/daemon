@@ -241,10 +241,14 @@ impl Schedules {
     }
 
     pub fn list(&self, server: Uuid) -> Vec<Schedule> {
-        std::fs::read(self.file(server))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read(server).unwrap_or_else(|e| {
+            warn!(%server, error = %e, "the schedules can't be read");
+            Vec::new()
+        })
+    }
+
+    fn read(&self, server: Uuid) -> Result<Vec<Schedule>> {
+        crate::kept::list(&self.file(server))
     }
 
     fn save(&self, server: Uuid, all: &[Schedule]) -> Result<()> {
@@ -279,7 +283,7 @@ impl Schedules {
         schedule.since = crate::crash::now();
         schedule.running_since = None;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.list(server);
+        let mut all = self.read(server)?;
         match all.iter_mut().find(|s| s.id == schedule.id) {
             Some(existing) => {
                 schedule.last_run = existing.last_run.clone();
@@ -307,7 +311,7 @@ impl Schedules {
 
     pub fn remove(&self, server: Uuid, id: Uuid) -> Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let all = self.list(server);
+        let all = self.read(server)?;
         if !all.iter().any(|s| s.id == id) {
             return Err(Error::Invalid(format!("no schedule {id}")));
         }
@@ -321,7 +325,9 @@ impl Schedules {
 
     fn change(&self, server: Uuid, id: Uuid, change: impl FnOnce(&mut Schedule)) {
         let _guard = lock(&self.lock);
-        let mut all = self.list(server);
+        let Ok(mut all) = self.read(server) else {
+            return;
+        };
         if let Some(s) = all.iter_mut().find(|s| s.id == id) {
             change(s);
             if let Err(e) = self.save(server, &all) {

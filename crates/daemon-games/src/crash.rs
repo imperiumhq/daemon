@@ -66,10 +66,7 @@ impl History {
     }
 
     pub fn list(&self) -> Vec<CrashReport> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        crate::kept::list(&self.path).unwrap_or_default()
     }
 
     pub fn last(&self) -> Option<CrashReport> {
@@ -77,7 +74,7 @@ impl History {
     }
 
     pub fn record(&self, report: &CrashReport) -> Result<()> {
-        let mut all = self.list();
+        let mut all = crate::kept::list(&self.path)?;
         all.push(report.clone());
         let skip = all.len().saturating_sub(KEPT);
         let all: Vec<_> = all.into_iter().skip(skip).collect();

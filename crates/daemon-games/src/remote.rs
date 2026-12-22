@@ -96,10 +96,14 @@ impl Remote {
     }
 
     pub fn list(&self, uuid: Uuid) -> Vec<Entry> {
-        std::fs::read(self.index(uuid))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read(uuid).unwrap_or_else(|e| {
+            tracing::warn!(server = %uuid, error = %e, "the list of backups can't be read");
+            Vec::new()
+        })
+    }
+
+    fn read(&self, uuid: Uuid) -> Result<Vec<Entry>> {
+        crate::kept::list(&self.index(uuid))
     }
 
     fn save(&self, uuid: Uuid, entries: &[Entry]) -> Result<()> {
@@ -115,7 +119,7 @@ impl Remote {
 
     fn edit(&self, uuid: Uuid, change: impl FnOnce(&mut Vec<Entry>)) -> Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.list(uuid);
+        let mut all = self.read(uuid)?;
         change(&mut all);
         self.save(uuid, &all)
     }
@@ -215,7 +219,7 @@ impl Remote {
     ) -> Result<Entry> {
         let targets = self.targets()?;
         let id = label.id.unwrap_or_else(Uuid::new_v4).to_string();
-        if self.find(uuid, &id).is_some() {
+        if self.read(uuid)?.iter().any(|e| e.id == id) {
             return Err(Error::Conflict(format!("backup {id} already exists")));
         }
         std::fs::create_dir_all(self.work())?;
@@ -615,6 +619,20 @@ esac
             .await
             .unwrap_err();
         assert!(e.to_string().contains("restic backup exited"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_can_not_be_read_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path().join("backups"));
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        let uuid = Uuid::new_v4();
+        let take = || remote.take(uuid, &volume, Adapter::Archive, "");
+        take().await.unwrap();
+        std::fs::write(remote.index(uuid), "[{").unwrap();
+        assert!(take().await.is_err());
+        assert_eq!(std::fs::read(remote.index(uuid)).unwrap(), b"[{");
     }
 
     #[tokio::test]

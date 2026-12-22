@@ -86,10 +86,14 @@ impl Users {
     }
 
     pub fn all(&self) -> Vec<User> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the SFTP users can't be read");
+            Vec::new()
+        })
+    }
+
+    fn read(&self) -> Result<Vec<User>> {
+        crate::kept::list(&self.path)
     }
 
     fn save(&self, users: &[User]) -> Result<()> {
@@ -133,7 +137,7 @@ impl Users {
         }
         let password = change.password.as_deref().map(hash).transpose()?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut users = self.all();
+        let mut users = self.read()?;
         if let Some(other) = users.iter().find(|u| u.username == username)
             && other.server != server
         {
@@ -176,7 +180,7 @@ impl Users {
 
     pub fn remove(&self, server: Uuid, username: &str) -> Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let users = self.all();
+        let users = self.read()?;
         if !users
             .iter()
             .any(|u| u.username == username && u.server == server)
@@ -193,7 +197,7 @@ impl Users {
     pub fn remove_server(&self, server: Uuid) -> Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let rest: Vec<User> = self
-            .all()
+            .read()?
             .into_iter()
             .filter(|u| u.server != server)
             .collect();

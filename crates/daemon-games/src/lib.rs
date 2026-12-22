@@ -14,6 +14,7 @@ pub mod host;
 pub mod images;
 pub mod installer;
 pub mod jobs;
+mod kept;
 pub mod limits;
 pub mod links;
 pub mod logs;
