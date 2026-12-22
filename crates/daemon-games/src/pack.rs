@@ -46,7 +46,8 @@ fn ignored(rules: &Gitignore, path: &Path, dir: bool) -> bool {
     rules.matched_path_or_any_parents(path, dir).is_ignore()
 }
 
-pub fn walk(volume: &Path, rules: &Gitignore) -> Result<Vec<PathBuf>> {
+#[cfg(test)]
+fn walk(volume: &Path, rules: &Gitignore) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
         let path = volume.join(seen.inside);
@@ -297,6 +298,49 @@ fn pack_into<W: Write>(
     progress: &Progress,
     counted: bool,
 ) -> Result<Sent<W>> {
+    let sent = tar_into(
+        volume,
+        rules,
+        zstd::Encoder::new(out, 3)?,
+        progress,
+        counted,
+    )?;
+    Ok(Sent {
+        out: sent.out.finish()?,
+        tally: sent.tally,
+        left_out: sent.left_out,
+    })
+}
+
+pub fn pack_plain<W: Write>(
+    volume: &Path,
+    extra_ignore: &str,
+    out: W,
+    progress: &Progress,
+) -> Result<(Sent<()>, String)> {
+    let rules = rules(volume, extra_ignore)?;
+    let out = Hashing {
+        inner: BufWriter::with_capacity(256 * 1024, out),
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    let mut sent = tar_into(volume, &rules, out, progress, false)?;
+    sent.out.flush()?;
+    let done = Sent {
+        out: (),
+        tally: sent.tally,
+        left_out: sent.left_out,
+    };
+    Ok((done, hex::encode(sent.out.hash.finalize())))
+}
+
+fn tar_into<W: Write>(
+    volume: &Path,
+    rules: &Gitignore,
+    out: W,
+    progress: &Progress,
+    counted: bool,
+) -> Result<Sent<W>> {
     let top = Dir::open(volume)?;
     let mut total = 0;
     let mut paths = Vec::new();
@@ -317,7 +361,7 @@ fn pack_into<W: Write>(
     })?;
     paths.sort();
     progress.total.store(total, Ordering::Relaxed);
-    let mut tar = tar::Builder::new(zstd::Encoder::new(out, 3)?);
+    let mut tar = tar::Builder::new(out);
     tar.follow_symlinks(false);
     let (mut tally, mut left_out) = (Tally::default(), LeftOut::default());
     for rel in &paths {
@@ -346,7 +390,7 @@ fn pack_into<W: Write>(
         tracing::info!(volume = %volume.display(), count = left_out.count, files = ?left_out.files, "some files were not packed");
     }
     Ok(Sent {
-        out: tar.into_inner()?.finish()?,
+        out: tar.into_inner()?,
         tally,
         left_out,
     })
@@ -381,6 +425,8 @@ fn pack_with(
 }
 
 const GZIP: [u8; 2] = [0x1f, 0x8b];
+const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const TAR: (usize, &[u8]) = (257, b"ustar");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unpacked {
@@ -406,12 +452,14 @@ pub fn unpack(archive: &Path, volume: &Path) -> Result<Unpacked> {
 
 pub fn unpack_without(archive: &Path, volume: &Path, prefix: &Path) -> Result<Unpacked> {
     let mut file = File::open(archive)?;
-    let mut magic = [0u8; 2];
-    let gzip = file.read(&mut magic)? == 2 && magic == GZIP;
+    let mut head = Vec::new();
+    (&mut file).take(512).read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
-    if gzip {
+    if head.starts_with(&GZIP) {
         let reader = MultiGzDecoder::new(BufReader::new(file));
         unpack_entries(reader, volume, prefix)
+    } else if !head.starts_with(&ZSTD) && head.get(TAR.0..).is_some_and(|m| m.starts_with(TAR.1)) {
+        unpack_entries(BufReader::new(file), volume, prefix)
     } else {
         unpack_entries(zstd::Decoder::new(file)?, volume, prefix)
     }

@@ -220,6 +220,13 @@ the volume is handed to that user before each start.
 }
 ```
 
+The daemon reads the files itself and hands them to restic on its standard
+input as one tar, so restic never opens anything in a server's folder. If you
+set your own command in `"binary"`, it has to pass its input on
+(`docker run -i`). An entry has `left_out` when something wasn't packed, like
+a socket or a file that was gone before it was read. A file or folder that
+can't be read makes the backup fail.
+
 With a panel, nodes don't need any of these keys. The panel packs a backup
 here with the `archive` adapter, then signs a link for each part of an S3
 multipart upload:

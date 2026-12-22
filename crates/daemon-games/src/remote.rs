@@ -263,17 +263,12 @@ impl Remote {
             Adapter::Restic => {
                 let repo = Self::restic(targets)?;
                 repo.init().await?;
-                let (vol, ign) = (volume.to_path_buf(), ignore.to_string());
-                let files = tokio::task::spawn_blocking(move || {
-                    crate::pack::rules(&vol, &ign).and_then(|rules| crate::pack::walk(&vol, &rules))
-                })
-                .await
-                .map_err(|e| Error::Runtime(e.to_string()))??;
-                let list = self.work().join(format!("{id}.files"));
-                let snap = repo.backup(uuid, volume, &files, &list).await?;
-                entry.bytes = snap.bytes;
-                entry.files = snap.files;
-                entry.location = snap.id;
+                let kept = repo.backup(uuid, volume, ignore, &label.progress).await?;
+                entry.bytes = kept.sent.tally.bytes;
+                entry.files = kept.sent.tally.files + kept.sent.tally.links;
+                entry.sha256 = kept.sha256;
+                entry.location = kept.location;
+                entry.left_out = kept.sent.left_out;
             }
         }
         self.edit(uuid, |all| all.push(entry.clone()))?;
@@ -372,6 +367,21 @@ impl Remote {
             }
             Adapter::Restic => {
                 let repo = Self::restic(targets)?;
+                if Repository::is_one_file(&entry.location) {
+                    std::fs::create_dir_all(self.work())?;
+                    let file = self.work().join(format!("{id}.restore.tar"));
+                    let _ = std::fs::remove_file(&file);
+                    let done = match repo.fetch(&entry.location, &file).await {
+                        Ok(()) => {
+                            unpacked(file.clone(), volume, entry.sha256.clone(), truncate).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let _ = std::fs::remove_file(&file);
+                    done?;
+                    return Ok(entry);
+                }
+                repo.check(&entry.location).await?;
                 if truncate {
                     let vol = volume.to_path_buf();
                     tokio::task::spawn_blocking(move || crate::pack::clear(&vol))
@@ -507,6 +517,104 @@ mod tests {
         let entry = take().await.unwrap();
         assert_eq!((entry.files, entry.left_out.count), (1, 1));
         assert_eq!(remote.find(uuid, &entry.id), Some(entry));
+    }
+
+    fn with_restic(root: &Path) -> Remote {
+        const RESTIC: &str = r#"
+repo="$RESTIC_REPOSITORY"
+case "$1" in
+  cat) [ "$2" = config ] || [ -e "$repo/$3" ] || exit 1 ;;
+  backup) cat > "$repo/part" || exit 1
+    mv "$repo/part" "$repo/0123456789abcdef"
+    echo '{"message_type":"summary","snapshot_id":"0123456789abcdef"}' ;;
+  dump) [ "$3" = /files.tar ] && cat "$repo/$2" ;;
+  forget) rm "$repo/$3" ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        std::fs::create_dir_all(root.join("backups")).unwrap();
+        std::fs::write(root.join("restic.sh"), RESTIC).unwrap();
+        let targets = serde_json::json!({"restic": {
+            "repository": root.join("repo"), "password": "p",
+            "binary": ["sh", root.join("restic.sh")],
+        }});
+        std::fs::write(root.join("backups/targets.json"), targets.to_string()).unwrap();
+        Remote::new(root.join("backups"))
+    }
+
+    #[tokio::test]
+    async fn restic_gets_the_files_from_the_daemon_and_gives_them_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let remote = with_restic(&base);
+        let volume = base.join("vol");
+        std::fs::create_dir_all(volume.join("logs")).unwrap();
+        std::fs::write(base.join("host"), b"the machine's").unwrap();
+        std::os::unix::fs::symlink(base.join("host"), volume.join("link")).unwrap();
+        std::fs::write(volume.join("world.dat"), vec![7u8; 300_000]).unwrap();
+        std::fs::write(volume.join("logs/latest.log"), b"noise").unwrap();
+        let uuid = Uuid::new_v4();
+        let take = || remote.take(uuid, &volume, Adapter::Restic, "logs/");
+        let entry = take().await.unwrap();
+        assert_eq!((entry.files, entry.bytes), (2, 300_000));
+        let kept = std::fs::read(base.join("repo/0123456789abcdef")).unwrap();
+        assert!(!kept.windows(8).any(|w| w == b"machine'"));
+
+        std::fs::write(volume.join("world.dat"), b"griefed").unwrap();
+        std::fs::write(volume.join("extra"), b"x").unwrap();
+        remote
+            .restore(uuid, &volume, &entry.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(volume.join("world.dat")).unwrap(),
+            vec![7u8; 300_000]
+        );
+        assert!(!volume.join("extra").exists());
+        assert!(volume.join("link").is_symlink());
+
+        std::fs::rename(base.join("repo"), base.join("away")).unwrap();
+        let away = remote.restore(uuid, &volume, &entry.id, true).await;
+        assert!(away.is_err() && volume.join("world.dat").exists());
+        std::fs::rename(base.join("away"), base.join("repo")).unwrap();
+        std::fs::write(base.join("repo/0123456789abcdef"), b"damaged").unwrap();
+        let damaged = remote.restore(uuid, &volume, &entry.id, true).await;
+        assert!(damaged.is_err() && volume.join("world.dat").exists());
+        remote.delete(uuid, &entry.id).await.unwrap();
+        assert_eq!(std::fs::read_dir(base.join("repo")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(remote.work()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restic_backup_that_breaks_off_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let remote = with_restic(&base);
+        let volume = base.join("vol");
+        let mut at = daemon_core::safefs::Dir::open(&base).unwrap();
+        for name in std::iter::once("vol").chain(std::iter::repeat_n("d", 3000)) {
+            at.make_dir(name.as_ref(), 0o755).unwrap();
+            at = at.sub(name.as_ref()).unwrap();
+        }
+        let uuid = Uuid::new_v4();
+        let e = remote
+            .take(uuid, &volume, Adapter::Restic, "")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("can't be read"), "{e}");
+        assert!(remote.list(uuid).is_empty());
+        assert!(!base.join("repo/0123456789abcdef").exists());
+        crate::within::remove_folder(&volume).unwrap();
+
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::write(volume.join("a"), vec![1u8; 1_000_000]).unwrap();
+        std::fs::remove_dir_all(base.join("repo")).unwrap();
+        let e = remote
+            .take(uuid, &volume, Adapter::Restic, "")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("restic backup exited"), "{e}");
     }
 
     #[tokio::test]

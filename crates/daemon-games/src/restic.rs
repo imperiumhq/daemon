@@ -1,12 +1,20 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio_util::io::SyncIoBridge;
 use uuid::Uuid;
 
+use crate::jobs::Progress;
+use crate::pack::Sent;
 use crate::{Error, Result};
+
+const FILE: &str = "files.tar";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Repository {
@@ -27,6 +35,12 @@ pub struct Snapshot {
     pub id: String,
     pub bytes: u64,
     pub files: u64,
+}
+
+pub struct Kept {
+    pub location: String,
+    pub sent: Sent<()>,
+    pub sha256: String,
 }
 
 pub fn tag(uuid: Uuid) -> String {
@@ -50,21 +64,8 @@ impl Repository {
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self
-            .command()?
-            .args(args)
-            .output()
-            .await
-            .map_err(|e| Error::Runtime(format!("couldn't run restic: {e}")))?;
-        if !output.status.success() {
-            return Err(Error::Runtime(format!(
-                "restic {} exited with {}: {}",
-                args.first().unwrap_or(&""),
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let output = self.command()?.args(args).output().await;
+        told(args[0], output)
     }
 
     pub async fn init(&self) -> Result<()> {
@@ -78,37 +79,81 @@ impl Repository {
         &self,
         uuid: Uuid,
         volume: &Path,
-        files: &[std::path::PathBuf],
-        list: &Path,
-    ) -> Result<Snapshot> {
-        let mut raw = Vec::new();
-        for file in files {
-            raw.extend_from_slice(file.as_os_str().as_encoded_bytes());
-            raw.push(0);
-        }
-        if raw.is_empty() {
-            raw.extend_from_slice(volume.as_os_str().as_encoded_bytes());
-            raw.push(0);
-        }
-        tokio::fs::write(list, raw).await?;
+        ignore: &str,
+        progress: &Arc<Progress>,
+    ) -> Result<Kept> {
         let tag = tag(uuid);
-        let list_arg = list.display().to_string();
-        let out = self
-            .run(&[
-                "backup",
-                "--json",
-                "--host",
-                "imperium",
-                "--tag",
-                "imperium",
-                "--tag",
-                &tag,
-                "--files-from-raw",
-                &list_arg,
-            ])
+        let mut child = self
+            .command()?
+            .args(["backup", "--json", "--host", "imperium"])
+            .args(["--tag", "imperium", "--tag", &tag])
+            .args(["--stdin", "--stdin-filename", FILE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(missing)?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Runtime("restic takes no files".into()))?;
+        let restic = tokio::spawn(child.wait_with_output());
+        let (volume, ignore) = (volume.to_path_buf(), ignore.to_string());
+        let progress = Arc::clone(progress);
+        let mut pipe = SyncIoBridge::new(stdin);
+        let (pipe, packed) = tokio::task::spawn_blocking(move || {
+            let packed = crate::pack::pack_plain(&volume, &ignore, &mut pipe, &progress);
+            (pipe, packed)
+        })
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?;
+        let mut stdin = pipe.into_inner();
+        let cut =
+            |e: &Error| matches!(e, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
+        let packed = match packed {
+            Err(e) if !cut(&e) => {
+                restic.abort();
+                let _ = restic.await;
+                drop(stdin);
+                return Err(e);
+            }
+            packed => packed,
+        };
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        let output = restic.await.map_err(|e| Error::Runtime(e.to_string()))?;
+        let snapshot = summary(&told("backup", output)?)?;
+        let (sent, sha256) = packed?;
+        Ok(Kept {
+            location: format!("{}:/{FILE}", snapshot.id),
+            sent,
+            sha256,
+        })
+    }
+
+    pub fn is_one_file(location: &str) -> bool {
+        location.contains(':')
+    }
+
+    pub async fn check(&self, location: &str) -> Result<()> {
+        self.run(&["cat", "snapshot", id(location)?])
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn fetch(&self, location: &str, to: &Path) -> Result<()> {
+        let file = std::fs::File::create_new(to)?;
+        let output = self
+            .command()?
+            .args(["dump", id(location)?, &format!("/{FILE}")])
+            .stdin(Stdio::null())
+            .stdout(file)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(missing)?
+            .wait_with_output()
             .await;
-        let _ = tokio::fs::remove_file(list).await;
-        summary(&out?)
+        told("dump", output).map(|_| ())
     }
 
     pub async fn snapshots(&self, uuid: Uuid) -> Result<Vec<Value>> {
@@ -119,7 +164,7 @@ impl Repository {
     }
 
     pub async fn restore(&self, id: &str, volume: &Path) -> Result<()> {
-        checked(id)?;
+        let id = self::id(id)?;
         let source = format!("{id}:{}", volume.display());
         let target = volume.display().to_string();
         self.run(&["restore", &source, "--target", &target])
@@ -127,15 +172,33 @@ impl Repository {
             .map(|_| ())
     }
 
-    pub async fn forget(&self, id: &str) -> Result<()> {
-        checked(id)?;
-        self.run(&["forget", "--prune", id]).await.map(|_| ())
+    pub async fn forget(&self, location: &str) -> Result<()> {
+        self.run(&["forget", "--prune", id(location)?])
+            .await
+            .map(|_| ())
     }
 }
 
-fn checked(id: &str) -> Result<()> {
+fn missing(e: std::io::Error) -> Error {
+    Error::Runtime(format!("couldn't run restic: {e}"))
+}
+
+fn told(what: &str, output: std::io::Result<std::process::Output>) -> Result<String> {
+    let output = output.map_err(missing)?;
+    if !output.status.success() {
+        return Err(Error::Runtime(format!(
+            "restic {what} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn id(location: &str) -> Result<&str> {
+    let id = location.split(':').next().unwrap_or_default();
     if id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(())
+        Ok(id)
     } else {
         Err(Error::Invalid(format!("bad restic snapshot id {id:?}")))
     }
@@ -180,8 +243,10 @@ mod tests {
 
     #[test]
     fn ids_are_checked_before_reaching_restic() {
-        assert!(checked("8b2f0c1d").is_ok());
-        assert!(checked("--help").is_err());
-        assert!(checked("latest").is_err());
+        assert_eq!(id("8b2f0c1d").unwrap(), "8b2f0c1d");
+        assert_eq!(id("8b2f0c1d:/files.tar").unwrap(), "8b2f0c1d");
+        for bad in ["--help", "latest", "", ":/files.tar", "latest:/files.tar"] {
+            assert!(id(bad).is_err(), "{bad}");
+        }
     }
 }

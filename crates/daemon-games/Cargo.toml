@@ -49,7 +49,7 @@ time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 toml.workspace = true
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
 toml_edit = "0.25"
 tracing.workspace = true
 uuid.workspace = true
