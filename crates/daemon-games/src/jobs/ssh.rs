@@ -1,12 +1,14 @@
 use std::sync::{Arc, Mutex};
 
+use russh::ChannelStream;
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{RawSftpSession, SftpSession, error::Error as SftpError};
+use russh_sftp::protocol::StatusCode;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
-use super::{Found, STALLED, Source, Take, What, dial, in_time};
+use super::{Found, STALLED, Source, Take, What, dial, in_time, keep};
 use crate::{Error, Result};
 
 const PIECE: usize = 128 * 1024;
@@ -49,13 +51,23 @@ pub enum Met {
     Unknown(HostKey),
 }
 
+enum Talk {
+    Nothing,
+    Lists(RawSftpSession),
+    Files(SftpSession),
+}
+
 pub struct Ssh {
-    _connection: Handle<KnownHost>,
-    files: SftpSession,
+    connection: Handle<KnownHost>,
+    talk: Talk,
 }
 
 fn trouble(e: impl std::fmt::Display) -> Error {
     Error::Runtime(format!("the other host stopped: {e}"))
+}
+
+fn no_sftp(_: impl std::fmt::Display) -> Error {
+    Error::Runtime("the other host has no SFTP".into())
 }
 
 fn wrong() -> Error {
@@ -157,51 +169,90 @@ impl Ssh {
             if !known {
                 return Err(wrong());
             }
-            let channel = connection.channel_open_session().await.map_err(trouble)?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(trouble)?;
-            let files = SftpSession::new(channel.into_stream())
-                .await
-                .map_err(|_| Error::Runtime("the other host has no SFTP".into()))?;
-            Ok(Met::Known(Box::new(Ssh {
-                _connection: connection,
-                files,
-            })))
+            let mut ssh = Ssh {
+                connection,
+                talk: Talk::Nothing,
+            };
+            ssh.lists().await?;
+            Ok(Met::Known(Box::new(ssh)))
         })
         .await
     }
 
+    async fn channel(&mut self) -> Result<ChannelStream<client::Msg>> {
+        let channel = self
+            .connection
+            .channel_open_session()
+            .await
+            .map_err(trouble)?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(trouble)?;
+        Ok(channel.into_stream())
+    }
+
+    async fn lists(&mut self) -> Result<&RawSftpSession> {
+        if !matches!(self.talk, Talk::Lists(_)) {
+            self.talk = Talk::Nothing;
+            let session = RawSftpSession::new(self.channel().await?);
+            session.init().await.map_err(no_sftp)?;
+            self.talk = Talk::Lists(session);
+        }
+        match &self.talk {
+            Talk::Lists(session) => Ok(session),
+            _ => Err(no_sftp("")),
+        }
+    }
+
+    async fn files(&mut self) -> Result<&SftpSession> {
+        if !matches!(self.talk, Talk::Files(_)) {
+            self.talk = Talk::Nothing;
+            let session = SftpSession::new(self.channel().await?);
+            self.talk = Talk::Files(session.await.map_err(no_sftp)?);
+        }
+        match &self.talk {
+            Talk::Files(session) => Ok(session),
+            _ => Err(no_sftp("")),
+        }
+    }
+
     pub async fn list(&mut self, folder: &str) -> Result<Vec<Found>> {
         in_time(async {
-            let entries = self
-                .files
-                .read_dir(folder)
-                .await
-                .map_err(|e| Error::Invalid(format!("{folder} can't be opened: {e}")))?;
-            Ok(entries
-                .filter_map(|entry| {
-                    let kind = entry.file_type();
-                    let kind = match (kind.is_dir(), kind.is_file()) {
+            let session = self.lists().await?;
+            let closed = |e| Error::Invalid(format!("{folder} can't be opened: {e}"));
+            let handle = session.opendir(folder).await.map_err(closed)?.handle;
+            let mut found = Vec::new();
+            loop {
+                let names = match session.readdir(handle.as_str()).await {
+                    Ok(names) => names.files,
+                    Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+                    Err(e) => return Err(closed(e)),
+                };
+                for file in names {
+                    let kind = match (file.attrs.is_dir(), file.attrs.is_regular()) {
                         (true, _) => What::Directory,
                         (_, true) => What::File,
-                        _ => return None,
+                        _ => continue,
                     };
-                    Some(Found {
-                        name: entry.file_name(),
-                        size: entry.metadata().len(),
+                    let one = Found {
+                        size: file.attrs.len(),
+                        name: file.filename,
                         kind,
-                    })
-                })
-                .collect())
+                    };
+                    keep(&mut found, one)?;
+                }
+            }
+            session.close(handle).await.map_err(trouble)?;
+            Ok(found)
         })
         .await
     }
 
     pub async fn read(&mut self, file: &str, take: &mut Take<'_>) -> Result<()> {
         let mut open = in_time(async {
-            self.files
+            self.files()
+                .await?
                 .open(file)
                 .await
                 .map_err(|e| trouble(format!("{file}: {e}")))

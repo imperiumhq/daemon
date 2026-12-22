@@ -2,9 +2,10 @@ mod copy;
 mod ftp;
 mod ssh;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -32,10 +33,40 @@ const CONNECT: Duration = Duration::from_secs(15);
 const STALLED: Duration = Duration::from_secs(60);
 const LIST: Duration = Duration::from_secs(40);
 const SHOWN: usize = 1000;
+const MOST_NAMES: usize = 100_000;
+const MOST_IMPORTS: usize = 4;
 
 #[derive(Default)]
 pub struct Jobs {
     pub uploads: crate::parts::Busy,
+    imports: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+struct Importing(Arc<Mutex<HashSet<Uuid>>>, Uuid);
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(&self.1);
+    }
+}
+
+impl Jobs {
+    fn import(&self, server: Uuid) -> Result<Importing> {
+        let mut all = self.imports.lock().unwrap_or_else(|e| e.into_inner());
+        if all.contains(&server) {
+            return Err(Error::Conflict(
+                "this server is already copying files from another host".into(),
+            ));
+        }
+        if all.len() >= MOST_IMPORTS {
+            return Err(Error::Conflict(
+                "this node is busy copying files from other hosts, try again later".into(),
+            ));
+        }
+        all.insert(server);
+        Ok(Importing(Arc::clone(&self.imports), server))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -119,6 +150,18 @@ fn good_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn keep(found: &mut Vec<Found>, one: Found) -> Result<()> {
+    if found.len() >= MOST_NAMES {
+        return Err(Error::Invalid(format!(
+            "a folder on the other host has more than {MOST_NAMES} files"
+        )));
+    }
+    if good_name(&one.name) {
+        found.push(one);
+    }
+    Ok(())
+}
+
 fn inside(folder: &str, name: &str) -> String {
     format!("{}/{name}", folder.trim_end_matches('/'))
 }
@@ -146,7 +189,6 @@ impl Remote {
             Remote::Ssh(ssh) => ssh.list(folder).await?,
             Remote::Ftp(ftp) => ftp.list(folder).await?,
         };
-        found.retain(|one| good_name(&one.name));
         found.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(found)
     }
@@ -277,7 +319,9 @@ async fn import(
     }
     let progress = Arc::new(Progress::default());
     let told = Arc::clone(&progress);
+    let turn = api.jobs.import(uuid)?;
     let work = async move {
+        let _turn = turn;
         let copied = copy::copy(
             &files,
             &body.source,
@@ -349,6 +393,19 @@ mod tests {
             let e = dial(host, 22, false).await.unwrap_err();
             assert!(e.to_string().contains("private"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_node_copies_from_a_few_hosts_at_once_and_a_server_from_one() {
+        let jobs = Jobs::default();
+        let mut turns: Vec<_> = (0..MOST_IMPORTS)
+            .map(|n| jobs.import(Uuid::from_u128(n as u128)).unwrap())
+            .collect();
+        assert!(jobs.import(Uuid::from_u128(0)).is_err());
+        assert!(jobs.import(Uuid::from_u128(99)).is_err());
+        turns.pop();
+        assert!(jobs.import(Uuid::from_u128(0)).is_err());
+        assert!(jobs.import(Uuid::from_u128(99)).is_ok());
     }
 
     #[test]

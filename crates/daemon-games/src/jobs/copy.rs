@@ -7,11 +7,36 @@ use uuid::Uuid;
 
 use super::{Progress, Remote, Source, What, inside};
 use crate::files::VolumeFiles;
-use crate::within::Spot;
+use crate::within::{LONGEST_PATH, Spot};
 use crate::{Error, Result};
 
 const DEEPEST: usize = 64;
 const MOST_FILES: usize = 500_000;
+const MOST_TEXT: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct Seen {
+    count: usize,
+    text: usize,
+}
+
+impl Seen {
+    fn add(&mut self, from: &str, to: &str, deep: usize) -> Result<()> {
+        self.count += 1;
+        self.text += from.len() + to.len();
+        if self.count > MOST_FILES || self.text > MOST_TEXT {
+            return Err(Error::Invalid(format!(
+                "that folder has more than {MOST_FILES} files and folders. Pick a smaller one"
+            )));
+        }
+        if deep > DEEPEST || to.len() > LONGEST_PATH {
+            return Err(Error::Invalid(
+                "that folder has folders nested too deeply. Pick a smaller one".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Copied {
@@ -44,14 +69,15 @@ impl Drop for Partial<'_> {
 
 async fn survey(remote: &mut Remote, from: &str, progress: &Progress) -> Result<Vec<Wanted>> {
     let mut wanted = Vec::new();
+    let mut seen = Seen::default();
     let mut folders = vec![(from.to_string(), String::new(), 0)];
     while let Some((folder, to, deep)) = folders.pop() {
         for found in remote.list(&folder).await? {
             let next = inside(&folder, &found.name);
             let to = inside(&to, &found.name);
+            seen.add(&next, &to, deep)?;
             match found.kind {
-                What::Directory if deep < DEEPEST => folders.push((next, to, deep + 1)),
-                What::Directory => {}
+                What::Directory => folders.push((next, to, deep + 1)),
                 What::File => {
                     progress.total.fetch_add(found.size, Ordering::Relaxed);
                     wanted.push(Wanted {
@@ -60,11 +86,6 @@ async fn survey(remote: &mut Remote, from: &str, progress: &Progress) -> Result<
                         size: found.size,
                     });
                 }
-            }
-            if wanted.len() > MOST_FILES {
-                return Err(Error::Invalid(format!(
-                    "that folder has more than {MOST_FILES} files. Pick a smaller one"
-                )));
             }
         }
     }
@@ -179,6 +200,20 @@ mod tests {
         lines.concat()
     }
 
+    fn endless(folder: &str) -> Option<String> {
+        let one = |name: &str| format!("type=dir; {name}\r\n");
+        match folder {
+            "/loop" => Some(one("loop")),
+            folder if folder.starts_with("/loop/") => Some(one("loop")),
+            "/wide" => Some(
+                (0..=crate::jobs::MOST_NAMES)
+                    .map(|n| one(&n.to_string()))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     async fn ftp_client(stream: TcpStream) -> std::io::Result<()> {
         let mut control = BufReader::new(stream);
         let mut folder = "/".to_string();
@@ -212,7 +247,7 @@ mod tests {
                 "MLSD" | "RETR" => {
                     let listener = data.take().unwrap();
                     let content = match command {
-                        "MLSD" => Some(listing(&folder)),
+                        "MLSD" => endless(&folder).or_else(|| Some(listing(&folder))),
                         _ => TREE
                             .iter()
                             .find(|(path, _)| *path == rest)
@@ -291,6 +326,38 @@ mod tests {
         assert_eq!((again.files, again.skipped), (3, 0));
         assert_eq!(files.read("game/server.properties").unwrap(), b"motd=old");
         assert_eq!(files.list("game").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_stops_listing_is_left() {
+        let port = ftp_host().await;
+        let (_dir, files) = volume();
+        for (path, why) in [
+            ("/loop", "nested too deeply"),
+            ("/wide", "more than 100000"),
+        ] {
+            let mut from = source(Protocol::Ftp, port, "me", "hunter2");
+            from.path = path.into();
+            let progress = Progress::default();
+            let e = copy(&files, &from, "/", false, &progress, true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        assert!(files.list("/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_remembered_about_another_host_is_limited() {
+        let mut seen = super::Seen::default();
+        let name = "n".repeat(LONGEST_PATH);
+        let most = MOST_TEXT / (2 * LONGEST_PATH);
+        assert!((0..most).all(|_| seen.add(&name, &name, 1).is_ok()));
+        assert!(seen.add(&name, &name, 1).is_err());
+        let mut seen = super::Seen::default();
+        assert!((0..MOST_FILES).all(|_| seen.add("a", "a", 1).is_ok()));
+        assert!(seen.add("a", "a", 1).is_err());
     }
 
     #[tokio::test]

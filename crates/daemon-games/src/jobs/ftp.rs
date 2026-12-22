@@ -6,12 +6,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use super::{CONNECT, Found, Protocol, Source, Take, What, dial, in_time};
+use super::{CONNECT, Found, Protocol, Source, Take, What, dial, in_time, keep};
 use crate::{Error, Result};
 
 const PIECE: usize = 128 * 1024;
 const LONGEST_LINE: u64 = 16 * 1024;
-const LONGEST_LIST: u64 = 64 * 1024 * 1024;
+const LONGEST_LIST: u64 = 32 * 1024 * 1024;
 const MOST_LINES: usize = 1000;
 const TLS_FROM_THE_START: u16 = 990;
 
@@ -338,6 +338,11 @@ impl Ftp {
         let mut bytes = Vec::new();
         let read = data.take(LONGEST_LIST).read_to_end(&mut bytes).await;
         read.or_else(quiet_end).map_err(cut)?;
+        if bytes.len() as u64 >= LONGEST_LIST {
+            return Err(Error::Invalid(
+                "a folder on the other host has too many files".into(),
+            ));
+        }
         self.finish().await?;
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
@@ -350,7 +355,7 @@ impl Ftp {
             }
             if self.lists {
                 match self.text("MLSD").await? {
-                    Some(text) => return Ok(text.lines().filter_map(from_facts).collect()),
+                    Some(text) => return kept(text.lines().filter_map(from_facts)),
                     None => self.lists = false,
                 }
             }
@@ -358,10 +363,10 @@ impl Ftp {
                 Some(text) => text,
                 None => self.text("LIST").await?.unwrap_or_default(),
             };
-            Ok(text
-                .lines()
-                .filter_map(|line| from_unix(line).or_else(|| from_windows(line)))
-                .collect())
+            kept(
+                text.lines()
+                    .filter_map(|line| from_unix(line).or_else(|| from_windows(line))),
+            )
         })
         .await
     }
@@ -382,6 +387,14 @@ impl Ftp {
         drop(data);
         in_time(self.finish()).await
     }
+}
+
+fn kept(all: impl Iterator<Item = Found>) -> Result<Vec<Found>> {
+    let mut found = Vec::new();
+    for one in all {
+        keep(&mut found, one)?;
+    }
+    Ok(found)
 }
 
 fn quiet_end(e: std::io::Error) -> std::io::Result<usize> {
