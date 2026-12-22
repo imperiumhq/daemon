@@ -118,6 +118,7 @@ impl Manager {
 
     async fn check_disks(self: &Arc<Self>) {
         for server in self.list() {
+            self.keep_suspended(&server);
             server.gate.set_lenient(self.lenient(&server));
             if let freed @ 1.. = server.gate.take_freed() {
                 server.console.emit(Event::Daemon(format!(

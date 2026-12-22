@@ -702,20 +702,23 @@ impl Manager {
         let spec = server.spec();
         let name = spec.container_name();
         server.set_state(ServerState::Stopping);
-        let told = match &spec.stop.method {
-            StopMethod::Command(command) => {
-                if server.write_stdin(command).await.is_err() {
-                    self.runtime.signal(&name, "SIGTERM").await
-                } else {
-                    Ok(())
-                }
+        let tell = async {
+            let told = match &spec.stop.method {
+                StopMethod::Command(command) => server.write_stdin(command).await,
+                StopMethod::Signal(signal) => self.runtime.signal(&name, signal).await,
+            };
+            match told {
+                Ok(()) => Ok(()),
+                Err(_) => self.runtime.signal(&name, "SIGTERM").await,
             }
-            StopMethod::Signal(signal) => self.runtime.signal(&name, signal).await,
+        };
+        let told = tokio::select! {
+            biased;
+            _ = hurry.cancelled() => Ok(()),
+            told = tell => told,
         };
         if let Err(e) = told {
-            if server.state() == ServerState::Stopping {
-                server.set_state(before);
-            }
+            still_up(server, before);
             return Err(e);
         }
         let mut state = server.watch_state();
@@ -735,16 +738,36 @@ impl Manager {
                 spec.stop.timeout_secs
             )));
         }
-        self.kill_now(server, &name).await
+        self.kill_now(server, &name)
+            .await
+            .inspect_err(|_| still_up(server, before))
     }
 
     async fn kill(&self, server: &Arc<Server>) -> Result<()> {
+        let before = server.state();
+        let name = server.spec().container_name();
+        if before.is_up() {
+            server.set_state(ServerState::Stopping);
+            if let Err(e) = self.runtime.signal(&name, "SIGKILL").await {
+                warn!(server = %server.uuid, error = %e, "couldn't kill the server at once");
+            }
+        }
         let _power = server.power.lock().await;
         if !server.state().is_up() {
             return Ok(());
         }
         server.set_state(ServerState::Stopping);
-        self.kill_now(server, &server.spec().container_name()).await
+        self.kill_now(server, &name)
+            .await
+            .inspect_err(|_| still_up(server, before))
+    }
+
+    pub(crate) fn keep_suspended(self: &Arc<Self>, server: &Arc<Server>) {
+        let runs = matches!(server.state(), ServerState::Running | ServerState::Starting);
+        if server.gate.suspended() && runs && server.power.try_lock().is_ok() {
+            self.note(server, |r| r.wanted = false);
+            drop(self.launch(server, PowerAction::Stop));
+        }
     }
 
     async fn kill_now(&self, server: &Arc<Server>, name: &str) -> Result<()> {
@@ -782,6 +805,15 @@ impl Manager {
 pub(crate) async fn finished(work: JoinHandle<Result<()>>) -> Result<()> {
     work.await
         .map_err(|_| Error::Runtime("the work stopped before it finished".into()))?
+}
+
+fn still_up(server: &Server, before: ServerState) {
+    if server.state() == ServerState::Stopping {
+        server.set_state(match before {
+            ServerState::Starting => ServerState::Starting,
+            _ => ServerState::Running,
+        });
+    }
 }
 
 fn may_start(server: &Server) -> Result<()> {
@@ -858,6 +890,139 @@ mod tests {
     fn manager(dir: &std::path::Path) -> Arc<Manager> {
         let runtime = Runtime::connect("/nowhere/docker.sock").unwrap();
         Manager::new(Store::open(dir).unwrap(), runtime, None)
+    }
+
+    struct Deaf(Arc<tokio::sync::Notify>);
+
+    impl tokio::io::AsyncWrite for Deaf {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.notify_one();
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    type Signals = Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn with_docker(dir: &std::path::Path) -> (Arc<Manager>, Arc<Server>, Signals) {
+        let socket = dir.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let runtime = Runtime::connect(&socket.display().to_string()).unwrap();
+        let manager = Manager::new(Store::open(dir.join("games")).unwrap(), runtime, None);
+        let mut spec = spec();
+        spec.stop.method = StopMethod::Command("stop".into());
+        spec.stop.timeout_secs = 1;
+        let server = manager.create(spec).await.unwrap();
+        let signals = Signals::default();
+        let (seen, target) = (Arc::clone(&signals), Arc::clone(&server));
+        let router = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (seen, target) = (Arc::clone(&seen), Arc::clone(&target));
+            async move {
+                let query = uri.query().unwrap_or_default();
+                if let Some((_, signal)) = query.split_once("signal=") {
+                    seen.lock().unwrap().push(signal.to_string());
+                    if signal == "SIGKILL" {
+                        target.set_state(ServerState::Offline);
+                    }
+                }
+                axum::http::StatusCode::NO_CONTENT
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        server.set_state(ServerState::Running);
+        (manager, server, signals)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_nothing_is_stopped_in_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, server, signals) = with_docker(dir.path()).await;
+        server
+            .set_stdin(Some(Box::pin(Deaf(Default::default()))))
+            .await;
+        manager.power(server.uuid, PowerAction::Stop).await.unwrap();
+        assert_eq!(server.state(), ServerState::Offline);
+        assert_eq!(*signals.lock().unwrap(), ["SIGTERM", "SIGKILL"]);
+    }
+
+    #[tokio::test]
+    async fn a_kill_and_a_delete_do_not_wait_for_a_stop() {
+        for delete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (manager, server, signals) = with_docker(dir.path()).await;
+            let mut spec = server.spec();
+            spec.stop.timeout_secs = 100_000;
+            server.set_spec(spec);
+            let asked = Arc::new(tokio::sync::Notify::new());
+            server
+                .set_stdin(Some(Box::pin(Deaf(Arc::clone(&asked)))))
+                .await;
+            let stopping = manager.launch(&server, PowerAction::Stop);
+            asked.notified().await;
+            match delete {
+                true => manager.delete(server.uuid).await.unwrap(),
+                false => manager.power(server.uuid, PowerAction::Kill).await.unwrap(),
+            }
+            stopping.await.unwrap().unwrap();
+            assert_eq!(server.state(), ServerState::Offline);
+            assert!(signals.lock().unwrap().contains(&"SIGKILL".to_string()));
+            assert_eq!(manager.get(server.uuid).is_err(), delete);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kill_goes_out_while_the_power_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, server, signals) = with_docker(dir.path()).await;
+        let held = server.power.lock().await;
+        let killing = manager.launch(&server, PowerAction::Kill);
+        let mut state = server.watch_state();
+        state.wait_for(|s| !s.is_up()).await.unwrap();
+        assert_eq!(*signals.lock().unwrap(), ["SIGKILL"]);
+        drop(held);
+        killing.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_suspended_server_that_still_runs_is_stopped_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, server, signals) = with_docker(dir.path()).await;
+        manager.keep_suspended(&server);
+        assert_eq!(server.state(), ServerState::Running);
+        server.gate.set_suspended(true);
+        let mut state = server.watch_state();
+        manager.keep_suspended(&server);
+        state.wait_for(|s| !s.is_up()).await.unwrap();
+        assert!(signals.lock().unwrap().contains(&"SIGKILL".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_can_not_be_killed_is_not_shown_as_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let server = manager.create(spec()).await.unwrap();
+        for action in [PowerAction::Kill, PowerAction::Stop] {
+            server.set_state(ServerState::Running);
+            assert!(manager.power(server.uuid, action).await.is_err());
+            assert_eq!(server.state(), ServerState::Running);
+        }
     }
 
     #[test]

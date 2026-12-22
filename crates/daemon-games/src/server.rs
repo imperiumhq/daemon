@@ -1,7 +1,7 @@
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -18,6 +18,11 @@ use crate::store::Record;
 use crate::{Error, Result};
 
 pub(crate) const WAS_ROOT: &str = "this image starts as root. From the next start on it runs as the game user, with a read-only system and a small /tmp. If it stops working, an admin can set the container user of its template to 0";
+
+const STDIN_WAIT: Duration = match cfg!(test) {
+    true => Duration::from_millis(100),
+    false => Duration::from_secs(5),
+};
 
 pub type Stdin = Pin<Box<dyn AsyncWrite + Send>>;
 
@@ -371,13 +376,23 @@ impl Server {
         if line.contains('\n') || line.contains('\r') {
             return Err(Error::Invalid("a command is one line".into()));
         }
-        let mut stdin = self.stdin.lock().await;
-        let Some(stdin) = stdin.as_mut() else {
-            return Err(Error::Conflict("the server isn't running".into()));
-        };
-        stdin.write_all(format!("{line}\n").as_bytes()).await?;
-        stdin.flush().await?;
-        Ok(())
+        let written = tokio::time::timeout(STDIN_WAIT, async {
+            let mut place = self.stdin.lock().await;
+            let Some(mut stdin) = place.take() else {
+                return Err(Error::Conflict(
+                    "the server isn't running or stopped reading its console".into(),
+                ));
+            };
+            stdin.write_all(format!("{line}\n").as_bytes()).await?;
+            stdin.flush().await?;
+            *place = Some(stdin);
+            Ok(())
+        });
+        written.await.unwrap_or_else(|_| {
+            Err(Error::Conflict(
+                "the server stopped reading its console, so commands don't reach it until it is restarted".into(),
+            ))
+        })
     }
 
     pub fn summary(&self) -> Summary {
@@ -427,6 +442,39 @@ mod tests {
             Arc::default(),
             Record::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_console_nobody_reads_does_not_hold_anyone_up() {
+        let server = server();
+        let (ours, theirs) = tokio::io::duplex(64);
+        server.set_stdin(Some(Box::pin(ours))).await;
+        server.write_stdin("list").await.unwrap();
+        let long = "x".repeat(1000);
+        let (one, two) = tokio::join!(server.write_stdin(&long), server.write_stdin("two"));
+        assert!(one.is_err() && two.is_err());
+        let e = server.write_stdin("three").await.unwrap_err();
+        assert!(e.to_string().contains("isn't running"), "{e}");
+        server.set_stdin(None).await;
+        drop(theirs);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_was_cut_off_is_not_followed_by_another() {
+        use tokio::io::AsyncReadExt;
+
+        let server = server();
+        let (ours, mut theirs) = tokio::io::duplex(4);
+        server.set_stdin(Some(Box::pin(ours))).await;
+        tokio::select! {
+            biased;
+            _ = server.write_stdin("say hello") => panic!("nobody read it"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(server.write_stdin("stop").await.is_err());
+        let mut got = String::new();
+        theirs.read_to_string(&mut got).await.unwrap();
+        assert_eq!(got, "say ");
     }
 
     fn states(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<ServerState> {
