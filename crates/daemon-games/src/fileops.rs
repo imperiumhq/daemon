@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::files::VolumeFiles;
-use crate::within::{Last, Order, Spot, walk};
+use crate::within::{Last, Order, Spot, walk_all};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,7 +151,7 @@ impl VolumeFiles {
         }
         let (source, into) = (from.folder()?, to.folder()?);
         let mut trouble = None;
-        walk(&source, Order::Any, &mut |seen| {
+        walk_all(&source, Order::Any, &mut |seen| {
             if self.denied(&path.join(seen.inside)) {
                 return Ok(false);
             }

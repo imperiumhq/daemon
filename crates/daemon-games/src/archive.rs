@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::VolumeFiles;
 use crate::quota::Metered;
-use crate::within::{Last, Order, Spot, walk};
+use crate::within::{Last, Order, Spot, walk_all};
 use crate::{Error, Result};
 
 pub const MAX_EXTRACTED: u64 = 50 * 1024 * 1024 * 1024;
@@ -97,7 +97,7 @@ pub fn compress(
         }
         paths.push(path.clone());
         if spot.is_dir() {
-            walk(&spot.folder()?, Order::Names, &mut |seen| {
+            walk_all(&spot.folder()?, Order::Names, &mut |seen| {
                 paths.push(path.join(seen.inside));
                 Ok(true)
             })?;
