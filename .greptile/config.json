@@ -5,8 +5,7 @@
     "syntax"
   ],
   "autoReview": [
-    "open",
-    "push"
+    "open"
   ],
   "excludeAuthors": [
     "dependabot[bot]"
