@@ -312,7 +312,7 @@ fn features(api: &Api) -> Vec<&'static str> {
         on.push("limits");
     }
     if api.updates.supported() {
-        on.push("self-update");
+        on.extend(["self-update", crate::update::FEATURE]);
     }
     on.extend(api.reporter.features());
     on.extend(crate::jobs::FEATURES);

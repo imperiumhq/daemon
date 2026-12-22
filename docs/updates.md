@@ -216,8 +216,13 @@ not leave it half done.
 downloads the same list, verifies it and picks its own build from it. The URL,
 checksum and signature all come from the list, never from the request. It then:
 
-- refuses while a server is installing, stopping, moving or being backed up. A
-  single upload or request that takes over 30 minutes no longer counts;
+- refuses while a server is installing, moving or being restored. Before it
+  restarts it waits up to 15 minutes for those, and gives up if they still run;
+- waits up to 5 minutes for everything else, like a schedule, a backup, a file job
+  or a server that is stopping, and then goes ahead. One server can't hold off an
+  update that way;
+- with `"anyway": true` it waits 5 minutes at most, whatever is running. Nodes that
+  know this have `update-anyway` in their features;
 - runs the new binary to see that it starts here and accepts the settings and
   options this daemon was started with;
 - keeps the old binary as `imperiumd.previous` and restarts;

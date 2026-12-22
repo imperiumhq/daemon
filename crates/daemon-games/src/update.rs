@@ -18,11 +18,14 @@ use tracing::{info, warn};
 
 use crate::api::{Api, Reply, Shared};
 use crate::model::ServerState;
+use crate::server::Hold;
 use crate::{Error, Result};
 
 pub const PATH: &str = "/api/system/update";
 pub const TRIAL: Duration = Duration::from_secs(20);
-const QUIET_WAIT: Duration = Duration::from_secs(10 * 60);
+const QUIET_WAIT: Duration = Duration::from_secs(5 * 60);
+const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
+pub const FEATURE: &str = "update-anyway";
 const RESULT: &str = "games-update.json";
 const SEEN: &str = "release-index.json";
 const SLOW_CHANGE: Duration = Duration::from_secs(30 * 60);
@@ -226,19 +229,65 @@ pub async fn track(State(api): Shared, request: Request, next: Next) -> Response
     next.run(request).await
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Busy {
+    must_finish: Option<&'static str>,
+    may_be_cut_off: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Go,
+    Wait,
+    Refuse(&'static str),
+}
+
+impl Busy {
+    fn now(api: &Api) -> Self {
+        Busy {
+            must_finish: must_finish(api),
+            may_be_cut_off: may_be_cut_off(api),
+        }
+    }
+
+    fn next(self, waited: Duration, anyway: bool) -> Step {
+        match (self.must_finish, self.may_be_cut_off) {
+            (None, None) => Step::Go,
+            _ if anyway && waited >= QUIET_WAIT => Step::Go,
+            (None, Some(_)) if waited >= QUIET_WAIT => Step::Go,
+            (Some(why), _) if !anyway && waited >= LONGEST_WAIT => Step::Refuse(why),
+            _ => Step::Wait,
+        }
+    }
+}
+
 pub fn busy_with(api: &Api) -> Option<&'static str> {
+    must_finish(api).or_else(|| may_be_cut_off(api))
+}
+
+fn must_finish(api: &Api) -> Option<&'static str> {
     for server in api.manager.list() {
-        match server.state() {
-            ServerState::Installing => return Some("a server is installing"),
-            ServerState::Stopping => return Some("a server is stopping"),
-            _ => {}
+        if server.state() == ServerState::Installing {
+            return Some("a server is installing");
+        }
+        if server.held() == Some(Hold::Restoring) {
+            return Some("a backup is being restored");
+        }
+    }
+    match api.transfers.running() || crate::wings::receiving() {
+        true => Some("a server is moving to another node"),
+        false => None,
+    }
+}
+
+fn may_be_cut_off(api: &Api) -> Option<&'static str> {
+    for server in api.manager.list() {
+        if server.state() == ServerState::Stopping {
+            return Some("a server is stopping");
         }
         if server.power.try_lock().is_err() {
             return Some("a server is starting or stopping");
         }
-    }
-    if api.transfers.running() {
-        return Some("a server is moving to another node");
     }
     if api.schedules.schedules.busy() {
         return Some("a schedule is running");
@@ -259,6 +308,8 @@ pub fn busy_with(api: &Api) -> Option<&'static str> {
 #[serde(deny_unknown_fields)]
 pub struct Ask {
     version: String,
+    #[serde(default)]
+    anyway: bool,
 }
 
 pub async fn status(State(api): Shared) -> Json<Value> {
@@ -282,13 +333,13 @@ pub async fn start(State(api): Shared, Json(ask): Json<Ask>) -> Reply<(StatusCod
             "this daemon was not set up by the installer, so it can't update itself".into(),
         ));
     }
-    if let Some(why) = busy_with(&api) {
+    if let Some(why) = must_finish(&api).filter(|_| !ask.anyway) {
         return Err(Error::Conflict(format!("{why}; try again when it is done")));
     }
     api.updates.begin(&ask.version)?;
     let task = Arc::clone(&api);
     tokio::spawn(async move {
-        if let Err(e) = apply(&task, &ask.version).await {
+        if let Err(e) = apply(&task, &ask.version, ask.anyway).await {
             warn!(version = %ask.version, error = %e, "the update was not installed");
             task.updates.set(Progress {
                 state: Phase::Failed,
@@ -304,6 +355,7 @@ pub async fn start(State(api): Shared, Json(ask): Json<Ask>) -> Reply<(StatusCod
 async fn apply(
     api: &Api,
     version: &str,
+    anyway: bool,
 ) -> std::result::Result<(), daemon_selfupdate::UpdateError> {
     use daemon_selfupdate::UpdateError::Refused;
 
@@ -327,19 +379,22 @@ async fn apply(
     )
     .await?;
 
-    let until = tokio::time::Instant::now() + QUIET_WAIT;
-    while let Some(why) = busy_with(api) {
-        if tokio::time::Instant::now() >= until {
-            RollbackGuard {
-                binary: updates.binary.clone(),
-                state_dir: updates.state_dir.clone(),
+    let began = tokio::time::Instant::now();
+    loop {
+        match Busy::now(api).next(began.elapsed(), anyway) {
+            Step::Go => break,
+            Step::Wait => tokio::time::sleep(Duration::from_secs(1)).await,
+            Step::Refuse(why) => {
+                RollbackGuard {
+                    binary: updates.binary.clone(),
+                    state_dir: updates.state_dir.clone(),
+                }
+                .undo()?;
+                return Err(Refused(format!(
+                    "{why}, and it took too long to finish; nothing was changed"
+                )));
             }
-            .undo()?;
-            return Err(Refused(format!(
-                "{why}, and it took too long to finish; nothing was changed"
-            )));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     updates.set(Progress {
@@ -430,6 +485,69 @@ mod tests {
         drop(one);
         drop(two);
         assert_eq!(updates.changes(SLOW_CHANGE), 0);
+    }
+
+    #[test]
+    fn only_work_that_must_finish_can_hold_an_update_off() {
+        let quiet = Busy::default();
+        let schedule = Busy {
+            may_be_cut_off: Some("a schedule is running"),
+            ..quiet
+        };
+        let moving = Busy {
+            must_finish: Some("a server is moving"),
+            ..schedule
+        };
+        let soon = Duration::from_secs(1);
+        for (busy, waited, anyway, next) in [
+            (quiet, Duration::ZERO, false, Step::Go),
+            (schedule, soon, false, Step::Wait),
+            (schedule, QUIET_WAIT, false, Step::Go),
+            (moving, soon, false, Step::Wait),
+            (moving, QUIET_WAIT, false, Step::Wait),
+            (
+                moving,
+                LONGEST_WAIT,
+                false,
+                Step::Refuse("a server is moving"),
+            ),
+            (moving, soon, true, Step::Wait),
+            (moving, QUIET_WAIT, true, Step::Go),
+        ] {
+            assert_eq!(
+                busy.next(waited, anyway),
+                next,
+                "{busy:?} {waited:?} {anyway}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_node_is_busy_with_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = crate::transfer::tests::api_with(dir.path(), None, "a token".into());
+        assert_eq!(Busy::now(&api), Busy::default());
+        let spec = serde_json::from_value(json!({
+            "uuid": uuid::Uuid::new_v4(), "image": "a", "startup": "x"
+        }));
+        let server = api.manager.create(spec.unwrap()).await.unwrap();
+        server.set_state(ServerState::Stopping);
+        assert_eq!(must_finish(&api), None);
+        assert_eq!(busy_with(&api), Some("a server is stopping"));
+        server.set_state(ServerState::Offline);
+        let held = api.manager.hold(server.uuid, Hold::Restoring).unwrap();
+        assert_eq!(must_finish(&api), Some("a backup is being restored"));
+        drop(held);
+        server.set_state(ServerState::Installing);
+        assert_eq!(busy_with(&api), Some("a server is installing"));
+    }
+
+    #[test]
+    fn an_older_panel_asks_without_the_new_word() {
+        let ask: Ask = serde_json::from_value(json!({"version": "1.2.0"})).unwrap();
+        assert!(!ask.anyway);
+        let ask: Ask = serde_json::from_value(json!({"version": "1.2.0", "anyway": true})).unwrap();
+        assert!(ask.anyway);
     }
 
     #[test]

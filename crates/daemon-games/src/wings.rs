@@ -47,6 +47,10 @@ fn incoming<T>(work: impl FnOnce(&mut HashMap<Uuid, Incoming>) -> T) -> T {
     work(&mut INCOMING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+pub fn receiving() -> bool {
+    incoming(|all| all.values().any(|i| i.stage == Stage::Receiving))
+}
+
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route("/api/wings/receive/token", post(mint))
