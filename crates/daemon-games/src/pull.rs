@@ -155,7 +155,7 @@ pub async fn pull(
     let shown = files.inside(&target);
     let target = files.real_new(&shown)?;
     let partial = dir.join(format!(".{name}.pull"));
-    let mut out = tokio::fs::File::create(&partial).await?;
+    let mut out = tokio::fs::File::from_std(crate::fileops::fresh(&partial)?);
     let mut total = 0u64;
     let mut body = response.bytes_stream();
     let copied: Result<()> = async {

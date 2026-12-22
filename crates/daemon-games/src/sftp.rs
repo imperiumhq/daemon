@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -415,7 +415,8 @@ impl russh_sftp::server::Handler for Sftp {
             .read(flags.contains(OpenFlags::READ) || !writing)
             .write(flags.intersects(OpenFlags::WRITE | OpenFlags::APPEND))
             .append(flags.contains(OpenFlags::APPEND))
-            .truncate(flags.contains(OpenFlags::TRUNCATE));
+            .truncate(flags.contains(OpenFlags::TRUNCATE))
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
         if flags.contains(OpenFlags::CREATE) {
             if flags.contains(OpenFlags::EXCLUDE) {
                 options.create_new(true);

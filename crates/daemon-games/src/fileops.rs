@@ -32,6 +32,14 @@ fn join(root: &str, name: &str) -> String {
     )
 }
 
+pub fn fresh(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::File::create_new(path)
+}
+
 impl VolumeFiles {
     pub fn real(&self, requested: &str) -> Result<PathBuf> {
         let path = self.path(requested)?;
@@ -241,6 +249,14 @@ mod tests {
         assert_eq!(files.copy("/server.jar").unwrap(), "/server copy.jar");
         assert_eq!(files.copy("/server.jar").unwrap(), "/server copy 1.jar");
         assert!(files.copy("/plugins").is_err());
+    }
+
+    #[test]
+    fn a_fresh_file_takes_the_place_of_what_was_there() {
+        let (_dir, files) = volume();
+        let name = files.root().join(".a.upload");
+        std::fs::write(&name, b"old").unwrap();
+        assert_eq!(fresh(&name).unwrap().metadata().unwrap().len(), 0);
     }
 
     #[test]

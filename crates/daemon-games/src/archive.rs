@@ -139,7 +139,7 @@ pub fn compress(
 }
 
 fn write_archive(base: &Path, paths: &[PathBuf], format: Format, out: &Path) -> Result<()> {
-    let file = BufWriter::new(File::create(out)?);
+    let file = BufWriter::new(crate::fileops::fresh(out)?);
     match format {
         Format::Zip => {
             let mut zip = zip::ZipWriter::new(file);
