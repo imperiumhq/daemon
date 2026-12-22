@@ -769,7 +769,7 @@ mod tests {
         let progress = Progress::default();
         let closed = volume.join("world/closed");
         if !crate::owner::running_as_root() {
-            std::fs::set_permissions(&closed, Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&closed, Permissions::from_mode(0o0)).unwrap();
             let e = pack(&volume, "", &out).unwrap_err().to_string();
             assert!(e.contains("/world/closed can't be read"), "{e}");
             assert!(send_everything(&volume, Vec::new(), &progress, true).is_err());

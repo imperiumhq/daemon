@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(room.trash.list().len(), 1);
         room.gate.set_lenient(false);
         assert!(room.gate.full());
-        assert!(room.take(1 * KB).is_err());
+        assert!(room.take(KB).is_err());
     }
 
     #[test]
