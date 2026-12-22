@@ -185,17 +185,22 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let tmp = path.with_file_name(name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    let done = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(done?)
 }
 
 #[cfg(test)]
@@ -262,6 +267,37 @@ mod tests {
         assert_eq!(again, settings);
         assert!(toml::from_str::<Settings>("[servers]\npid_limit = 1\n").is_err());
         assert_eq!(Settings::default().node(), Node::default());
+    }
+
+    #[test]
+    fn private_files_with_the_same_stem_never_share_a_draft() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("node.tmp");
+        std::fs::write(&stale, "left behind").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let names = ["node.key", "node.crt", "node.conf"];
+        std::thread::scope(|scope| {
+            for name in names {
+                let path = dir.path().join(name);
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        write_private(&path, &name.repeat(100)).unwrap();
+                    }
+                });
+            }
+        });
+        for name in names {
+            let path = dir.path().join(name);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), name.repeat(100));
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_to_string(stale).unwrap(), "left behind");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(write_private(&folder, "x").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
     }
 
     #[test]

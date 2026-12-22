@@ -22,7 +22,7 @@
   "secure/cert.rs": 1,
   "secure/tests.rs": 4,
   "secure.rs": 2,
-  "settings.rs": 4,
+  "settings.rs": 5,
   "sftp.rs": 1,
   "sftp_users.rs": 4,
   "store.rs": 15,
