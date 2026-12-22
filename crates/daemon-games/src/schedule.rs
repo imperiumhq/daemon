@@ -384,10 +384,12 @@ async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Res
             let store = &runner.manager.store;
             let volume = store.files(&runner.manager.get(server)?.spec())?;
             let patterns = files.clone();
-            tokio::task::spawn_blocking(move || clean::delete(&volume, &patterns))
-                .await
-                .map_err(|e| Error::Runtime(e.to_string()))?
-                .map(|_| ())
+            tokio::task::spawn_blocking(move || {
+                clean::delete(&volume, &patterns, clean::TIME_LIMIT)
+            })
+            .await
+            .map_err(|e| Error::Runtime(e.to_string()))?
+            .map(|_| ())
         }
         Action::Backup { adapter, ignore } => {
             let volume = runner.manager.store.volume(server);
