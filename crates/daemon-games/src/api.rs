@@ -1331,6 +1331,13 @@ fn allowed(claims: &Option<crate::tokens::Claims>, permission: &str) -> bool {
     claims.as_ref().is_none_or(|c| c.can(permission))
 }
 
+fn visible(claims: &Option<crate::tokens::Claims>, event: &Event) -> bool {
+    match event {
+        Event::Install(_) => allowed(claims, "admin.websocket.install"),
+        _ => true,
+    }
+}
+
 #[derive(Deserialize)]
 struct Inbound {
     event: String,
@@ -1383,7 +1390,7 @@ async fn console_socket(
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
-                    if !send(&mut socket, outbound(&event)).await {
+                    if visible(&claims, &event) && !send(&mut socket, outbound(&event)).await {
                         return;
                     }
                 }
@@ -1486,6 +1493,28 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_output_needs_its_own_right() {
+        let claims = |permissions: &[&str]| {
+            Some(crate::tokens::Claims {
+                kind: crate::tokens::Kind::Websocket,
+                server: Uuid::nil(),
+                exp: 0,
+                id: Uuid::nil(),
+                user: None,
+                permissions: permissions.iter().map(|p| p.to_string()).collect(),
+                file: None,
+                backup: None,
+            })
+        };
+        let install = Event::Install("line".into());
+        assert!(!visible(&claims(&["websocket.connect"]), &install));
+        assert!(visible(&claims(&["admin.websocket.install"]), &install));
+        assert!(visible(&None, &install));
+        let console = Event::Console("line".into());
+        assert!(visible(&claims(&["websocket.connect"]), &console));
+    }
 
     #[test]
     fn tokens_compare_whole() {
