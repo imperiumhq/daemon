@@ -17,6 +17,7 @@ use crate::owner::{self, Identity};
 use crate::runtime::{Facts, Plan, Runtime, allowed_mounts, server_container};
 use crate::server::{Held, Hold, Op, Server, Work};
 use crate::settings::Node;
+use crate::steady::{BROKE_OFF, caught};
 use crate::store::{Record, Store};
 use crate::{Error, Result};
 
@@ -345,22 +346,47 @@ impl Manager {
         let manager = Arc::clone(self);
         let server = Arc::clone(server);
         tokio::spawn(async move {
-            let result = match action {
-                PowerAction::Start => manager.start(&server, Some(asked)).await,
-                PowerAction::Stop => manager.stop(&server).await,
-                PowerAction::Kill => manager.kill(&server).await,
-                PowerAction::Restart => match manager.stop(&server).await {
-                    Ok(()) if server.still_asked(asked) => {
-                        manager.start(&server, Some(asked)).await
-                    }
-                    other => other,
-                },
+            let work = async {
+                match action {
+                    PowerAction::Start => manager.start(&server, Some(asked)).await,
+                    PowerAction::Stop => manager.stop(&server).await,
+                    PowerAction::Kill => manager.kill(&server).await,
+                    PowerAction::Restart => match manager.stop(&server).await {
+                        Ok(()) if server.still_asked(asked) => {
+                            manager.start(&server, Some(asked)).await
+                        }
+                        other => other,
+                    },
+                }
+            };
+            let result = match caught(work).await {
+                Some(result) => result,
+                None => {
+                    manager.look_again(&server).await;
+                    Err(Error::Runtime(BROKE_OFF.into()))
+                }
             };
             if let Err(e) = &result {
                 server.console.emit(Event::Daemon(e.to_string()));
             }
             result
         })
+    }
+
+    async fn look_again(&self, server: &Arc<Server>) {
+        let _power = server.power.lock().await;
+        server.finish();
+        if !matches!(
+            server.state(),
+            ServerState::Starting | ServerState::Stopping
+        ) {
+            return;
+        }
+        let found = self.runtime.inspect(&server.spec().container_name()).await;
+        server.set_state(match found {
+            Ok(found) if found.as_ref().is_none_or(|f| !f.running) => ServerState::Offline,
+            _ => ServerState::Running,
+        });
     }
 
     pub async fn send_command(&self, uuid: Uuid, command: &str) -> Result<()> {
@@ -999,6 +1025,20 @@ mod tests {
         assert_eq!(*signals.lock().unwrap(), ["SIGKILL"]);
         drop(held);
         killing.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_is_looked_at_again_when_work_on_it_broke_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, server, _) = with_docker(dir.path()).await;
+        server.begin(Op::Stop);
+        server.set_state(ServerState::Stopping);
+        manager.look_again(&server).await;
+        assert_eq!(server.doing(), None);
+        assert!(!matches!(server.state(), ServerState::Stopping));
+        server.set_state(ServerState::Installing);
+        manager.look_again(&server).await;
+        assert_eq!(server.state(), ServerState::Installing);
     }
 
     #[tokio::test]

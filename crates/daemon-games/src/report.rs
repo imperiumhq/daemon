@@ -20,6 +20,7 @@ use self::link::Link;
 use self::panel::Panel;
 use self::queue::Kind;
 use self::watch::Watch;
+use crate::steady::keep_going;
 use crate::{Manager, Result};
 
 #[derive(Default)]
@@ -70,9 +71,13 @@ impl Reporter {
     pub fn start(&self, manager: &Arc<Manager>) {
         if let Some(link) = &self.link {
             manager.follow_panel(link.follow_modern());
-            let watch = Watch::new(Arc::clone(manager), Arc::clone(link), crate::crash::now());
-            tokio::spawn(watch.run());
-            tokio::spawn(Arc::clone(link).run());
+            let (manager, seen, sent) = (Arc::clone(manager), Arc::clone(link), Arc::clone(link));
+            tokio::spawn(keep_going("the look at servers", move || {
+                Watch::new(Arc::clone(&manager), Arc::clone(&seen), crate::crash::now()).run()
+            }));
+            tokio::spawn(keep_going("the reports to the panel", move || {
+                Arc::clone(&sent).run()
+            }));
         }
     }
 

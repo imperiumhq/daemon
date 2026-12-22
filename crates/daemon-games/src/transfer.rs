@@ -24,6 +24,7 @@ use crate::schedule::Schedule;
 use crate::secure::pin;
 use crate::server::{Held, Hold};
 use crate::settings::write_private;
+use crate::steady::{BROKE_OFF, caught};
 use crate::tokens::{Claims, Kind, MAX_TTL};
 use crate::{Error, Result};
 
@@ -104,6 +105,16 @@ impl Transfers {
         if let Some(s) = lock(&self.status).get_mut(&uuid) {
             change(s);
         }
+    }
+
+    fn broke_off(&self, uuid: Uuid) {
+        self.set(uuid, |s| {
+            if !s.stage.ended() {
+                s.stage = Stage::Failed;
+                s.error = Some(BROKE_OFF.into());
+                s.finished_at = Some(crate::crash::now());
+            }
+        });
     }
 
     fn follow(&self, uuid: Uuid) -> Arc<Progress> {
@@ -238,7 +249,11 @@ pub async fn start(
     }
     api.transfers.begin(uuid, url.as_str())?;
     let shared = Arc::clone(&api);
-    tokio::spawn(async move { go(&shared, uuid, body).await });
+    tokio::spawn(async move {
+        if caught(go(&shared, uuid, body)).await.is_none() {
+            shared.transfers.broke_off(uuid);
+        }
+    });
     Ok((StatusCode::ACCEPTED, Json(json!(api.transfers.get(uuid)))))
 }
 
@@ -1192,6 +1207,9 @@ pub(crate) mod tests {
         assert!(!transfers.running());
         transfers.begin(uuid, "https://c.example").unwrap();
         assert_eq!(transfers.get(uuid).unwrap().target, "https://c.example");
+        transfers.broke_off(uuid);
+        assert!(!transfers.running());
+        assert_eq!(transfers.get(uuid).unwrap().stage, Stage::Failed);
     }
 
     #[test]

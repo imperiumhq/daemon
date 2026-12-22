@@ -13,6 +13,7 @@ use crate::model::{Install, InstallSpec, Limits, PowerAction, ServerSpec, Server
 use crate::runtime::{Facts, log_config};
 use crate::server::{Op, Server};
 use crate::settings::Node;
+use crate::steady::{BROKE_OFF, caught};
 use crate::{Error, Manager, Result};
 
 const CUT_OFF: &str =
@@ -63,7 +64,11 @@ impl Manager {
         let manager = Arc::clone(self);
         let server = Arc::clone(server);
         tokio::spawn(async move {
-            if let Err(e) = manager.install(&server).await {
+            let ended = match caught(manager.install(&server)).await {
+                Some(ended) => ended,
+                None => manager.close_install(&server, Some(broke_off())).await,
+            };
+            if let Err(e) = ended {
                 warn!(server = %server.uuid, error = %e, "install failed");
             }
         });
@@ -100,11 +105,14 @@ impl Manager {
             }
             let stopped = server.begin(Op::Install);
             let name = installer_name(&server.spec());
-            let end = tokio::select! {
-                biased;
-                _ = stopped.cancelled() => None,
-                end = manager.pick_up_installer(&server, &name) => Some(end),
-            };
+            let end = caught(async {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => None,
+                    end = manager.pick_up_installer(&server, &name) => Some(end),
+                }
+            });
+            let end = end.await.unwrap_or_else(|| Some(broke_off()));
             if let Err(e) = manager.close_install(&server, end).await {
                 warn!(server = %server.uuid, error = %e, "an earlier install didn't finish");
             }
@@ -288,6 +296,10 @@ impl Manager {
         server.console.emit(Event::Daemon(why));
         drop(self.launch(server, PowerAction::Stop));
     }
+}
+
+fn broke_off() -> End {
+    End::Failed(Error::Runtime(BROKE_OFF.into()))
 }
 
 fn exited(code: i64, unseen: bool) -> End {

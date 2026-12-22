@@ -9,6 +9,7 @@ use crate::crash::CrashReport;
 use crate::manager::{done_lines, installer_name};
 use crate::model::{Install, PowerAction, ServerState};
 use crate::server::Server;
+use crate::steady::caught;
 use crate::upkeep::GRACE_HOURS;
 use crate::{Manager, Result, stats};
 
@@ -158,7 +159,7 @@ impl Manager {
         let manager = Arc::clone(self);
         let server = Arc::clone(server);
         tokio::spawn(async move {
-            manager.wake_up(&server).await;
+            caught(manager.wake_up(&server)).await;
             server.set_waking(false);
         });
     }
@@ -216,9 +217,14 @@ impl Manager {
         let target = Arc::clone(server);
         let stats_name = name.clone();
         tokio::spawn(async move {
-            let end = manager.until_the_end(&target, &name, run).await;
-            if target.is_run(run) {
-                manager.ended(&target, &name, end).await;
+            let seen = caught(async {
+                let end = manager.until_the_end(&target, &name, run).await;
+                if target.is_run(run) {
+                    manager.ended(&target, &name, end).await;
+                }
+            });
+            if seen.await.is_none() && target.is_run(run) {
+                target.set_state(ServerState::Offline);
             }
         });
         let manager = Arc::clone(self);

@@ -16,6 +16,7 @@ use crate::cron::{Cron, Zone};
 use crate::model::{PowerAction, ServerState};
 use crate::report::{Reporter, ScheduleRun};
 use crate::server::{Hold, Server};
+use crate::steady::keep_going;
 use crate::{Error, Manager, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -563,20 +564,24 @@ impl Runner {
 
     pub fn start(self: Arc<Self>) {
         self.close_cut_off();
-        tokio::spawn(async move {
-            loop {
-                let now = i64::try_from(crate::crash::now() / 60).unwrap_or(0);
-                for (server, id) in self.look(now) {
-                    let runner = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        if let Err(e) = runner.run(server, id).await {
-                            warn!(%server, schedule = %id, error = %e, "schedule didn't run");
-                        }
-                    });
-                }
-                tokio::time::sleep(TICK).await;
+        tokio::spawn(keep_going("the schedules", move || {
+            Arc::clone(&self).keep_time()
+        }));
+    }
+
+    async fn keep_time(self: Arc<Self>) {
+        loop {
+            let now = i64::try_from(crate::crash::now() / 60).unwrap_or(0);
+            for (server, id) in self.look(now) {
+                let runner = Arc::clone(&self);
+                tokio::spawn(async move {
+                    if let Err(e) = runner.run(server, id).await {
+                        warn!(%server, schedule = %id, error = %e, "schedule didn't run");
+                    }
+                });
             }
-        });
+            tokio::time::sleep(TICK).await;
+        }
     }
 }
 

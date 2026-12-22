@@ -35,7 +35,7 @@ impl Players {
         }
         let players = Arc::clone(self);
         tokio::spawn(async move {
-            players.round(&running, now).await;
+            crate::steady::caught(players.round(&running, now)).await;
             players.busy.store(false, Ordering::SeqCst);
         });
     }

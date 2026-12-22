@@ -43,6 +43,7 @@ pub mod sftp;
 pub mod sftp_limit;
 pub mod sftp_users;
 pub mod stats;
+mod steady;
 pub mod store;
 pub mod tasks;
 pub mod tokens;

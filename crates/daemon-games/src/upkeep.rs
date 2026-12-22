@@ -9,6 +9,7 @@ use crate::model::ServerState;
 use crate::quota::{self, GRACE_SECS, Verdict};
 use crate::server::Server;
 use crate::settings::OverDisk;
+use crate::steady::keep_going;
 use crate::{Manager, Result};
 
 const DOCKER_EVERY: Duration = Duration::from_secs(5);
@@ -20,40 +21,48 @@ pub(crate) const GRACE_HOURS: u32 = 7 * 24;
 
 impl Manager {
     pub fn start_upkeep(self: &Arc<Self>) {
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut up = manager.runtime.is_up();
-            loop {
-                tokio::time::sleep(DOCKER_EVERY).await;
-                match (up, manager.runtime.check().await) {
-                    (false, Ok(_)) => {
-                        info!("Docker is answering again");
-                        up = true;
-                        manager.docker_came_back().await;
-                    }
-                    (true, Err(e)) => {
-                        warn!(error = %e, "lost Docker");
-                        up = false;
-                        manager.docker_left();
-                    }
-                    _ => {}
+        let docker = Arc::clone(self);
+        tokio::spawn(keep_going("the look at Docker", move || {
+            Arc::clone(&docker).follow_docker()
+        }));
+        let disks = Arc::clone(self);
+        tokio::spawn(keep_going("the look at disks", move || {
+            Arc::clone(&disks).follow_disks()
+        }));
+    }
+
+    async fn follow_docker(self: Arc<Self>) {
+        let mut up = self.runtime.is_up();
+        loop {
+            tokio::time::sleep(DOCKER_EVERY).await;
+            match (up, self.runtime.check().await) {
+                (false, Ok(_)) => {
+                    info!("Docker is answering again");
+                    up = true;
+                    self.docker_came_back().await;
                 }
-            }
-        });
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut cleaned = Instant::now();
-            loop {
-                if cleaned.elapsed() >= HOUR {
-                    cleaned = Instant::now();
-                    manager.pass_an_hour();
-                    manager.expire_trash().await;
-                    manager.expire_uploads().await;
+                (true, Err(e)) => {
+                    warn!(error = %e, "lost Docker");
+                    up = false;
+                    self.docker_left();
                 }
-                manager.check_disks().await;
-                tokio::time::sleep(DISK_EVERY).await;
+                _ => {}
             }
-        });
+        }
+    }
+
+    async fn follow_disks(self: Arc<Self>) {
+        let mut cleaned = Instant::now();
+        loop {
+            if cleaned.elapsed() >= HOUR {
+                cleaned = Instant::now();
+                self.pass_an_hour();
+                self.expire_trash().await;
+                self.expire_uploads().await;
+            }
+            self.check_disks().await;
+            tokio::time::sleep(DISK_EVERY).await;
+        }
     }
 
     async fn expire_uploads(&self) {

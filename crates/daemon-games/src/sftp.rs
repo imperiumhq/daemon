@@ -38,6 +38,7 @@ use crate::files::VolumeFiles;
 use crate::report::{Event, Reporter};
 use crate::sftp_limit::{Held, Limiter};
 use crate::sftp_users::{User, Users};
+use crate::steady::keep_going;
 use crate::store::Store;
 use crate::within::{self, Last, Spot};
 
@@ -143,8 +144,18 @@ impl Server {
     pub async fn run(self, key: PrivateKey, listen: SocketAddr) {
         let fingerprint = key.fingerprint(Default::default()).to_string();
         let _ = self.desk.shown.set((listen.port(), fingerprint));
-        tokio::spawn(self.clone().watch());
         let config = Arc::new(config(key));
+        let watching = self.clone();
+        tokio::spawn(keep_going("the look at SFTP sessions", move || {
+            watching.clone().watch()
+        }));
+        keep_going("SFTP", move || {
+            self.clone().listen(listen, Arc::clone(&config))
+        })
+        .await;
+    }
+
+    async fn listen(self, listen: SocketAddr, config: Arc<russh::server::Config>) {
         let mut server = self;
         let mut told = false;
         loop {
