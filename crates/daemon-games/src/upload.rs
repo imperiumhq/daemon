@@ -25,6 +25,7 @@ pub const UPLOADS_AT_ONCE: usize = 2;
 pub const TRIES: u32 = 7;
 pub const STALL: Duration = Duration::from_secs(60);
 pub const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const PRIVATE: &str = "private";
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct Fault {
@@ -83,7 +84,9 @@ impl Fault {
             source = inner.source();
         }
         let lower = text.to_ascii_lowercase();
-        let kind = if timeout {
+        let kind = if lower.contains(crate::pull::ONLY_PRIVATE) {
+            PRIVATE
+        } else if timeout {
             "timeout"
         } else if lower.contains("dns") || lower.contains("lookup address") {
             "dns"
@@ -117,7 +120,7 @@ impl Fault {
             Some(status) => {
                 status >= 500 || matches!(status, 408 | 429) || self.code == "RequestTimeout"
             }
-            None => self.kind != "file",
+            None => !matches!(self.kind, "file" | PRIVATE),
         }
     }
 }
@@ -144,13 +147,33 @@ async fn refused(response: reqwest::Response) -> Fault {
     Fault::answer(status, &body, &region)
 }
 
-fn client() -> std::result::Result<reqwest::Client, Fault> {
-    reqwest::Client::builder()
+fn client(private: Option<bool>) -> std::result::Result<reqwest::Client, Fault> {
+    let mut builder = reqwest::Client::builder()
         .user_agent(concat!("imperiumd/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(Fault::request)
+        .redirect(reqwest::redirect::Policy::none());
+    if private == Some(false) {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(crate::pull::PublicOnly));
+    }
+    builder.build().map_err(Fault::request)
+}
+
+fn client_for<'a>(
+    private: Option<bool>,
+    links: impl IntoIterator<Item = &'a str>,
+) -> std::result::Result<reqwest::Client, Fault> {
+    if private == Some(false) {
+        for link in links {
+            let url = reqwest::Url::parse(link)
+                .map_err(|_| Fault::plain("network", "that storage link is not an address"))?;
+            if let Some(ip) = crate::pull::blocked_literal(&url) {
+                return Err(Fault::plain(PRIVATE, format!("{ip} is a private address")));
+            }
+        }
+    }
+    client(private)
 }
 
 pub fn web(url: &str) -> Result<()> {
@@ -332,6 +355,7 @@ pub async fn send_parts(
     sha256: String,
     part_size: u64,
     parts: Vec<Part>,
+    private: Option<bool>,
     meter: Meter,
 ) -> Outcome {
     let mut out = Outcome::default();
@@ -370,7 +394,7 @@ pub async fn send_parts(
         .map(|p| part_size.min(digests.bytes - (p.number as u64 - 1) * part_size))
         .sum();
     meter.add(digests.bytes - asked);
-    let client = match client() {
+    let client = match client_for(private, parts.iter().map(|p| p.url.as_str())) {
         Ok(c) => c,
         Err(fault) => {
             out.fault = Some(fault);
@@ -406,8 +430,13 @@ pub async fn send_parts(
     out
 }
 
-pub async fn download(url: &str, out: &Path, bytes: u64) -> std::result::Result<(), Fault> {
-    let client = client()?;
+pub async fn download(
+    url: &str,
+    out: &Path,
+    bytes: u64,
+    private: Option<bool>,
+) -> std::result::Result<(), Fault> {
+    let client = client_for(private, [url])?;
     let mut attempt = 0;
     loop {
         let before = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
@@ -490,12 +519,15 @@ pub struct Probe {
     pub put: String,
     pub get: String,
     pub delete: String,
+    #[serde(default)]
+    pub private: Option<bool>,
 }
 
 pub async fn probe(links: Probe) -> Value {
     let mut steps = Vec::new();
     let note = Uuid::new_v4().to_string();
-    let client = match client() {
+    let all = [&links.put, &links.get, &links.delete].map(String::as_str);
+    let client = match client_for(links.private, all) {
         Ok(c) => c,
         Err(fault) => {
             return json!({"now": crate::crash::now(), "steps": [{"step": "write", "ok": false, "fault": fault}]});
@@ -748,6 +780,7 @@ mod tests {
             sha.clone(),
             1000,
             parts(&base, [2, 3, 10]),
+            Some(true),
             meter.clone(),
         )
         .await;
@@ -761,7 +794,15 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[&2], (2, 1000));
         assert_eq!(seen.lock().unwrap()[&10], (1, 500));
 
-        let out = send_parts(file.clone(), sha, 1000, parts(&base, [9]), Meter::default()).await;
+        let out = send_parts(
+            file.clone(),
+            sha,
+            1000,
+            parts(&base, [9]),
+            None,
+            Meter::default(),
+        )
+        .await;
         let fault = out.fault.unwrap();
         assert_eq!(
             (fault.status, fault.code.as_str()),
@@ -769,7 +810,7 @@ mod tests {
         );
         assert_eq!(seen.lock().unwrap()[&9].0, 1);
 
-        let out = send_parts(file, "0".repeat(64), 1000, vec![], Meter::default()).await;
+        let out = send_parts(file, "0".repeat(64), 1000, vec![], None, Meter::default()).await;
         assert_eq!(out.fault.unwrap().code, "Damaged");
     }
 
@@ -795,7 +836,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("got");
-        download(&url, &out, 10).await.unwrap();
+        download(&url, &out, 10, None).await.unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"0123456789");
         let asked = server.await.unwrap();
         assert!(!asked[0].contains("range:"));
@@ -805,7 +846,7 @@ mod tests {
     #[tokio::test]
     async fn faults_never_carry_the_link() {
         let fault = Fault::request(
-            client()
+            client(None)
                 .unwrap()
                 .get("http://127.0.0.1:1/x?X-Amz-Signature=hidden")
                 .send()
@@ -845,6 +886,7 @@ mod tests {
             put: link.clone(),
             get: link.clone(),
             delete: link.clone(),
+            private: Some(true),
         })
         .await;
         let ok: Vec<bool> = report["steps"]
@@ -858,9 +900,80 @@ mod tests {
             put: link.clone(),
             get: format!("{base}/other"),
             delete: link,
+            private: None,
         })
         .await;
         assert_eq!(report["steps"][1]["fault"]["code"], "WrongContent");
+    }
+
+    #[tokio::test]
+    async fn storage_that_is_not_marked_private_is_never_reached_on_a_private_address() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&hits);
+        let base = serve(Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async { "note" }
+        }))
+        .await;
+        let port = base.rsplit(':').next().unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, b"backup").unwrap();
+        for host in [
+            "127.0.0.1",
+            "2130706433",
+            "0x7f.1",
+            "[::ffff:127.0.0.1]",
+            "localhost",
+            "169.254.169.254",
+            "10.0.0.8",
+            "[fd00::8]",
+        ] {
+            let link = format!("http://{host}:{port}/x");
+            let got = dir.path().join("got");
+            let fault = download(&link, &got, 4, Some(false)).await.unwrap_err();
+            assert_eq!(fault.kind, PRIVATE, "{host}: {fault:?}");
+            assert!(!fault.passing());
+            let parts = vec![Part {
+                number: 1,
+                url: link.clone(),
+            }];
+            let sent = send_parts(
+                file.clone(),
+                String::new(),
+                1000,
+                parts,
+                Some(false),
+                Meter::default(),
+            )
+            .await;
+            assert_eq!(sent.fault.unwrap().kind, PRIVATE, "{host}");
+            let report = probe(Probe {
+                put: link.clone(),
+                get: link.clone(),
+                delete: link,
+                private: Some(false),
+            })
+            .await;
+            assert_eq!(report["steps"][0]["fault"]["kind"], PRIVATE, "{host}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        for (name, private) in [("marked", Some(true)), ("older-panel", None)] {
+            let got = dir.path().join(name);
+            download(&format!("{base}/x"), &got, 4, private)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(got).unwrap(), b"note");
+        }
+    }
+
+    #[test]
+    fn an_older_panel_does_not_say_whether_storage_is_private() {
+        let old = json!({"put": "a", "get": "b", "delete": "c"});
+        assert_eq!(serde_json::from_value::<Probe>(old).unwrap().private, None);
+        let new = json!({"put": "a", "get": "b", "delete": "c", "private": false});
+        let new = serde_json::from_value::<Probe>(new).unwrap();
+        assert_eq!(new.private, Some(false));
     }
 
     #[tokio::test]

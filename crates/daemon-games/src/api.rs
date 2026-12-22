@@ -1185,6 +1185,8 @@ struct UploadBody {
     part_size: u64,
     #[serde(default)]
     parts: Vec<crate::upload::Part>,
+    #[serde(default)]
+    private: Option<bool>,
 }
 
 async fn start_upload(
@@ -1235,6 +1237,7 @@ async fn start_upload(
             entry.sha256,
             body.part_size,
             body.parts,
+            body.private,
             meter,
         )
     });

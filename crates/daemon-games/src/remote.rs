@@ -53,6 +53,8 @@ pub struct Source {
     pub url: String,
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub private: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -313,7 +315,8 @@ impl Remote {
         std::fs::create_dir_all(self.work())?;
         let file = self.work().join(format!("{id}.restore.tar.zst"));
         let _ = std::fs::remove_file(&file);
-        let done = match crate::upload::download(&source.url, &file, source.bytes).await {
+        let got = crate::upload::download(&source.url, &file, source.bytes, source.private);
+        let done = match got.await {
             Ok(()) => {
                 unpacked(
                     file.clone(),

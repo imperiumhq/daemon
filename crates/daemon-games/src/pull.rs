@@ -148,13 +148,15 @@ pub fn blocked(ip: IpAddr) -> bool {
     }
 }
 
-fn blocked_literal(url: &reqwest::Url) -> Option<IpAddr> {
+pub(crate) fn blocked_literal(url: &reqwest::Url) -> Option<IpAddr> {
     url.host_str()
         .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
         .filter(|ip| blocked(*ip))
 }
 
-struct PublicOnly;
+pub(crate) const ONLY_PRIVATE: &str = "only points at private addresses";
+
+pub(crate) struct PublicOnly;
 
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
@@ -165,7 +167,7 @@ impl Resolve for PublicOnly {
                 .filter(|a| !blocked(a.ip()))
                 .collect();
             if found.is_empty() {
-                return Err(format!("{host} only points at private addresses").into());
+                return Err(format!("{host} {ONLY_PRIVATE}").into());
             }
             let addrs: Addrs = Box::new(found.into_iter());
             Ok(addrs)
