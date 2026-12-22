@@ -234,6 +234,13 @@ Game servers run in Docker, not under the daemon. Restarting it closes consoles
 for a few seconds and leaves every container running, and the daemon picks them
 up again when it starts. `GET /api/system/update` says how it went.
 
+## Taking over a machine from Wings
+
+`scripts/wings.sh` installs the daemon the same way as the installer: it reads the
+signed list, checks the signature, and takes the checksum from the list. The key in
+it is the one in `keys.rs`, and `scripts/test-wings.sh` compares them. Link to the
+script by a release tag, never by a branch, because it runs as root.
+
 ## Threat model
 
 **The API is fully taken over.** The attacker can write request files and call

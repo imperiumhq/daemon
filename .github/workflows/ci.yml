@@ -21,6 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I scripts/check-file-access.py
+      - run: bash scripts/test-wings.sh
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
