@@ -140,6 +140,9 @@ impl VolumeFiles {
         if requested.contains('\0') {
             return Err(Error::Invalid("bad path".into()));
         }
+        if requested.len() > within::LONGEST_PATH {
+            return Err(Error::Invalid("that path is too long".into()));
+        }
         let joined = self.root.join(requested.trim_start_matches('/'));
         let normalized = daemon_capability::roots::normalize(&joined);
         if !normalized.starts_with(&self.root) {

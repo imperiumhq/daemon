@@ -15,6 +15,9 @@ use nix::unistd::linkat;
 pub const HOME: &str = "/home/container";
 const MOST_LINKS: usize = 40;
 const HELD_OPEN: usize = 256;
+const HELD_ON_THE_WAY: usize = 32;
+pub const LONGEST_PATH: usize = 4096;
+const MOST_PARTS: usize = 2048;
 
 fn outside() -> Error {
     Error::new(
@@ -453,28 +456,47 @@ fn from_the_top(root: &Path, top: &Dir, target: &Path) -> Result<PathBuf> {
         .ok_or_else(outside)
 }
 
+enum Way {
+    Open(Dir),
+    Closed,
+    Missing,
+}
+
 pub fn resolve(root: &Path, asked: &Path, last: Last) -> Result<PathBuf> {
     let top = Dir::open(root)?;
+    if asked.as_os_str().len() > LONGEST_PATH {
+        return Err(Errno::ENAMETOOLONG.into());
+    }
     let mut todo: VecDeque<OsString> = parts(asked).into();
-    let mut at: Vec<(OsString, Option<Dir>)> = Vec::new();
+    let mut at: Vec<(OsString, Way)> = Vec::new();
     let mut links = 0;
     while let Some(name) = todo.pop_front() {
         if name == ".." {
             at.pop().ok_or_else(outside)?;
             continue;
         }
+        if at.len() + todo.len() >= MOST_PARTS {
+            return Err(Errno::ENAMETOOLONG.into());
+        }
+        if matches!(at.last(), Some((_, Way::Closed))) {
+            let path: PathBuf = at.iter().map(|(name, _)| name).collect();
+            let dir = top.descend(&path)?;
+            if let Some((_, way)) = at.last_mut() {
+                *way = Way::Open(dir);
+            }
+        }
         let here = match at.last() {
             None => &top,
-            Some((_, Some(dir))) => dir,
-            Some((_, None)) => {
-                at.push((name, None));
+            Some((_, Way::Open(dir))) => dir,
+            Some(_) => {
+                at.push((name, Way::Missing));
                 continue;
             }
         };
         let stat = match here.stat(&name) {
             Ok(stat) => stat,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                at.push((name, None));
+                at.push((name, Way::Missing));
                 continue;
             }
             Err(e) => return Err(e),
@@ -493,10 +515,13 @@ pub fn resolve(root: &Path, asked: &Path, last: Last) -> Result<PathBuf> {
                 todo.push_front(part);
             }
         } else if todo.is_empty() {
-            at.push((name, None));
+            at.push((name, Way::Missing));
         } else if stat.is_dir() {
             let next = here.sub(&name)?;
-            at.push((name, Some(next)));
+            at.push((name, Way::Open(next)));
+            if let Some(far) = at.len().checked_sub(HELD_ON_THE_WAY + 1) {
+                at[far].1 = Way::Closed;
+            }
         } else {
             return Err(Errno::ENOTDIR.into());
         }
@@ -670,6 +695,25 @@ mod tests {
                 .read()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn long_paths_are_found_with_few_open_files_or_refused() {
+        let (_dir, _base, root) = lab();
+        nested(&root, 300);
+        let down = "d/".repeat(300);
+        let there = resolve(&root, Path::new(&down), Last::Follow).unwrap();
+        assert_eq!(there.components().count(), 300);
+        let back = format!("{down}{}f", "../".repeat(200));
+        let there = resolve(&root, Path::new(&back), Last::Follow).unwrap();
+        assert_eq!(there, Path::new(&format!("{}f", "d/".repeat(100))));
+        for bad in ["n".repeat(LONGEST_PATH + 1), "a/".repeat(MOST_PARTS + 1)] {
+            assert!(resolve(&root, Path::new(&bad), Last::Follow).is_err());
+        }
+        symlink("./".repeat(10) + &"d/".repeat(300), root.join("far")).unwrap();
+        assert!(resolve(&root, Path::new("far/f"), Last::Follow).is_ok());
+        symlink("a/../".repeat(800) + "again", root.join("again")).unwrap();
+        assert!(resolve(&root, Path::new("again"), Last::Follow).is_err());
     }
 
     #[test]
