@@ -1,0 +1,34 @@
+{
+  "files": [
+    {
+      "path": "docs/releasing.md",
+      "description": "What has to happen before a release and which areas need a full read"
+    },
+    {
+      "path": "docs/node-connections.md",
+      "description": "How the panel and its nodes trust each other, with the threat model",
+      "scope": [
+        "crates/daemon-games/src/{serve,secure,report,transfer,tokens}*",
+        "crates/daemon-games/src/{secure,report,sftp}/**",
+        "crates/imperiumd/**"
+      ]
+    },
+    {
+      "path": "docs/updates.md",
+      "description": "How updates are signed and rolled back",
+      "scope": [
+        "crates/daemon-stack/**",
+        "crates/daemon-selfupdate/**",
+        "crates/release-tool/**",
+        ".github/workflows/**"
+      ]
+    },
+    {
+      "path": "docs/wings-parity.md",
+      "description": "What the daemon does compared with Wings",
+      "scope": [
+        "crates/daemon-games/src/**"
+      ]
+    }
+  ]
+}

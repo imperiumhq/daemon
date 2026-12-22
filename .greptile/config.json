@@ -1,0 +1,117 @@
+{
+  "strictness": 2,
+  "commentTypes": [
+    "logic",
+    "syntax"
+  ],
+  "autoReview": [
+    "open",
+    "push"
+  ],
+  "excludeAuthors": [
+    "dependabot[bot]"
+  ],
+  "ignorePatterns": "target/**\n**/*.lock\ntests/fixtures/**\nTHIRD_PARTY_NOTICES",
+  "fixWithAI": false,
+  "instructions": "imperiumd is a Rust daemon that runs as root on machines hosting game servers for people who do not trust each other. Everything inside a server's folder, everything a game server prints and every file a customer uploads is hostile input. Put security, lost data and servers that stop unexpectedly before everything else. Read the whole path a change belongs to, including the other callers, not only the changed lines. Say so when you are not sure.",
+  "context": {
+    "repos": [
+      "imperiumhq/api",
+      "imperiumhq/panel"
+    ]
+  },
+  "rules": [
+    {
+      "id": "server-files-one-door",
+      "rule": "Files in a server's folder are only opened, created, renamed, copied, unpacked or deleted through within.rs. Flag any std::fs or tokio::fs call on such a path, any path that is checked first and then used again by name, and any code that follows a link out of the folder. Links, a folder swapped halfway, hard links, pipes and device files all have to be safe.",
+      "severity": "high",
+      "scope": [
+        "crates/daemon-games/src/**"
+      ]
+    },
+    {
+      "id": "file-tests",
+      "rule": "New work on server files has tests for links, a folder that is swapped during the operation, and names that already exist.",
+      "severity": "high",
+      "scope": [
+        "crates/daemon-games/src/**"
+      ]
+    },
+    {
+      "id": "delete-last",
+      "rule": "Nothing is deleted before its replacement or backup is confirmed: moves, restores, reinstalls, wipes, trash and disk limits. Cutting the power at any line must leave either the old or the new state, not neither.",
+      "severity": "high"
+    },
+    {
+      "id": "no-shell",
+      "rule": "Commands are run with an argument list and never through a shell. Values from the panel, a template or a file are never put into a command, path or container option without a check.",
+      "severity": "high"
+    },
+    {
+      "id": "containers",
+      "rule": "Game containers get no extra capabilities, no Docker socket, no host network or host folders except mounts an admin allowed. Flag anything that widens this.",
+      "severity": "high",
+      "scope": [
+        "crates/daemon-games/src/{runtime,limits,installer,network,owner}.rs"
+      ]
+    },
+    {
+      "id": "panel-traffic",
+      "rule": "Every request to or from the panel or another node is authenticated and bound to its purpose. Comparisons of secrets take constant time. There is no way back to an unencrypted connection once a node uses an encrypted one, and nothing falls back to an older yes when the panel does not answer.",
+      "severity": "high"
+    },
+    {
+      "id": "limits",
+      "rule": "Everything that reads from the network, a file or a game has a size limit and a timeout, so one server or one stuck peer can not stop the others. No unbounded queues, buffers or recursion.",
+      "severity": "high"
+    },
+    {
+      "id": "no-panics",
+      "rule": "No unwrap, expect, indexing or arithmetic that can panic on outside input. A bad server must never take the daemon down.",
+      "severity": "medium",
+      "scope": [
+        "crates/**/src/**"
+      ]
+    },
+    {
+      "id": "old-versions",
+      "rule": "An older panel must keep working with this daemon and the other way round. New fields are optional, and new behaviour is announced in the feature list only when it really works on that machine. Say what happens to servers that already run when the daemon is updated.",
+      "severity": "medium"
+    },
+    {
+      "id": "blocking",
+      "rule": "No blocking file, process or network calls on the async runtime outside spawn_blocking, and no lock held across an await.",
+      "severity": "medium"
+    },
+    {
+      "id": "no-secrets",
+      "rule": "Keys, tokens, passwords, one-time links and full request bodies never reach logs, error messages, audit entries, process arguments, API answers or tests. Secrets are sealed at rest and are never sent back once saved.",
+      "severity": "high"
+    },
+    {
+      "id": "honest-results",
+      "rule": "Never report success before the thing is confirmed. A failure is shown with its real reason, unknown is shown as unknown and never as 0, and nothing is skipped silently.",
+      "severity": "high"
+    },
+    {
+      "id": "real-tests",
+      "rule": "A fix comes with a test that fails without it. Flag tests that were loosened to pass, or that depend on timing, order, the time of day or luck.",
+      "severity": "medium"
+    },
+    {
+      "id": "no-comments",
+      "rule": "Code has no comments. Names and small functions explain it. The only exceptions are existing header comments, workflow files and generated config files that customers edit.",
+      "severity": "low",
+      "scope": [
+        "**/*.rs",
+        "**/*.ts",
+        "**/*.vue"
+      ]
+    },
+    {
+      "id": "plain-copy",
+      "rule": "Text that people read is short, plain and calm, uses plain hyphens and never an em dash, and never calls Imperium a Minecraft panel, because it is for every game.",
+      "severity": "low"
+    }
+  ]
+}
