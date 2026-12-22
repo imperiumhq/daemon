@@ -2,17 +2,21 @@ mod ask;
 pub mod sessions;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::StatusCode as HttpCode;
 use axum::routing::post;
 use axum::{Json, Router};
+use daemon_core::safefs::Dir;
 use nix::fcntl::OFlag;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Session};
@@ -22,6 +26,8 @@ use russh_sftp::protocol::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -30,6 +36,7 @@ use self::sessions::{Entrance, Guest, Revoked, Rights, Seat, Sessions, Ticket};
 use crate::api::{Api, Reply, Shared};
 use crate::files::VolumeFiles;
 use crate::report::{Event, Reporter};
+use crate::sftp_limit::{Held, Limiter};
 use crate::sftp_users::{User, Users};
 use crate::store::Store;
 use crate::within::{self, Last, Spot};
@@ -38,7 +45,9 @@ const SWEEP: Duration = Duration::from_secs(1);
 const LOOK_AT_FILES_EVERY: u32 = 5;
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+const ACCEPT_AGAIN: Duration = Duration::from_millis(500);
 const NAMES_AT_ONCE: usize = 200;
+const MOST_LISTINGS: usize = 16;
 
 pub fn host_key(path: &Path) -> crate::Result<PrivateKey> {
     match std::fs::read_to_string(path) {
@@ -139,21 +148,12 @@ impl Server {
         let mut server = self;
         let mut told = false;
         loop {
-            match tokio::net::TcpListener::bind(listen).await {
+            match TcpListener::bind(listen).await {
                 Ok(listener) => {
                     info!(%listen, "sftp listening");
                     told = false;
                     server.desk.listening.store(true, Ordering::Relaxed);
-                    let ended = russh::server::Server::run_on_socket(
-                        &mut server,
-                        Arc::clone(&config),
-                        &listener,
-                    )
-                    .await;
-                    server.desk.listening.store(false, Ordering::Relaxed);
-                    if let Err(e) = ended {
-                        warn!(error = %e, "sftp stopped taking connections, starting it again");
-                    }
+                    server.welcome(&listener, &config).await;
                 }
                 Err(e) if !told => {
                     told = true;
@@ -162,6 +162,41 @@ impl Server {
                 Err(_) => {}
             }
             tokio::time::sleep(LISTEN_AGAIN).await;
+        }
+    }
+
+    async fn welcome(&mut self, listener: &TcpListener, config: &Arc<russh::server::Config>) {
+        let mut told = false;
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer)) => {
+                    told = false;
+                    let connection = russh::server::Server::new_client(self, Some(peer));
+                    let _ = stream.set_nodelay(true);
+                    let caller = Caller {
+                        stream,
+                        too_long: Some(Box::pin(connection.link.too_long())),
+                    };
+                    let config = Arc::clone(config);
+                    tokio::spawn(async move {
+                        match russh::server::run_stream(config, caller, connection).await {
+                            Ok(session) => {
+                                if let Err(e) = session.await {
+                                    debug!(%peer, error = %e, "an sftp connection ended");
+                                }
+                            }
+                            Err(e) => debug!(%peer, error = %e, "no sftp connection was made"),
+                        }
+                    });
+                }
+                Err(e) => {
+                    if !told {
+                        told = true;
+                        warn!(error = %e, "sftp can't take a connection right now");
+                    }
+                    tokio::time::sleep(ACCEPT_AGAIN).await;
+                }
+            }
         }
     }
 
@@ -227,12 +262,63 @@ async fn revoke(State(api): Shared, Json(body): Json<RevokeBody>) -> Reply<HttpC
     Ok(HttpCode::NO_CONTENT)
 }
 
+struct Caller {
+    stream: TcpStream,
+    too_long: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Caller {
+    fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        let over = match &mut self.too_long {
+            Some(too_long) => too_long.as_mut().poll(cx).is_ready(),
+            None => true,
+        };
+        if over {
+            self.too_long = None;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for Caller {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        me.check(cx)?;
+        Pin::new(&mut me.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Caller {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        me.check(cx)?;
+        Pin::new(&mut me.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 impl russh::server::Server for Server {
     type Handler = Connection;
 
     fn new_client(&mut self, peer: Option<SocketAddr>) -> Connection {
         Connection {
-            link: self.limiter.connect(),
+            link: self.limiter.connect(peer.map(|p| p.ip())),
             server: self.clone(),
             session: None,
             peer,
@@ -244,7 +330,7 @@ impl russh::server::Server for Server {
 
 pub struct Connection {
     server: Server,
-    link: Option<crate::sftp_limit::Link>,
+    link: crate::sftp_limit::Link,
     session: Option<crate::sftp_limit::Session>,
     peer: Option<SocketAddr>,
     seat: Option<Seat>,
@@ -269,7 +355,7 @@ impl Connection {
     }
 
     fn refused(&self) -> bool {
-        self.link.is_none() || self.server.limiter.blocked(self.ip())
+        self.link.sent_away() || self.server.limiter.blocked(self.ip())
     }
 
     fn wrong(&self) -> Auth {
@@ -348,6 +434,7 @@ impl Connection {
                 },
             )
             .ok();
+        self.link.signed_in();
         self.session = Some(session);
         self.seat = Some(seat);
         Auth::Accept
@@ -494,6 +581,7 @@ impl russh::server::Handler for Connection {
         let sftp = Sftp {
             files,
             guest,
+            limiter: Arc::clone(&self.server.limiter),
             handles: HashMap::new(),
             next: 0,
             notes: Some(Notes {
@@ -508,7 +596,44 @@ impl russh::server::Handler for Connection {
 
 enum Open {
     File(std::fs::File),
-    Dir(std::vec::IntoIter<File>),
+    Dir(Listing),
+}
+
+struct Listing {
+    dir: Dir,
+    itself: bool,
+    names: std::vec::IntoIter<OsString>,
+}
+
+impl Listing {
+    fn read(dir: Dir) -> std::io::Result<Self> {
+        Ok(Listing {
+            names: dir.names()?.into_iter(),
+            itself: true,
+            dir,
+        })
+    }
+
+    fn more(&mut self) -> std::io::Result<Vec<File>> {
+        let mut out = Vec::new();
+        if std::mem::take(&mut self.itself)
+            && let Ok(meta) = within::about(&self.dir)
+        {
+            out.push(File::new(".", attrs(&meta)));
+        }
+        while out.len() < NAMES_AT_ONCE
+            && let Some(name) = self.names.next()
+        {
+            let spot = Spot {
+                dir: self.dir.try_clone()?,
+                name,
+            };
+            if let Ok(meta) = spot.about() {
+                out.push(File::new(spot.name.to_string_lossy(), attrs(&meta)));
+            }
+        }
+        Ok(out)
+    }
 }
 
 struct Notes {
@@ -519,7 +644,8 @@ struct Notes {
 pub struct Sftp {
     files: VolumeFiles,
     guest: Arc<Guest>,
-    handles: HashMap<String, Open>,
+    limiter: Arc<Limiter>,
+    handles: HashMap<String, (Open, Held)>,
     next: u64,
     notes: Option<Notes>,
 }
@@ -585,6 +711,7 @@ impl Sftp {
         Sftp {
             files: VolumeFiles::new(root),
             guest: Guest::alone(server, rights),
+            limiter: Limiter::new(Default::default()),
             handles: HashMap::new(),
             next: 0,
             notes: None,
@@ -660,6 +787,9 @@ impl Sftp {
     }
 
     fn find(&self, path: &str, last: Last) -> Result<PathBuf, StatusCode> {
+        if path.len() > within::LONGEST_PATH {
+            return Err(StatusCode::Failure);
+        }
         let path = self
             .files
             .path(&clean(path))
@@ -700,29 +830,24 @@ impl Sftp {
         }
     }
 
-    fn handle(&mut self, open: Open) -> String {
+    fn hold(&self) -> Result<Held, StatusCode> {
+        self.limiter
+            .hold(self.guest.id, self.guest.entrance.server)
+            .ok_or(StatusCode::Failure)
+    }
+
+    fn handle(&mut self, open: Open, held: Held) -> String {
         self.next += 1;
         let id = format!("{}-{}", self.guest.entrance.server.simple(), self.next);
-        self.handles.insert(id.clone(), open);
+        self.handles.insert(id.clone(), (open, held));
         id
     }
 
-    fn listing(&self, dir: &Path) -> Result<Vec<File>, StatusCode> {
-        let mut out = vec![];
-        let dir = self.files.folder(dir).map_err(|e| io_code(&e))?;
-        if let Ok(meta) = within::about(&dir) {
-            out.push(File::new(".", attrs(&meta)));
+    fn file(&self, handle: &str) -> Result<&std::fs::File, StatusCode> {
+        match self.handles.get(handle) {
+            Some((Open::File(file), _)) => Ok(file),
+            _ => Err(StatusCode::Failure),
         }
-        for name in dir.names().map_err(|e| io_code(&e))? {
-            let spot = Spot {
-                dir: dir.try_clone().map_err(|e| io_code(&e))?,
-                name,
-            };
-            if let Ok(meta) = spot.about() {
-                out.push(File::new(spot.name.to_string_lossy(), attrs(&meta)));
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -757,6 +882,7 @@ impl russh_sftp::server::Handler for Sftp {
         if !writing || flags.contains(OpenFlags::READ) {
             self.readable()?;
         }
+        let held = self.hold()?;
         let (path, spot) = self.spot(&filename, Last::Follow)?;
         let mut how = match (
             flags.contains(OpenFlags::READ) || !writing,
@@ -786,7 +912,7 @@ impl russh_sftp::server::Handler for Sftp {
             self.files.hand_over(&path);
             self.note("sftp.write", self.files.inside(&path), json!({}));
         }
-        let handle = self.handle(Open::File(file));
+        let handle = self.handle(Open::File(file), held);
         Ok(Handle { id, handle })
     }
 
@@ -803,9 +929,7 @@ impl russh_sftp::server::Handler for Sftp {
         len: u32,
     ) -> Result<Data, Self::Error> {
         self.readable()?;
-        let Some(Open::File(file)) = self.handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
+        let file = self.file(&handle)?;
         let mut buf = vec![0u8; len.min(256 * 1024) as usize];
         let n = file.read_at(&mut buf, offset).map_err(|e| io_code(&e))?;
         if n == 0 {
@@ -823,9 +947,7 @@ impl russh_sftp::server::Handler for Sftp {
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         self.writable()?;
-        let Some(Open::File(file)) = self.handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
+        let file = self.file(&handle)?;
         let size = file.metadata().map_err(|e| io_code(&e))?.len();
         let end = offset.saturating_add(data.len() as u64);
         self.files
@@ -849,9 +971,7 @@ impl russh_sftp::server::Handler for Sftp {
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
         self.visible()?;
-        let Some(Open::File(file)) = self.handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
+        let file = self.file(&handle)?;
         let meta = file.metadata().map_err(|e| io_code(&e))?;
         Ok(Attrs {
             id,
@@ -894,9 +1014,7 @@ impl russh_sftp::server::Handler for Sftp {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.writable()?;
-        let Some(Open::File(file)) = self.handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
+        let file = self.file(&handle)?;
         if let Some(mode) = attrs.permissions {
             file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
                 .map_err(|e| io_code(&e))?;
@@ -910,17 +1028,30 @@ impl russh_sftp::server::Handler for Sftp {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.readable()?;
         let real = self.find(&path, Last::Follow)?;
-        let listing = self.listing(&real).map_err(|_| StatusCode::NoSuchFile)?;
-        let handle = self.handle(Open::Dir(listing.into_iter()));
+        let listings = self.handles.values();
+        if listings
+            .filter(|(open, _)| matches!(open, Open::Dir(_)))
+            .count()
+            >= MOST_LISTINGS
+        {
+            return Err(StatusCode::Failure);
+        }
+        let held = self.hold()?;
+        let dir = self.files.folder(&real).map_err(|e| io_code(&e))?;
+        let listing = tokio::task::spawn_blocking(move || Listing::read(dir))
+            .await
+            .map_err(|_| StatusCode::Failure)?
+            .map_err(|e| io_code(&e))?;
+        let handle = self.handle(Open::Dir(listing), held);
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         self.readable()?;
-        let Some(Open::Dir(listing)) = self.handles.get_mut(&handle) else {
+        let Some((Open::Dir(listing), _)) = self.handles.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };
-        let files: Vec<File> = listing.take(NAMES_AT_ONCE).collect();
+        let files = listing.more().map_err(|e| io_code(&e))?;
         match files.is_empty() {
             true => Err(StatusCode::Eof),
             false => Ok(Name { id, files }),
@@ -967,6 +1098,9 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        if path.len() > within::LONGEST_PATH {
+            return Err(StatusCode::Failure);
+        }
         Ok(Name {
             id,
             files: vec![File::dummy(clean(&path))],
@@ -1202,6 +1336,7 @@ mod tests {
         let mut sftp = Sftp {
             files,
             guest,
+            limiter: Arc::clone(&lab.server.limiter),
             handles: HashMap::new(),
             next: 0,
             notes: None,
@@ -1284,6 +1419,139 @@ mod tests {
         let second = sftp.readdir(3, handle.clone()).await.unwrap();
         assert_eq!(second.files.len(), 6);
         assert_eq!(sftp.readdir(4, handle).await.unwrap_err(), StatusCode::Eof);
+    }
+
+    #[tokio::test]
+    async fn open_files_and_listings_are_limited_and_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a"), b"hello").unwrap();
+        let most = crate::sftp_limit::Limits::default().handles_per_session;
+        let mut sftp = Sftp::new(root.clone(), Rights::ALL, Uuid::new_v4());
+        let new = OpenFlags::WRITE | OpenFlags::CREATE;
+        let plain = FileAttributes::default;
+        let mut last = String::new();
+        for n in 0..5000 {
+            let opened = sftp.open(1, "/a".into(), OpenFlags::READ, plain()).await;
+            match n < most {
+                true => last = opened.unwrap().handle,
+                false => assert_eq!(opened.unwrap_err(), StatusCode::Failure),
+            }
+        }
+        let refused = sftp.open(1, "/new".into(), new, plain()).await;
+        assert_eq!(refused.unwrap_err(), StatusCode::Failure);
+        assert!(!root.join("new").exists());
+        assert_eq!(sftp.handles.len(), most);
+        assert_eq!(
+            sftp.read(1, last.clone(), 0, 5).await.unwrap().data,
+            b"hello"
+        );
+        sftp.close(1, last).await.unwrap();
+        assert!(
+            sftp.open(1, "/a".into(), OpenFlags::READ, plain())
+                .await
+                .is_ok()
+        );
+
+        let mut lists = Sftp::new(root, Rights::ALL, Uuid::new_v4());
+        for _ in 0..MOST_LISTINGS {
+            lists.opendir(1, "/".into()).await.unwrap();
+        }
+        assert!(lists.opendir(1, "/".into()).await.is_err());
+        assert!(
+            lists
+                .open(1, "/a".into(), OpenFlags::READ, plain())
+                .await
+                .is_ok()
+        );
+        assert!(lists.opendir(1, "/none".into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn very_long_paths_are_refused_with_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut sftp = Sftp::new(root, Rights::ALL, Uuid::new_v4());
+        for path in ["a/".repeat(100_000), "a/".repeat(2048), "n".repeat(300)] {
+            let plain = FileAttributes::default;
+            assert!(sftp.stat(1, path.clone()).await.is_err());
+            assert!(sftp.mkdir(1, path.clone(), plain()).await.is_err());
+            assert!(sftp.opendir(1, path.clone()).await.is_err());
+        }
+        let far = "a/".repeat(100_000);
+        assert!(sftp.symlink(1, "/x".into(), far).await.is_err());
+        assert!(sftp.realpath(1, "a/".repeat(100_000)).await.is_err());
+        assert!(sftp.stat(1, "/".into()).await.is_ok());
+    }
+
+    struct Anyone;
+
+    impl russh::client::Handler for Anyone {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn connections_that_never_sign_in_make_room_and_the_others_stay() {
+        use tokio::io::AsyncReadExt;
+
+        let mut lab = Paired::new().await;
+        let game = game(&lab.store, false);
+        lab.lets_in(game, true);
+        lab.server.limiter = Limiter::new(crate::sftp_limit::Limits {
+            waiting_each: 1,
+            patience: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let key = host_key(&lab.dir.path().join("host_key")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = lab.server.clone();
+        let config = Arc::new(config(key));
+        tokio::spawn(async move { server.welcome(&listener, &config).await });
+
+        let ours = Arc::new(russh::client::Config::default());
+        let mut inside = russh::client::connect(ours, address, Anyone).await.unwrap();
+        let signed_in = inside.authenticate_password("lucky.a1b2", "secret").await;
+        assert!(signed_in.unwrap().success());
+        let mut first = TcpStream::connect(address).await.unwrap();
+        let mut hello = [0; 8];
+        first.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"SSH-2.0-");
+        let mut second = TcpStream::connect(address).await.unwrap();
+        second.read_exact(&mut hello).await.unwrap();
+        let mut rest = Vec::new();
+        let _ = first.read_to_end(&mut rest).await;
+        assert!(inside.channel_open_session().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_a_login_is_closed_after_a_while() {
+        use tokio::io::AsyncReadExt;
+
+        let mut lab = Paired::new().await;
+        lab.server.limiter = Limiter::new(crate::sftp_limit::Limits {
+            patience: Duration::from_millis(20),
+            ..Default::default()
+        });
+        let key = host_key(&lab.dir.path().join("host_key")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = lab.server.clone();
+        let config = Arc::new(config(key));
+        tokio::spawn(async move { server.welcome(&listener, &config).await });
+        for says in [&b""[..], b"SSH-2.0-idle\r\n"] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, says).await;
+            let mut all = Vec::new();
+            let _ = stream.read_to_end(&mut all).await;
+        }
     }
 
     #[test]
