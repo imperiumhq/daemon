@@ -269,7 +269,7 @@ async fn authorise(
                     && path == format!("/api/servers/{}/ws", claims.server) =>
             {
                 request.extensions_mut().insert(claims);
-                next.run(request).await
+                known(next.run(request).await)
             }
             _ => (
                 StatusCode::UNAUTHORIZED,
@@ -286,7 +286,12 @@ async fn authorise(
         )
             .into_response();
     }
-    next.run(request).await
+    known(next.run(request).await)
+}
+
+fn known(mut response: Response) -> Response {
+    response.extensions_mut().insert(crate::secure::Known);
+    response
 }
 
 fn same(a: &[u8], b: &[u8]) -> bool {

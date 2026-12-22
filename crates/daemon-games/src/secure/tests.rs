@@ -3,7 +3,11 @@ use std::path::Path;
 
 use axum::Extension;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
 use super::door::Door;
+use super::queue::{Limits, Queue};
 use super::*;
 
 const OLD: &str = "the-key-from-the-pairing-0123456789";
@@ -39,6 +43,10 @@ fn channel(dir: &Path, conf: Option<&str>) -> Channel {
 
 impl Lab {
     async fn start(conf: &str, seen_as: Option<Peer>) -> Self {
+        Lab::with(conf, seen_as, Queue::default()).await
+    }
+
+    async fn with(conf: &str, seen_as: Option<Peer>, queue: Queue) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let channel = channel(dir.path(), Some(conf));
         let own = Identity::open(dir.path()).unwrap();
@@ -52,7 +60,7 @@ impl Lab {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let door = Door::new(listener, tls).unwrap();
+        let door = Door::with(listener, tls, queue).unwrap();
         let app = router.into_make_service_with_connect_info::<Peer>();
         tokio::spawn(async move { axum::serve(door, app).await });
         Lab {
@@ -242,4 +250,100 @@ async fn a_new_key_is_not_taken_over_http_or_with_the_wrong_key() {
     let (status, _) = near.give("https", OLD, json!({"key": "short"})).await;
     assert_eq!(status, 400);
     assert_eq!(near.channel.key(), OLD);
+}
+
+const LONG: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+async fn rest(mut line: TcpStream) -> String {
+    let mut got = Vec::new();
+    let _ = line.read_to_end(&mut got).await;
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+async fn until(what: impl Fn() -> bool) {
+    while !what() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn idle_and_half_said_connections_never_keep_the_panel_out() {
+    let queue = Queue::new(Limits {
+        each: 4,
+        all: 4,
+        patience: LONG,
+    });
+    let lab = Lab::with(CONF, None, queue.clone()).await;
+    let mut lines = Vec::new();
+    for said in [
+        "",
+        "G",
+        "GET /api/servers HTTP/1.1\r\nhost: a\r\n",
+        "\r\n\r\n",
+    ] {
+        for _ in 0..3 {
+            let mut line = TcpStream::connect(lab.address).await.unwrap();
+            line.write_all(said.as_bytes()).await.unwrap();
+            lines.push(line);
+        }
+    }
+    until(|| queue.waiting() == 4).await;
+    assert_eq!(lab.tls("/api/servers", OLD).await.unwrap(), 200);
+    assert_eq!(lab.plain("/api/servers", OLD).await, 200);
+    let oldest = lines.remove(0);
+    assert_eq!(rest(oldest).await, "");
+}
+
+#[tokio::test]
+async fn a_head_that_never_ends_is_cut_off() {
+    let queue = Queue::new(Limits {
+        patience: std::time::Duration::from_millis(50),
+        ..Limits::default()
+    });
+    let lab = Lab::with(CONF, None, queue.clone()).await;
+    for said in ["", "G", "GET / HTTP/1.1\r\nhost: a\r\n", "\u{16}\u{3}"] {
+        let mut line = TcpStream::connect(lab.address).await.unwrap();
+        line.write_all(said.as_bytes()).await.unwrap();
+        assert!(!rest(line).await.contains("200 OK"));
+    }
+    until(|| queue.waiting() == 0).await;
+}
+
+#[tokio::test]
+async fn a_call_under_way_no_longer_waits_and_strangers_are_not_kept() {
+    let queue = Queue::new(Limits {
+        each: 1,
+        all: 1,
+        patience: LONG,
+    });
+    let lab = Lab::with(CONF, None, queue.clone()).await;
+    let ask = |path: &str, key: &str| {
+        format!("GET {path} HTTP/1.1\r\nhost: a\r\nauthorization: Bearer {key}\r\n\r\n")
+    };
+    let mut panel = TcpStream::connect(lab.address).await.unwrap();
+    let mut buf = [0u8; 4096];
+    for _ in 0..2 {
+        panel
+            .write_all(ask("/api/servers", OLD).as_bytes())
+            .await
+            .unwrap();
+        let n = panel.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(queue.waiting(), 0);
+        let stranger = TcpStream::connect(lab.address).await.unwrap();
+        until(|| queue.waiting() == 1).await;
+        drop(stranger);
+        until(|| queue.waiting() == 0).await;
+    }
+    let identity = format!("{IDENTITY}?nonce={}", "ab".repeat(32));
+    for (path, key) in [
+        ("/api/servers", "wrong"),
+        (identity.as_str(), ""),
+        ("/no", ""),
+    ] {
+        let mut line = TcpStream::connect(lab.address).await.unwrap();
+        line.write_all(ask(path, key).as_bytes()).await.unwrap();
+        let said = rest(line).await.to_ascii_lowercase();
+        assert!(said.contains("connection: close"), "{path}: {said}");
+    }
 }

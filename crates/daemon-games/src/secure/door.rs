@@ -10,15 +10,15 @@ use axum::serve::{IncomingStream, Listener};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::warn;
 
+use super::queue::{Queue, Seat};
+
 const HANDSHAKE: u8 = 0x16;
-const PATIENCE: Duration = Duration::from_secs(15);
-const MOST_WAITING: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
@@ -32,9 +32,34 @@ impl Peer {
     }
 }
 
-pub enum Line {
+enum Wire {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+#[derive(Default)]
+struct Head {
+    text: bool,
+    line: bool,
+}
+
+impl Head {
+    fn ends_in(&mut self, bytes: &[u8]) -> bool {
+        for byte in bytes {
+            match byte {
+                b'\n' if self.text && !self.line => return true,
+                b'\n' => self.line = false,
+                b'\r' => {}
+                _ => (self.text, self.line) = (true, true),
+            }
+        }
+        false
+    }
+}
+
+pub struct Line {
+    wire: Wire,
+    waiting: Option<(Seat, Head)>,
 }
 
 impl AsyncRead for Line {
@@ -43,10 +68,23 @@ impl AsyncRead for Line {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Line::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Line::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        let me = self.get_mut();
+        if let Some((seat, _)) = &mut me.waiting
+            && seat.poll_over(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
+        let before = buf.filled().len();
+        let read = match &mut me.wire {
+            Wire::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Wire::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        };
+        if let Some((_, head)) = &mut me.waiting
+            && head.ends_in(&buf.filled()[before..])
+        {
+            me.waiting = None;
+        }
+        read
     }
 }
 
@@ -56,23 +94,23 @@ impl AsyncWrite for Line {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Line::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Line::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+        match &mut self.get_mut().wire {
+            Wire::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Wire::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Line::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Line::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        match &mut self.get_mut().wire {
+            Wire::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Wire::Tls(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Line::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Line::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        match &mut self.get_mut().wire {
+            Wire::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Wire::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 
@@ -81,16 +119,16 @@ impl AsyncWrite for Line {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Line::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            Line::Tls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        match &mut self.get_mut().wire {
+            Wire::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Wire::Tls(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
         }
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self {
-            Line::Plain(stream) => stream.is_write_vectored(),
-            Line::Tls(stream) => stream.is_write_vectored(),
+        match &self.wire {
+            Wire::Plain(stream) => stream.is_write_vectored(),
+            Wire::Tls(stream) => stream.is_write_vectored(),
         }
     }
 }
@@ -111,7 +149,7 @@ async fn greet(
     stream: TcpStream,
     address: SocketAddr,
     acceptor: Option<TlsAcceptor>,
-) -> Option<(Line, Peer)> {
+) -> Option<(Wire, Peer)> {
     let mut first = [0u8; 1];
     if stream.peek(&mut first).await.ok()? == 0 {
         return None;
@@ -120,9 +158,9 @@ async fn greet(
     match acceptor.filter(|_| first[0] == HANDSHAKE) {
         Some(acceptor) => {
             let stream = acceptor.accept(stream).await.ok()?;
-            Some((Line::Tls(Box::new(stream)), peer(true)))
+            Some((Wire::Tls(Box::new(stream)), peer(true)))
         }
-        None => Some((Line::Plain(stream), peer(false))),
+        None => Some((Wire::Plain(stream), peer(false))),
     }
 }
 
@@ -130,8 +168,8 @@ async fn run(
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
     guests: mpsc::Sender<(Line, Peer)>,
+    queue: Queue,
 ) {
-    let seats = Arc::new(Semaphore::new(MOST_WAITING));
     loop {
         let (stream, address) = match listener.accept().await {
             Ok(found) => found,
@@ -147,25 +185,34 @@ async fn run(
                 continue;
             }
         };
-        let Ok(seat) = Arc::clone(&seats).try_acquire_owned() else {
-            continue;
-        };
+        let mut seat = queue.sit(address.ip());
         let (acceptor, guests) = (acceptor.clone(), guests.clone());
         tokio::spawn(async move {
-            let greeted = tokio::time::timeout(PATIENCE, greet(stream, address, acceptor)).await;
-            if let Ok(Some(guest)) = greeted {
-                let _ = guests.send(guest).await;
+            let greeted = tokio::select! {
+                () = seat.over() => return,
+                greeted = greet(stream, address, acceptor) => greeted,
+            };
+            if let Some((wire, peer)) = greeted {
+                let waiting = Some((seat, Head::default()));
+                let _ = guests.send((Line { wire, waiting }, peer)).await;
             }
-            drop(seat);
         });
     }
 }
 
 impl Door {
     pub fn new(listener: TcpListener, tls: Option<Arc<ServerConfig>>) -> io::Result<Self> {
+        Door::with(listener, tls, Queue::default())
+    }
+
+    pub(super) fn with(
+        listener: TcpListener,
+        tls: Option<Arc<ServerConfig>>,
+        queue: Queue,
+    ) -> io::Result<Self> {
         let here = listener.local_addr()?;
         let (send, guests) = mpsc::channel(64);
-        let work = tokio::spawn(run(listener, tls.map(TlsAcceptor::from), send));
+        let work = tokio::spawn(run(listener, tls.map(TlsAcceptor::from), send, queue));
         Ok(Door { here, guests, work })
     }
 }
@@ -198,6 +245,21 @@ impl Connected<IncomingStream<'_, Door>> for Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_ends_at_the_first_empty_line_after_some_text() {
+        let ends = |parts: &[&str]| {
+            let mut head = Head::default();
+            parts.iter().any(|part| head.ends_in(part.as_bytes()))
+        };
+        assert!(ends(&["GET / HTTP/1.1\r\nHost: a\r\n\r\n"]));
+        assert!(ends(&["GET / HTTP/1.1\nHost: a\n\n"]));
+        assert!(ends(&["GET / HTTP/1.1\r", "\n", "\r", "\nrest"]));
+        assert!(ends(&["\r\nGET / HTTP/1.1\r\n\r\n"]));
+        for open in ["", "\r\n\r\n\n\n", "G", "GET / HTTP/1.1\r\nHost: a\r\n"] {
+            assert!(!ends(&[open]), "{open:?}");
+        }
+    }
 
     #[test]
     fn only_tls_and_this_machine_are_private() {

@@ -2,6 +2,7 @@ pub mod cert;
 pub mod door;
 pub mod pair;
 pub mod pin;
+mod queue;
 pub mod sign;
 
 use std::path::PathBuf;
@@ -9,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::{Extensions, StatusCode};
+use axum::http::header::CONNECTION;
+use axum::http::{Extensions, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -203,16 +205,25 @@ fn private(extensions: &Extensions) -> bool {
         .is_some_and(|ConnectInfo(peer)| peer.private())
 }
 
+#[derive(Clone)]
+pub struct Known;
+
 pub async fn guard(State(api): Shared, request: Request, next: Next) -> Response {
     let open = matches!(request.uri().path(), IDENTITY | FROM_WINGS);
-    if open || !api.token.only() || private(request.extensions()) {
-        return next.run(request).await;
+    let mut response = match open || !api.token.only() || private(request.extensions()) {
+        true => next.run(request).await,
+        false => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "this node only answers over an encrypted connection"})),
+        )
+            .into_response(),
+    };
+    if response.extensions().get::<Known>().is_none() {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
     }
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({"error": "this node only answers over an encrypted connection"})),
-    )
-        .into_response()
+    response
 }
 
 #[derive(Deserialize)]
