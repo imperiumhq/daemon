@@ -233,10 +233,10 @@ mod tests {
     }
 
     #[test]
-    fn malformed_yaml_falls_back_to_replacements_only() {
-        assert_eq!(
-            run("key: [unclosed\n", vec![rep("a", json!(1), None, true)]),
-            json!({"a": 1})
-        );
+    fn malformed_yaml_is_not_replaced() {
+        let change = || vec![rep("a", json!("b"), None, true)];
+        for content in ["key: [unclosed\n", "a: [1, 2\nb: 3", "a: \"no end"] {
+            assert!(try_run(content, change()).is_err(), "{content}");
+        }
     }
 }
