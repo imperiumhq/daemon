@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::api::{self, Api};
 use crate::backup::Backups;
@@ -44,6 +44,11 @@ pub async fn serve(
         return Err(Error::Invalid(
             "the API token must be at least 16 characters".into(),
         ));
+    }
+    if options.token.len() < 32 {
+        warn!(
+            "the API token is shorter than 32 characters, so it could be guessed. Set a longer random one"
+        );
     }
     let runtime = Runtime::with(&options.socket, options.node.clone());
     let store = Store::open(&options.data_dir)?;
