@@ -23,6 +23,12 @@ use std::path::{Component, Path, PathBuf};
 /// The most links followed while finding a path inside a root.
 const MAX_LINKS: usize = 40;
 
+/// How often a folder is emptied again when files keep appearing in it.
+const MAX_PASSES: u32 = 100;
+
+/// The most folders held open below one that can't be moved up.
+const MAX_HELD: usize = 256;
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -130,6 +136,111 @@ impl From<Dir> for OwnedFd {
 impl AsFd for Dir {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+/// The names in a folder, read as they are asked for.
+struct Listing {
+    stream: *mut libc::DIR,
+}
+
+impl Listing {
+    fn new(dir: &Dir) -> io::Result<Self> {
+        let raw = dir.fd.try_clone()?.into_raw_fd();
+        // SAFETY: fdopendir takes over `raw`, and closedir in `drop` closes
+        // it. The copy shares its position with every other one, so it
+        // starts over.
+        unsafe {
+            let stream = libc::fdopendir(raw);
+            if stream.is_null() {
+                let error = io::Error::last_os_error();
+                libc::close(raw);
+                return Err(error);
+            }
+            libc::rewinddir(stream);
+            Ok(Self { stream })
+        }
+    }
+
+    fn next(&mut self) -> io::Result<Option<OsString>> {
+        loop {
+            // SAFETY: the stream is open until `drop`, and the entry is read
+            // before the next readdir call replaces it.
+            let name = unsafe {
+                clear_errno();
+                let entry = libc::readdir(self.stream);
+                if entry.is_null() {
+                    let error = io::Error::last_os_error();
+                    return match error.raw_os_error() {
+                        None | Some(0) => Ok(None),
+                        Some(_) => Err(error),
+                    };
+                }
+                CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes().to_vec()
+            };
+            if name != b"." && name != b".." {
+                return Ok(Some(OsString::from_vec(name)));
+            }
+        }
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        // SAFETY: opened by fdopendir and closed only here.
+        unsafe { libc::closedir(self.stream) };
+    }
+}
+
+fn clear_errno() {
+    // SAFETY: the address of this thread's own errno.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+/// A folder that is being emptied before it is removed.
+struct Emptying {
+    dir: Dir,
+    name: OsString,
+    names: Listing,
+    passes: u32,
+}
+
+impl Emptying {
+    /// None when it isn't a folder any more.
+    fn open(parent: &Dir, name: OsString) -> io::Result<Option<Self>> {
+        let dir = match parent.sub(&name) {
+            Ok(dir) => dir,
+            Err(e) => {
+                return match e.raw_os_error() {
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(None),
+                    _ => Err(e),
+                };
+            }
+        };
+        let names = Listing::new(&dir)?;
+        Ok(Some(Self {
+            dir,
+            name,
+            names,
+            passes: 0,
+        }))
+    }
+
+    /// Starts over, for what was put there while it was being emptied.
+    fn again(&mut self) -> io::Result<()> {
+        self.passes += 1;
+        if self.passes >= MAX_PASSES {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+        }
+        self.names = Listing::new(&self.dir)?;
+        Ok(())
     }
 }
 
@@ -333,19 +444,102 @@ impl Dir {
     }
 
     /// Removes `name` and, when it's a folder, everything in it. A link is
-    /// removed, never followed. Nothing there is fine.
+    /// removed, never followed. Nothing there is fine. Works for folders of
+    /// any depth with a few open files: folders inside folders are moved up
+    /// to the top one and emptied there.
     pub fn remove_all(&self, name: &OsStr) -> io::Result<()> {
-        match self.stat(name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-            Ok(stat) if stat.is_dir() => {
-                let inner = self.sub(name)?;
-                for child in inner.names()? {
-                    inner.remove_all(&child)?;
+        if self.clear(name)? {
+            return Ok(());
+        }
+        let Some(mut top) = Emptying::open(self, name.to_os_string())? else {
+            return Ok(());
+        };
+        let mark = format!(
+            ".imperium-gone-{}-{}-",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map_or(0, |since| since.as_nanos())
+        );
+        let mark = |n: u64| OsString::from(format!("{mark}{n}"));
+        loop {
+            while let Some(child) = top.names.next()? {
+                if top.dir.clear(&child)? {
+                    continue;
                 }
-                self.remove_dir(name)
+                let mut waiting = 0;
+                top.dir.empty(child, &mark, &mut waiting)?;
+                while waiting > 0 {
+                    let this = waiting - 1;
+                    top.dir.empty(mark(this), &mark, &mut waiting)?;
+                    if waiting == this + 1 {
+                        waiting = this;
+                    }
+                }
             }
+            if self.clear(name)? {
+                return Ok(());
+            }
+            top.again()?;
+        }
+    }
+
+    /// Removes `name` if it's a file, a link or an empty folder. False when
+    /// something is left in it.
+    fn clear(&self, name: &OsStr) -> io::Result<bool> {
+        let removed = match self.stat(name) {
+            Ok(stat) if stat.is_dir() => self.remove_dir(name),
             Ok(_) => self.remove_file(name),
+            Err(e) => Err(e),
+        };
+        match removed {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR | libc::EISDIR) => Ok(false),
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// Empties and removes the folder `name` in this one. Folders in it that
+    /// aren't empty are moved here under the next `mark`, for the caller to
+    /// empty in turn. One that can't be moved is emptied where it is.
+    fn empty(
+        &self,
+        name: OsString,
+        mark: &dyn Fn(u64) -> OsString,
+        waiting: &mut u64,
+    ) -> io::Result<()> {
+        let mut open: Vec<Emptying> = Emptying::open(self, name)?.into_iter().collect();
+        loop {
+            let held = open.len();
+            let Some(here) = open.last_mut() else {
+                return Ok(());
+            };
+            if let Some(child) = here.names.next()? {
+                if here.dir.clear(&child)? {
+                    continue;
+                }
+                match here.dir.rename(&child, self, &mark(*waiting)) {
+                    Ok(()) => *waiting += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if held >= MAX_HELD => return Err(e),
+                    Err(_) => {
+                        let next = Emptying::open(&here.dir, child)?;
+                        open.extend(next);
+                    }
+                }
+                continue;
+            }
+            let Some(mut done) = open.pop() else {
+                return Ok(());
+            };
+            let parent = open.last().map_or(self, |above| &above.dir);
+            if !parent.clear(&done.name)? {
+                done.again()?;
+                open.push(done);
+            }
         }
     }
 
@@ -482,32 +676,12 @@ impl Dir {
 
     /// The names in this folder, in no order, without `.` and `..`.
     pub fn names(&self) -> io::Result<Vec<OsString>> {
-        let raw = self.fd.try_clone()?.into_raw_fd();
-        // SAFETY: fdopendir takes over `raw`; closedir closes it. Each
-        // entry is read before the next readdir call replaces it.
-        unsafe {
-            let stream = libc::fdopendir(raw);
-            if stream.is_null() {
-                let error = io::Error::last_os_error();
-                libc::close(raw);
-                return Err(error);
-            }
-            // The copy shares its position with every other one.
-            libc::rewinddir(stream);
-            let mut names = Vec::new();
-            loop {
-                let entry = libc::readdir(stream);
-                if entry.is_null() {
-                    break;
-                }
-                let name = CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes();
-                if name != b"." && name != b".." {
-                    names.push(OsString::from_vec(name.to_vec()));
-                }
-            }
-            libc::closedir(stream);
-            Ok(names)
+        let mut listing = Listing::new(self)?;
+        let mut names = Vec::new();
+        while let Some(name) = listing.next()? {
+            names.push(name);
         }
+        Ok(names)
     }
 
     /// Writes a file in one step: the bytes go to a new file beside it,
@@ -730,6 +904,90 @@ mod tests {
         assert!(!base.join("a").exists());
         assert!(Path::new("/etc").is_dir());
         dir.remove_all(name("a")).unwrap();
+    }
+
+    fn nested(top: &Dir, levels: usize) {
+        let mut dir = top.try_clone().unwrap();
+        for level in 0..levels {
+            if level % 1000 == 0 {
+                dir.create_new(name("file"), 0o600).unwrap();
+                dir.symlink(Path::new("/etc"), name("link")).unwrap();
+                dir.make_dir(name("beside"), 0o700).unwrap();
+                let beside = dir.sub(name("beside")).unwrap();
+                beside.create_new(name("file"), 0o600).unwrap();
+            }
+            dir.make_dir(name("d"), 0o700).unwrap();
+            dir = dir.sub(name("d")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_of_any_depth_is_removed_with_a_small_stack() {
+        let (_tmp, base) = sandbox();
+        let dir = Dir::open(&base).unwrap();
+        dir.make_dir(name("top"), 0o700).unwrap();
+        nested(&dir.sub(name("top")).unwrap(), 20_000);
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || dir.remove_all(name("top")).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        assert!(Path::new("/etc").is_dir());
+    }
+
+    #[test]
+    fn a_wide_folder_with_folders_in_folders_is_removed() {
+        let (_tmp, base) = sandbox();
+        for a in 0..20 {
+            for b in 0..20 {
+                std::fs::create_dir_all(base.join(format!("top/{a}/{b}/c/d"))).unwrap();
+                std::fs::write(base.join(format!("top/{a}/{b}/c/file")), "x").unwrap();
+            }
+            std::fs::write(base.join(format!("top/{a}/file")), "x").unwrap();
+        }
+        std::fs::create_dir(base.join("kept")).unwrap();
+        std::fs::write(base.join("kept/file"), "kept").unwrap();
+        symlink(base.join("kept"), base.join("top/3/4/c/out")).unwrap();
+        symlink("../../..", base.join("top/3/4/up")).unwrap();
+        let dir = Dir::open(&base).unwrap();
+        dir.remove_all(name("top")).unwrap();
+        assert_eq!(dir.names().unwrap(), ["kept"]);
+        assert_eq!(std::fs::read(base.join("kept/file")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn folders_that_can_not_be_moved_up_are_emptied_where_they_are() {
+        let (_tmp, base) = sandbox();
+        let dir = Dir::open(&base).unwrap();
+        let unusable = |_| OsString::from("not/a/name");
+        for (levels, fine) in [(200, true), (400, false)] {
+            dir.make_dir(name("top"), 0o700).unwrap();
+            nested(&dir.sub(name("top")).unwrap(), levels);
+            let mut waiting = 0;
+            let done = dir.empty("top".into(), &unusable, &mut waiting);
+            assert_eq!((done.is_ok(), waiting), (fine, 0), "{levels}");
+            assert_eq!(dir.has(name("top")), !fine);
+        }
+        dir.remove_all(name("top")).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_can_not_be_read_is_not_removed_in_silence() {
+        // SAFETY: only reads who this process is.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_tmp, base) = sandbox();
+        std::fs::create_dir_all(base.join("top/a/closed/b")).unwrap();
+        let closed = base.join("top/a/closed");
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o000)).unwrap();
+        let dir = Dir::open(&base).unwrap();
+        assert!(dir.remove_all(name("top")).is_err());
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
+        dir.remove_all(name("top")).unwrap();
+        assert!(!base.join("top").exists());
     }
 
     #[test]
