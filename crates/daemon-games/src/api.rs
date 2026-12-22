@@ -515,9 +515,8 @@ async fn list_directory(
     Query(q): Query<DirectoryQuery>,
 ) -> Reply<Json<Value>> {
     let files = volume(&api, uuid)?;
-    Ok(Json(json!(
-        files.list(q.directory.as_deref().unwrap_or("/"))?
-    )))
+    let found = blocking(move || files.list(q.directory.as_deref().unwrap_or("/")));
+    Ok(Json(json!(found.await?)))
 }
 
 #[derive(Deserialize)]
@@ -531,7 +530,7 @@ async fn file_contents(
     Query(q): Query<FileQuery>,
 ) -> Reply<Response> {
     let files = volume(&api, uuid)?;
-    let bytes = files.read(&q.file)?;
+    let bytes = blocking(move || files.read(&q.file)).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
@@ -1436,7 +1435,10 @@ async fn console_socket(
                         return;
                     }
                 },
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             message = socket.recv() => {
