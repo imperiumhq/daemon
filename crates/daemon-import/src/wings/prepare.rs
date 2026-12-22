@@ -123,6 +123,7 @@ pub fn list_backups(
             location: file.display().to_string(),
             ignored: String::new(),
             schedule: String::new(),
+            left_out: Default::default(),
         });
     }
     let mut listed = 0;
