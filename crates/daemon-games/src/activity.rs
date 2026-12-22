@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -25,7 +26,7 @@ pub struct Entry {
 
 pub struct Activity {
     dir: PathBuf,
-    lock: Mutex<()>,
+    lines: Mutex<HashMap<Uuid, usize>>,
 }
 
 pub fn event_for(method: &str, rest: &str) -> Option<String> {
@@ -50,7 +51,7 @@ impl Activity {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Activity {
             dir: dir.into(),
-            lock: Mutex::new(()),
+            lines: Mutex::default(),
         }
     }
 
@@ -59,9 +60,12 @@ impl Activity {
     }
 
     pub fn record(&self, server: Uuid, entry: Entry) -> Result<()> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(&self.dir)?;
         let path = self.file(server);
+        let count = lines.entry(server).or_insert_with(|| {
+            std::fs::read_to_string(&path).map_or(0, |text| text.lines().count())
+        });
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
         std::fs::OpenOptions::new()
@@ -69,10 +73,12 @@ impl Activity {
             .append(true)
             .open(&path)?
             .write_all(&line)?;
-        let lines = std::fs::read_to_string(&path)?;
-        let count = lines.lines().count();
-        if count > KEEP + KEEP / 5 {
-            let kept: Vec<&str> = lines.lines().skip(count - KEEP).collect();
+        *count += 1;
+        if *count > KEEP + KEEP / 5 {
+            let text = std::fs::read_to_string(&path)?;
+            let there = text.lines().count();
+            let kept: Vec<&str> = text.lines().skip(there.saturating_sub(KEEP)).collect();
+            *count = kept.len();
             let tmp = path.with_extension("jsonl.tmp");
             std::fs::write(&tmp, kept.join("\n") + "\n")?;
             std::fs::rename(tmp, path)?;
@@ -106,6 +112,8 @@ impl Activity {
     }
 
     pub fn forget_server(&self, server: Uuid) {
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.remove(&server);
         let _ = std::fs::remove_file(self.file(server));
     }
 }
