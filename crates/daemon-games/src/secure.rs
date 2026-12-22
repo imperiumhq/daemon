@@ -30,7 +30,7 @@ use crate::{Error, Result};
 pub const FEATURE: &str = "tls";
 pub const IDENTITY: &str = "/api/identity";
 const FROM_WINGS: &str = "/api/wings/receive";
-const ONLY: &str = "ENCRYPTED_ONLY";
+pub const ONLY: &str = "ENCRYPTED_ONLY";
 const PASSWORDS: &str = "SFTP_PASSWORDS_UNENCRYPTED";
 
 #[derive(Debug, Clone, Default)]

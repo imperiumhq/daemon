@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 pub const MAC_HEADER: &str = "x-imperium-mac";
 pub const SCHEME: &str = "Imperium-1";
 pub const PAIR_SCHEME: &str = "Imperium-Pair";
+pub const TAKEOVER_SCHEME: &str = "Imperium-Takeover";
 
 fn keyed(key: &str, parts: &[&str]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("hmac takes any key");
@@ -87,6 +88,36 @@ pub fn paired(token: &str, nonce: &str, body: &[u8]) -> String {
     mac(token, &["imperium paired v1", nonce, &sha256(body)])
 }
 
+pub fn takeover(token: &str, at: i64, nonce: &str, path: &str, body: &[u8]) -> String {
+    let (at, id, body) = (at.to_string(), sha256(token.as_bytes()), sha256(body));
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    let mac = mac(
+        token,
+        &["imperium takeover v1", &at, nonce, "POST", path, &body],
+    );
+    format!("{TAKEOVER_SCHEME} {id}.{at}.{nonce}.{mac}")
+}
+
+pub fn takeover_answer_fits(
+    token: &str,
+    nonce: &str,
+    status: u16,
+    body: &[u8],
+    given: &str,
+) -> bool {
+    let (status, body) = (status.to_string(), sha256(body));
+    let parts = ["imperium takeover answer v1", nonce, &status, &body];
+    fits(token, &parts, given)
+}
+
+pub fn takeover_answer(token: &str, nonce: &str, status: u16, body: &[u8]) -> String {
+    let (status, body) = (status.to_string(), sha256(body));
+    mac(
+        token,
+        &["imperium takeover answer v1", nonce, &status, &body],
+    )
+}
+
 pub fn node_key(token: &str, ours: &str, theirs: &str) -> String {
     mac(token, &["imperium node key v1", ours, theirs])
 }
@@ -148,6 +179,25 @@ mod tests {
             node_key(token, &ab, &cd),
             "12f513442985166d020be44dc2f9fc0efe8934adbbb9372319c2ccc060197c9e"
         );
+    }
+
+    #[test]
+    fn a_takeover_is_signed_the_way_the_panel_checks_it() {
+        let (token, ab) = ("imp2_a-token-from-the-panel", nonce("ab"));
+        let path = "/api/import/takeover/plan";
+        let sent = takeover(token, 1_766_330_000_000, &ab, path, b"{}");
+        assert_eq!(
+            sent,
+            "Imperium-Takeover c64896431b5b12707d733871ad2c7b5d110af086773e582c376df17ee9989139.1766330000000.abababababababababababababababababababababababababababababababab.08b4857a281caf19a42deb21c1a6f5f8f8aa068a4f7072db397b5db11766c9be"
+        );
+        let given = takeover_answer(token, &ab, 200, b"{}");
+        assert_eq!(
+            given,
+            "406115b0b17a22d80706746aa53b233a74d83b6bee88be44ecad20d9bea9e1d2"
+        );
+        assert!(takeover_answer_fits(token, &ab, 200, b"{}", &given));
+        assert!(!takeover_answer_fits(token, &ab, 201, b"{}", &given));
+        assert!(!answer_fits(token, &ab, 200, b"{}", &given));
     }
 
     #[test]
