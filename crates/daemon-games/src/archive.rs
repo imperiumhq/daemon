@@ -382,7 +382,9 @@ impl Opening<'_> {
                         return Ok(false);
                     }
                 };
-                let put = if entry.is_directory() {
+                let put = if let Err(e) = self.files.writable() {
+                    Err(e)
+                } else if entry.is_directory() {
                     self.folder(&rel).map(|_| ())
                 } else if self.kept(&target) {
                     std::io::copy(reader, &mut std::io::sink())?;
@@ -409,6 +411,7 @@ impl Opening<'_> {
         let mut archive = tar::Archive::new(reader);
         let mut total = 0u64;
         for entry in archive.entries()? {
+            files.writable()?;
             let mut entry = entry?;
             let Some(rel) = safe(&entry.path()?) else {
                 continue;
@@ -453,6 +456,7 @@ impl Opening<'_> {
             zip::ZipArchive::new(reader).map_err(|e| Error::Invalid(e.to_string()))?;
         let mut total = 0u64;
         for i in 0..archive.len() {
+            self.files.writable()?;
             let mut item = archive
                 .by_index(i)
                 .map_err(|e| Error::Invalid(e.to_string()))?;

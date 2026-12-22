@@ -70,6 +70,7 @@ impl VolumeFiles {
         self.writable()?;
         let mut done = 0;
         for item in moves {
+            self.writable()?;
             let from = self.real(&join(root, &item.from))?;
             let to = self.real_new(&join(root, &item.to))?;
             if from == self.root() || to == self.root() {
@@ -173,6 +174,7 @@ impl VolumeFiles {
         self.writable()?;
         let mut done = 0;
         for name in names {
+            self.writable()?;
             plain_name(name)?;
             let path = self.real(&join(root, name))?;
             let spot = self.at(&path)?;
@@ -197,6 +199,7 @@ impl VolumeFiles {
         self.writable()?;
         let mut done = 0;
         for change in changes {
+            self.writable()?;
             let mode = u32::from_str_radix(change.mode.trim(), 8)
                 .ok()
                 .filter(|m| *m <= 0o777)

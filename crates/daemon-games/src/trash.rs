@@ -49,6 +49,7 @@ impl Trash {
         std::fs::create_dir_all(&self.dir)?;
         let mut out = Vec::new();
         for name in names {
+            files.writable()?;
             if name.is_empty() || name == "." || name == ".." || name.contains('/') {
                 return Err(Error::Invalid(format!("bad file name {name:?}")));
             }
