@@ -337,7 +337,12 @@ async fn a_game_server_can_write_its_own_files() {
     spec.egg = Some(Default::default());
     spec.image = std::env::var("IMPERIUM_LIVE_YOLK")
         .unwrap_or_else(|_| "ghcr.io/pterodactyl/yolks:debian".into());
-    spec.startup = "echo more >> installed.txt && touch made && echo written && sleep 30".into();
+    spec.install.as_mut().unwrap().script = [
+        "echo hello > /mnt/server/installed.txt",
+        "printf 'echo more >> installed.txt || exit 1\\ntouch made || exit 1\\necho written\\nsleep 30\\n' > /mnt/server/run.sh",
+    ]
+    .join("\n");
+    spec.startup = "bash run.sh".into();
     let uuid = spec.uuid;
     let server = manager.create(spec).await.unwrap();
     let mut state = server.watch_state();
