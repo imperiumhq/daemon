@@ -10,6 +10,7 @@ use crate::within::{Last, Order, Spot, walk_all};
 use crate::{Error, Result};
 
 pub const MAX_EXTRACTED: u64 = 50 * 1024 * 1024 * 1024;
+const MOST_MEMORY_KB: u32 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -289,7 +290,11 @@ pub fn unpack(files: &VolumeFiles, root: &str, file: &str, overwrite: bool) -> R
         Format::Tar => into.untar(reader),
         Format::TarGz => into.untar(flate2::read::MultiGzDecoder::new(reader)),
         Format::TarZst => into.untar(zstd::Decoder::new(reader)?),
-        Format::TarXz => into.untar(lzma_rust2::XzReader::new(reader, true)),
+        Format::TarXz => into.untar(lzma_rust2::XzReader::new_mem_limit(
+            reader,
+            true,
+            MOST_MEMORY_KB,
+        )),
         Format::TarBz2 => into.untar(bzip2::read::MultiBzDecoder::new(reader)),
         Format::SevenZ => into.un7z(spot.read()?),
         Format::Gz => into.gunzip(&archive, flate2::read::MultiGzDecoder::new(reader)),
@@ -351,10 +356,15 @@ impl Opening<'_> {
     }
 
     fn un7z(&mut self, file: File) -> Result<()> {
-        let mut archive =
-            sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
-                .map_err(|e| Error::Invalid(format!("couldn't read the 7z archive: {e}")))?;
-        let total: u64 = archive.archive().files.iter().map(|f| f.size()).sum();
+        let mut archive = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+            file,
+            sevenz_rust2::Password::empty(),
+            MOST_MEMORY_KB as usize,
+        )
+        .map_err(|e| Error::Invalid(format!("couldn't read the 7z archive: {e}")))?;
+        archive.set_thread_count(1);
+        let sizes = archive.archive().files.iter().map(|f| f.size());
+        let total = sizes.fold(0u64, u64::saturating_add);
         if total > MAX_EXTRACTED {
             return Err(too_much());
         }
@@ -505,6 +515,36 @@ fn place(files: &VolumeFiles, dest: &Path, rel: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archive_that_wants_too_much_memory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = VolumeFiles::new(root.clone());
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        compress(
+            &files,
+            "/",
+            &["a.txt".into()],
+            Format::TarXz,
+            Some("good.tar.xz"),
+        )
+        .unwrap();
+        assert_eq!(decompress(&files, "/", "good.tar.xz").unwrap(), 1);
+        let mut raw = std::fs::read(root.join("good.tar.xz")).unwrap();
+        let len = (raw[12] as usize + 1) * 4;
+        let filter = raw[12..12 + len]
+            .windows(2)
+            .position(|w| w == [0x21, 1])
+            .unwrap();
+        raw[12 + filter + 2] = 40;
+        let mut crc = flate2::Crc::new();
+        crc.update(&raw[12..12 + len - 4]);
+        raw[12 + len - 4..12 + len].copy_from_slice(&crc.sum().to_le_bytes());
+        std::fs::write(root.join("big.tar.xz"), raw).unwrap();
+        let e = decompress(&files, "/", "big.tar.xz").unwrap_err();
+        assert!(e.to_string().contains("memory"), "{e}");
+    }
 
     fn volume() -> (tempfile::TempDir, VolumeFiles) {
         let dir = tempfile::tempdir().unwrap();

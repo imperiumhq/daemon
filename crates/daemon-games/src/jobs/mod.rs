@@ -2,7 +2,7 @@ mod copy;
 mod ftp;
 mod ssh;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use self::ftp::Ftp;
@@ -39,7 +40,44 @@ const MOST_IMPORTS: usize = 4;
 #[derive(Default)]
 pub struct Jobs {
     pub uploads: crate::parts::Busy,
+    pub unpacking: Turns<4>,
+    pub looking: Turns<16>,
     imports: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+pub struct Turns<const AT_ONCE: usize> {
+    node: Arc<Semaphore>,
+    servers: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
+}
+
+pub struct Turn {
+    _server: OwnedSemaphorePermit,
+    _node: OwnedSemaphorePermit,
+}
+
+impl<const AT_ONCE: usize> Default for Turns<AT_ONCE> {
+    fn default() -> Self {
+        Turns {
+            node: Arc::new(Semaphore::new(AT_ONCE)),
+            servers: Mutex::default(),
+        }
+    }
+}
+
+impl<const AT_ONCE: usize> Turns<AT_ONCE> {
+    pub async fn turn(&self, server: Uuid) -> Result<Turn> {
+        let closed = |_| Error::Runtime("the node is stopping".into());
+        let own = {
+            let mut all = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|_, own| Arc::strong_count(own) > 1);
+            let own = all.entry(server);
+            Arc::clone(own.or_insert_with(|| Arc::new(Semaphore::new(1))))
+        };
+        let _server = own.acquire_owned().await.map_err(closed)?;
+        let node = Arc::clone(&self.node);
+        let _node = node.acquire_owned().await.map_err(closed)?;
+        Ok(Turn { _server, _node })
+    }
 }
 
 struct Importing(Arc<Mutex<HashSet<Uuid>>>, Uuid);
@@ -406,6 +444,29 @@ mod tests {
         turns.pop();
         assert!(jobs.import(Uuid::from_u128(0)).is_err());
         assert!(jobs.import(Uuid::from_u128(99)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_server_never_takes_every_turn() {
+        let turns = Turns::<2>::default();
+        let (one, two, three) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let now = async |server| {
+            tokio::select! {
+                biased;
+                turn = turns.turn(server) => turn.ok(),
+                _ = tokio::task::yield_now() => None,
+            }
+        };
+        let first = now(one).await.unwrap();
+        assert!(now(one).await.is_none());
+        let second = now(two).await.unwrap();
+        assert!(now(three).await.is_none());
+        drop(first);
+        assert!(now(two).await.is_none());
+        assert!(now(three).await.is_some());
+        drop(second);
+        assert!(now(one).await.is_some());
+        assert!(turns.servers.lock().unwrap().len() <= 1);
     }
 
     #[test]

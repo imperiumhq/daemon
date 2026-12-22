@@ -775,8 +775,13 @@ async fn decompress_file(
     Json(body): Json<DecompressBody>,
 ) -> Reply<Response> {
     let files = volume(&api, uuid)?;
+    let jobs = Arc::clone(&api.jobs);
     let work = async move {
-        let unpack = move || crate::archive::unpack(&files, &body.root, &body.file, body.overwrite);
+        let turn = jobs.unpacking.turn(uuid).await?;
+        let unpack = move || {
+            let _turn = turn;
+            crate::archive::unpack(&files, &body.root, &body.file, body.overwrite)
+        };
         Ok(json!(blocking(unpack).await?))
     };
     now_or_later(&api, uuid, "decompress", &mode, work).await
@@ -838,7 +843,9 @@ async fn search_files(
     Query(q): Query<SearchQuery>,
 ) -> Reply<Json<Value>> {
     let files = volume(&api, uuid)?;
+    let turn = api.jobs.looking.turn(uuid).await?;
     let found = blocking(move || {
+        let _turn = turn;
         crate::search::search(
             &files,
             &q.root,
@@ -863,7 +870,12 @@ async fn directory_sizes(
     Query(q): Query<RootQuery>,
 ) -> Reply<Json<Value>> {
     let files = volume(&api, uuid)?;
-    let sizes = blocking(move || crate::search::directory_sizes(&files, &q.root)).await?;
+    let turn = api.jobs.looking.turn(uuid).await?;
+    let sizes = blocking(move || {
+        let _turn = turn;
+        crate::search::directory_sizes(&files, &q.root)
+    })
+    .await?;
     Ok(Json(json!(sizes)))
 }
 
