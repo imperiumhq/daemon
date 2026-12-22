@@ -1498,9 +1498,9 @@ async fn handle(
         "send logs" => {
             return server
                 .console
-                .history(100)
+                .dated(100)
                 .into_iter()
-                .map(|line| outbound(&Event::Console(line)))
+                .map(|(at, line)| json!({"event": "console output", "args": [line, at]}))
                 .collect();
         }
         "send stats" => return vec![outbound(&Event::Stats(server.stats()))],

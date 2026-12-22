@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::model::ServerState;
-use crate::server::Condition;
+use crate::server::{Condition, now_ms};
 use crate::stats::Stats;
 
 pub const HISTORY_LINES: usize = 500;
@@ -98,7 +98,7 @@ pub struct Console {
 }
 
 struct Inner {
-    history: VecDeque<String>,
+    history: VecDeque<(Option<u64>, String)>,
     partial: Vec<u8>,
     window: Instant,
     in_window: usize,
@@ -175,7 +175,7 @@ impl Console {
             if inner.history.len() == HISTORY_LINES {
                 inner.history.pop_front();
             }
-            inner.history.push_back(line);
+            inner.history.push_back((None, line));
         }
     }
 
@@ -184,6 +184,10 @@ impl Console {
     }
 
     pub fn history(&self, last: usize) -> Vec<String> {
+        self.dated(last).into_iter().map(|(_, line)| line).collect()
+    }
+
+    pub fn dated(&self, last: usize) -> Vec<(Option<u64>, String)> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let skip = inner.history.len().saturating_sub(last);
         inner.history.iter().skip(skip).cloned().collect()
@@ -243,7 +247,7 @@ impl Console {
             if inner.history.len() == HISTORY_LINES {
                 inner.history.pop_front();
             }
-            inner.history.push_back(line.clone());
+            inner.history.push_back((Some(now_ms()), line.clone()));
             if inner.in_window > daemon_streams::LINE_RATE_CAP {
                 if inner.throttled {
                     return;
@@ -397,6 +401,11 @@ mod tests {
         console.preload(b"one\r\ntwo\n");
         assert!(rx.try_recv().is_err());
         assert_eq!(console.history(5), ["one", "two"]);
+        let before = now_ms();
+        console.line("three".into());
+        let dated = console.dated(2);
+        assert_eq!(dated[0], (None, "two".into()));
+        assert!(dated[1].0.is_some_and(|at| at >= before && at <= now_ms()));
     }
 
     #[tokio::test]
