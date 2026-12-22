@@ -45,6 +45,16 @@ Without TLS a node that is closed to plain calls answers only:
   only check public certificates. The files of that one move travel readable,
   with a token that works once and for one server.
 
+Only the panel and other nodes have to reach this port. Open it for their addresses
+only where the firewall allows that.
+
+A connection has ten seconds to finish its handshake and its first request head.
+Until then it waits in a queue with 512 places per address (per /64 for IPv6) and
+4096 in all. When an address is over its share, its own oldest waiting connection
+is dropped. When the queue is full, the address with the most waiting connections
+loses its oldest. Calls and consoles that are under way are not in the queue. A
+connection that showed no valid key is closed after one answer.
+
 ### Pairing
 
 The add-node command holds a token that starts with `imp2_`, so the daemon knows
@@ -63,7 +73,34 @@ message are joined with newlines.
 
 The panel keeps the token sealed with its `APP_KEY` until it is used, at most an
 hour. A token without `imp2_` comes from an older panel and is paired the old way
-by the installer. The daemon never falls back to that by itself.
+by the installer. The daemon never falls back to that by itself. When the daemon is
+too old for this exchange and the panel only has http, the installer stops before it
+sends anything, and the panel ends an `imp2_` token that arrives readable.
+
+Making a new command ends the older ones of that node, and so does using one. When
+a node that was connected before is paired again, every admin gets a notification.
+
+### Taking over a Wings machine
+
+`imperiumd wings takeover` uses the same exchange. Its token also starts with
+`imp2_`, works for 48 hours, and is never sent. Each call carries
+`Imperium-Takeover <H(T)>.<time in ms>.<nonce>.<mac>`, with
+`mac = HMAC(T, "imperium takeover v1", time, nonce, method, path, H(body))`. The path
+starts at `/import/`. The answer has
+`x-imperium-mac = HMAC(T, "imperium takeover answer v1", nonce, status, H(body))`.
+Time and nonce are checked like in calls from a node.
+
+To pair, the machine sends its certificate and a nonce, the panel answers with its
+own nonce, and both work out the node key as above. The plan that the panel sends
+holds the settings of the servers, with their variables. On an http panel others can
+read those.
+
+An older panel hands out the key itself. The daemon refuses that when the panel is on
+http and not on this machine, unless `--allow-readable-key` is given. An older daemon
+that shows an `imp2_` token to an http panel is refused, and that command ends.
+
+The key of a machine that is being taken over is replaced once the takeover is done,
+or a day after its last step.
 
 ### Panel to node
 
@@ -71,6 +108,16 @@ The panel uses `https`, trusts only the stored certificate and compares the
 fingerprint as well. This covers the API, the console socket, downloads, uploads,
 backups and server moves that go through the panel. The node key is sent inside
 that connection, after the certificate was checked.
+
+Another certificate is only taken by itself when the old one's private key signed it:
+`imperiumd games renew-certificate` makes a new one and keeps
+`ECDSA(old key, "imperium certificate v1", old fingerprint, new fingerprint)`, which
+`/api/identity` shows as `vouch`. It also has to come with the usual proof made with
+the node key. The node key alone is not enough. Then the node page says "Certificate
+changed", the panel sends the node nothing, and a full admin has to compare the
+fingerprint and confirm with their password or a passkey. After that the panel
+replaces the key as well. Servers keep running all the while. When the known
+certificate answers again, the other one is forgotten.
 
 ### Node to panel
 
@@ -125,6 +172,14 @@ tries the encrypted way, keeps the certificate and then sends a new random key,
 because the old one has travelled readable. With the new key the node closes itself
 to plain calls (`ENCRYPTED_ONLY=yes` in `node.conf`) and signs its own.
 
+Once a node has given a valid proof, the panel remembers that it can encrypt. When
+the encrypted connection does not work after that, the panel stops calling the node
+instead of going on over http, and says that something in between blocks it. A full
+admin can allow http for that node on its page, for a proxy that can't pass TLS. The
+panel keeps trying, and the permission ends with the first encrypted contact. A node
+that says it can encrypt but does not show its certificate stays on http, is not
+called old, and after half an hour the admins hear of it.
+
 A panel waits 15 minutes after its start before it moves nodes that it already
 had, and a node does not show its certificate while an update is on trial. An
 update that goes back by itself does not lock anyone out.
@@ -146,7 +201,9 @@ Connect the node again.
 | --- | --- |
 | New address | change it on the node's page. The certificate stays, so a wrong machine is noticed |
 | New key | Admin, Nodes, the node, "Change key". Not while a server is moving |
-| New certificate | delete `node.key` and `node.crt` in `/etc/imperium` and restart the daemon. It proves with its key that it is the same node, the panel takes the new certificate and tells the admins |
+| New key, when the key comes from `IMPERIUM_GAMES_TOKEN` | the panel can't replace it and says so. Write the key to `/etc/imperium/games.token`, set `token_file` in `games.toml` and restart the daemon. The panel then replaces it by itself |
+| New certificate | `imperiumd games renew-certificate`, then restart the daemon. The panel takes it by itself and tells the admins |
+| Lost certificate | restart the daemon, it makes a new one. A full admin compares the fingerprint and accepts it on the node's page |
 | Installed again | make a new add-node command on the node's page. It replaces the key and the certificate |
 
 `imperiumd games fingerprint` prints the fingerprint on the machine. It has to be
@@ -163,11 +220,15 @@ through a proxy with a public certificate keeps working like that.
 | Listens between panel and node | reads the key and owns the node | sees addresses, sizes and times |
 | Changes traffic to a paired node | owns the node | can cut the connection. The panel says that something else answered |
 | Listens while a node pairs over http | reads the token and the key | sees the certificate, the address and hashes |
+| Listens during a Wings takeover over http | reads the token, the key and server settings | sees the certificate, hashes and server settings |
 | Changes traffic while a node pairs, with an untouched command | pairs a machine of their own | can stop the pairing. Without the token no HMAC fits |
 | Sends a recorded call again | has the key from it anyway | refused, the nonce is known. A recorded pairing is refused because the token is spent |
 | Answers in place of an http panel | lets themselves into SFTP | refused, the answer is not signed |
-| Pretends that the other side is old, before the first encrypted contact | - | works for a node that was never encrypted. See below |
+| Pretends that the other side is old, before the first valid proof | - | works for a node that never proved that it can encrypt. See below |
+| Blocks TLS to a node that has proved it | reads the key over http | cuts the node off. The panel sends nothing and says why |
 | Pretends that after the first encrypted contact | - | refused by both sides |
+| Has the node key and changes traffic to a paired node | owns the node already | can't replace the pinned certificate. Only an admin who accepts it without comparing lets them in |
+| Opens many connections and says nothing | keeps the panel out | loses their own oldest connections |
 | Read the key earlier and changes traffic while the node moves over | owns the node already | can show a certificate of their own. Compare the fingerprint, or pair again |
 | Changes the page with the add-node command | owns the node | owns the node. See below |
 | Has the panel or its database and `APP_KEY` | owns every node | owns every node |
@@ -179,6 +240,13 @@ through a proxy with a public certificate keeps working like that.
   repair that. The panel says so next to the command. Use https for the panel, or
   open it over an SSH tunnel to pair nodes.
 - **The first contact with a node that was paired by an older version.** It is as
-  safe as the key it had. After the move, the key is new.
+  safe as the key it had. After the move, the key is new, unless the node gets it from
+  its environment. The node page says so then.
+- **An older node that is held back from the start.** Whoever answers in place of
+  `/api/identity` with "not found" keeps a node on http that never proved anything.
+  The page and a notification say that something may be in between.
+- **Someone with root on the node, or its certificate key.** They can sign a new
+  certificate as well. Install the machine again and pair it with a new command.
 - **What a node reports to an http panel** can be read on the way, though not
-  changed.
+  changed. That includes the last console lines of a crash, which can hold anything a
+  game printed.
