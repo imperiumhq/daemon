@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
         &[],
     );
 
+    error_reports::end_on_panic();
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()

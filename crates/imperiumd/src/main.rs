@@ -162,6 +162,7 @@ fn main() {
     // Runs in a container with nothing of the machine's: no settings to
     // read and no reports to send.
     if let Command::EgressProxy { listen, allow } = &cli.command {
+        error_reports::end_on_panic();
         if let Err(e) = egress::run(listen, allow) {
             eprintln!("imperiumd egress-proxy: {e:#}");
             std::process::exit(1);
@@ -179,6 +180,17 @@ fn main() {
     let reports =
         error_reports::init_switchable("imperiumd", BuildInfo::current().version, &file, &tags);
     let is_run = matches!(cli.command, Command::Run);
+    // Game servers share one daemon, so there a panic ends only the work it
+    // was in. Everything else is started again as a whole.
+    let serves_games = matches!(
+        cli.command,
+        Command::Games {
+            command: GamesCommand::Serve { .. }
+        }
+    );
+    if !serves_games {
+        error_reports::end_on_panic();
+    }
 
     let result = match cli.command {
         Command::Run => daemon::run(paths),

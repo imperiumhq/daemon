@@ -291,6 +291,17 @@ pub fn flush(timeout: Duration) -> bool {
     }
 }
 
+/// Makes a panic in any thread or task end the program, once it was
+/// reported. For programs that rely on being started again after one. Call
+/// it after `init`.
+pub fn end_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::abort();
+    }));
+}
+
 /// Error events become reports and warnings become breadcrumbs on them.
 /// Add it to the tracing subscriber when reports are on.
 pub fn tracing_layer<S>() -> impl tracing_subscriber::Layer<S>
@@ -650,6 +661,24 @@ mod tests {
     }
 
     const DSN: &str = "https://public@o1.ingest.sentry.io/1";
+
+    #[test]
+    fn a_panic_in_a_thread_ends_a_program_that_wants_it() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD: &str = "IMPERIUM_TEST_END_ON_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            end_on_panic();
+            let _ = std::thread::spawn(|| panic!("expected")).join();
+            std::process::exit(0);
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_panic_in_a_thread_ends_a_program_that_wants_it"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.signal(), Some(libc::SIGABRT));
+    }
 
     #[test]
     fn off_switches_win_and_no_dsn_means_off() {
