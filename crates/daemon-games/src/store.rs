@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::files::VolumeFiles;
 use crate::model::{Install, ServerSpec};
 use crate::quota::{Gate, Gates, Room};
+use crate::within::remove_folder;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -157,14 +158,10 @@ impl Store {
         if !spec.exists() {
             return Err(Error::NotFound(uuid));
         }
-        let all = |dir: &Path| match std::fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
         if with_files {
-            all(&self.volume(uuid))?;
+            remove_folder(&self.volume(uuid))?;
         }
-        all(self.trash(uuid).dir())?;
+        remove_folder(self.trash(uuid).dir())?;
         crate::parts::forget_server(self, uuid);
         let _ = std::fs::remove_file(self.crashes(uuid).path());
         let _ = std::fs::remove_file(self.record_path(uuid));
@@ -250,17 +247,35 @@ mod tests {
     }
 
     #[test]
-    fn a_server_stays_known_until_its_files_are_gone() {
+    fn a_server_with_very_deep_folders_can_be_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let uuid = Uuid::new_v4();
         store.save(&spec(uuid)).unwrap();
         let trash = store.trash(uuid).dir().to_path_buf();
-        std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
-        std::fs::write(&trash, b"in the way").unwrap();
+        std::fs::create_dir_all(&trash).unwrap();
+        for root in [store.volume(uuid), trash.clone()] {
+            let mut at = daemon_core::safefs::Dir::open(&root).unwrap();
+            for _ in 0..20_000 {
+                at.make_dir("d".as_ref(), 0o755).unwrap();
+                at = at.sub("d".as_ref()).unwrap();
+            }
+        }
+        store.remove(uuid, true).unwrap();
+        assert!(!store.volume(uuid).exists() && !trash.exists());
+    }
+
+    #[test]
+    fn a_server_stays_known_until_its_files_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let uuid = Uuid::new_v4();
+        store.save(&spec(uuid)).unwrap();
+        let in_the_way = store.trash(uuid).dir().parent().unwrap().to_path_buf();
+        std::fs::write(&in_the_way, b"in the way").unwrap();
         assert!(store.remove(uuid, true).is_err());
         assert_eq!(store.load(uuid).unwrap().uuid, uuid);
-        std::fs::remove_file(&trash).unwrap();
+        std::fs::remove_file(&in_the_way).unwrap();
         store.remove(uuid, true).unwrap();
         assert!(matches!(store.remove(uuid, true), Err(Error::NotFound(_))));
     }

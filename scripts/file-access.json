@@ -25,11 +25,11 @@
   "settings.rs": 5,
   "sftp.rs": 1,
   "sftp_users.rs": 4,
-  "store.rs": 15,
-  "transfer.rs": 21,
+  "store.rs": 14,
+  "transfer.rs": 19,
   "trash.rs": 9,
   "update.rs": 2,
   "upload.rs": 5,
-  "wings.rs": 2,
+  "wings.rs": 1,
   "within.rs": 1
 }

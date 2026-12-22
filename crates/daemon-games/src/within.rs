@@ -14,17 +14,13 @@ use nix::unistd::linkat;
 
 pub const HOME: &str = "/home/container";
 const MOST_LINKS: usize = 40;
-const DEEPEST: usize = 2048;
+const HELD_OPEN: usize = 256;
 
 fn outside() -> Error {
     Error::new(
         ErrorKind::PermissionDenied,
         "it leads outside the server's files",
     )
-}
-
-fn too_deep() -> Error {
-    Error::other("the folders are nested too deeply")
 }
 
 fn owned(fd: RawFd) -> OwnedFd {
@@ -211,42 +207,7 @@ impl Spot {
     }
 
     pub fn remove_all(&self) -> Result<()> {
-        let gone = |done: Result<()>| match done {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            done => done,
-        };
-        match self.stat() {
-            Err(e) => return gone(Err(e)),
-            Ok(stat) if !stat.is_dir() => return self.remove_file(),
-            Ok(_) => {}
-        }
-        let open = |dir: Dir| dir.names().map(|names| (dir, names));
-        let mut stack = vec![open(self.folder()?)?];
-        let mut path = vec![self.name.clone()];
-        loop {
-            let deep = stack.len();
-            let Some((dir, names)) = stack.last_mut() else {
-                break;
-            };
-            if let Some(name) = names.pop() {
-                if dir.stat(&name).is_ok_and(|s| s.is_dir()) {
-                    if deep >= DEEPEST {
-                        return Err(too_deep());
-                    }
-                    let next = open(dir.sub(&name)?)?;
-                    stack.push(next);
-                    path.push(name);
-                } else {
-                    gone(dir.remove_file(&name))?;
-                }
-                continue;
-            }
-            stack.pop();
-            let Some(name) = path.pop() else { break };
-            let parent = stack.last().map_or(&self.dir, |(dir, _)| dir);
-            gone(parent.remove_dir(&name))?;
-        }
-        Ok(())
+        self.dir.remove_all(&self.name)
     }
 
     pub fn size(&self) -> u64 {
@@ -274,7 +235,7 @@ impl Spot {
             return Ok(());
         }
         let (from, into) = (self.folder()?, to.folder()?);
-        walk(&from, Order::Any, &mut |seen| {
+        walk_all(&from, Order::Any, &mut |seen| {
             let one = Spot {
                 dir: seen.dir.try_clone()?,
                 name: seen.name.to_os_string(),
@@ -325,44 +286,130 @@ pub enum Order {
     Names,
 }
 
-pub fn walk(
-    top: &Dir,
-    order: Order,
-    visit: &mut dyn FnMut(&Seen<'_>) -> Result<bool>,
-) -> Result<()> {
-    let names = |dir: &Dir| -> Result<Vec<OsString>> {
+type Visit<'a> = dyn FnMut(&Seen<'_>) -> Result<bool> + 'a;
+type Trouble<'a> = dyn FnMut(&Path, Error) -> Result<()> + 'a;
+
+pub fn walk(top: &Dir, order: Order, visit: &mut Visit<'_>) -> Result<()> {
+    walk_with(top, order, visit, &mut |_, _| Ok(()))
+}
+
+pub fn walk_all(top: &Dir, order: Order, visit: &mut Visit<'_>) -> Result<()> {
+    walk_with(top, order, visit, &mut |at, e| Err(unread(at, &e)))
+}
+
+pub fn unread(at: &Path, e: &Error) -> Error {
+    let shown = at.as_os_str().len().min(300);
+    let shown = String::from_utf8_lossy(&at.as_os_str().as_encoded_bytes()[..shown]).into_owned();
+    Error::new(e.kind(), format!("/{shown} can't be read: {e}"))
+}
+
+struct Level {
+    dir: Option<Dir>,
+    id: (u64, u64),
+    names: Vec<OsString>,
+}
+
+impl Level {
+    fn new(dir: Dir, order: Order) -> Result<Self> {
         let mut names = dir.names()?;
         if order == Order::Names {
             names.sort_by(|a, b| b.cmp(a));
         }
-        Ok(names)
-    };
-    let first = names(top)?;
-    let mut stack = vec![(top.try_clone()?, PathBuf::new(), first)];
-    while let Some((dir, at, left)) = stack.last_mut() {
-        let Some(name) = left.pop() else {
-            stack.pop();
-            continue;
-        };
-        let Ok(stat) = dir.stat(&name) else { continue };
-        let inside = at.join(&name);
-        let enter = visit(&Seen {
-            dir,
-            name: &name,
-            inside: &inside,
-            stat,
-        })?;
-        if !enter || !stat.is_dir() || stack.len() >= DEEPEST {
-            continue;
+        Ok(Level {
+            id: dir.identity()?,
+            dir: Some(dir),
+            names,
+        })
+    }
+
+    fn reopen(&mut self, top: &Dir, at: &Path, below: Option<&Dir>) -> Result<()> {
+        if self.dir.is_some() {
+            return Ok(());
         }
-        let Some((dir, _, _)) = stack.last() else {
-            break;
+        let same = |dir: &Dir| dir.identity().is_ok_and(|id| id == self.id);
+        let near = below.and_then(|dir| dir.parent().ok()).filter(same);
+        let dir = match near {
+            Some(dir) => dir,
+            None => Some(top.descend(at)?)
+                .filter(same)
+                .ok_or_else(|| Error::other("it was moved while it was read"))?,
         };
-        let Ok(next) = dir.sub(&name) else { continue };
-        let Ok(found) = names(&next) else { continue };
-        stack.push((next, inside, found));
+        self.dir = Some(dir);
+        Ok(())
+    }
+}
+
+fn walk_with(
+    top: &Dir,
+    order: Order,
+    visit: &mut Visit<'_>,
+    trouble: &mut Trouble<'_>,
+) -> Result<()> {
+    let mut trouble = |at: &Path, e: Error| match e.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ => trouble(at, e),
+    };
+    let mut at = PathBuf::new();
+    let mut levels = match Level::new(top.try_clone()?, order) {
+        Ok(first) => vec![first],
+        Err(e) => return trouble(&at, e),
+    };
+    while let Some(level) = levels.last_mut() {
+        let next = match &level.dir {
+            Some(dir) => level.names.pop().map(|name| (dir, name)),
+            None => None,
+        };
+        let Some((dir, name)) = next else {
+            let done = levels.pop().and_then(|level| level.dir);
+            if let Some(above) = levels.last_mut() {
+                at.pop();
+                if let Err(e) = above.reopen(top, &at, done.as_ref()) {
+                    trouble(&at, e)?;
+                }
+            }
+            continue;
+        };
+        at.push(&name);
+        let entered = match dir.stat(&name) {
+            Ok(stat) => {
+                let enter = visit(&Seen {
+                    dir,
+                    name: &name,
+                    inside: &at,
+                    stat,
+                })?;
+                match enter && stat.is_dir() {
+                    true => dir.sub(&name).and_then(|dir| Level::new(dir, order)),
+                    false => Err(ErrorKind::NotFound.into()),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match entered {
+            Ok(next) => {
+                levels.push(next);
+                if let Some(far) = levels.len().checked_sub(HELD_OPEN + 1) {
+                    levels[far].dir = None;
+                }
+            }
+            Err(e) => {
+                trouble(&at, e)?;
+                at.pop();
+            }
+        }
     }
     Ok(())
+}
+
+pub fn remove_folder(path: &Path) -> Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    match Dir::open(parent) {
+        Ok(dir) => dir.remove_all(name),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +725,110 @@ mod tests {
             spot(&root, Path::new("a")).unwrap().size(),
             5 + base.join("outside").as_os_str().len() as u64
         );
+    }
+
+    fn nested(root: &Path, levels: usize) {
+        let mut dir = Dir::open(root).unwrap();
+        for _ in 0..levels {
+            dir.make_dir(OsStr::new("d"), 0o755).unwrap();
+            dir = dir.sub(OsStr::new("d")).unwrap();
+            dir.create_new(OsStr::new("f"), 0o644).unwrap();
+        }
+    }
+
+    fn open_files() -> usize {
+        std::fs::read_dir("/proc/self/fd").map_or(0, |all| all.count())
+    }
+
+    #[test]
+    fn folders_of_any_depth_are_walked_and_removed() {
+        let (_dir, base, _root) = lab();
+        let root = base.join("deep");
+        std::fs::create_dir(&root).unwrap();
+        nested(&root, 20_000);
+        let (mut folders, mut files, mut most) = (0, 0, 0);
+        let top = Dir::open(&root).unwrap();
+        let before = open_files();
+        walk_all(&top, Order::Names, &mut |seen| {
+            match seen.stat.is_dir() {
+                true => folders += 1,
+                false => files += 1,
+            }
+            if (folders + files) % 1000 == 0 {
+                most = most.max(open_files());
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((folders, files), (20_000, 20_000));
+        assert!(
+            most < before + 2 * HELD_OPEN,
+            "{most} open, {before} before"
+        );
+        remove_folder(&root).unwrap();
+        remove_folder(&root).unwrap();
+        remove_folder(&root.join("not/here")).unwrap();
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(base.join("outside/x")).unwrap(), b"host");
+    }
+
+    #[test]
+    fn a_deep_folder_that_moves_away_ends_that_part_of_the_walk() {
+        let (_dir, base, _root) = lab();
+        let root = base.join("deep");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a"), b"a").unwrap();
+        nested(&root, HELD_OPEN + 50);
+        for strict in [false, true] {
+            let mut seen_a = false;
+            let mut count = 0;
+            let mut visit = |seen: &Seen<'_>| {
+                seen_a |= seen.inside == Path::new("a");
+                count += 1;
+                if count == HELD_OPEN + 40 {
+                    let inner = "d/".repeat(40);
+                    std::fs::rename(root.join(&inner), base.join("moved")).unwrap();
+                    std::fs::create_dir(root.join(&inner)).unwrap();
+                }
+                Ok(true)
+            };
+            let top = Dir::open(&root).unwrap();
+            let done = match strict {
+                true => walk_all(&top, Order::Any, &mut visit),
+                false => walk(&top, Order::Any, &mut visit),
+            };
+            assert_eq!(done.is_ok(), !strict || seen_a, "{done:?}");
+            if base.join("moved").exists() {
+                std::fs::remove_dir(root.join("d/".repeat(40))).unwrap();
+                std::fs::rename(base.join("moved"), root.join("d/".repeat(40))).unwrap();
+            }
+        }
+        remove_folder(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_can_not_be_read_is_told() {
+        if crate::owner::running_as_root() {
+            return;
+        }
+        let (_dir, _base, root) = lab();
+        let closed = root.join("a/deep");
+        std::fs::set_permissions(&closed, Permissions::from_mode(0o000)).unwrap();
+        let top = Dir::open(&root).unwrap();
+        walk(&top, Order::Any, &mut |_| Ok(true)).unwrap();
+        let told = walk_all(&top, Order::Any, &mut |_| Ok(true)).unwrap_err();
+        assert_eq!(told.kind(), ErrorKind::PermissionDenied);
+        assert!(
+            told.to_string().starts_with("/a/deep can't be read"),
+            "{told}"
+        );
+        let copy = spot(&root, Path::new("a")).unwrap();
+        assert!(
+            copy.copy_to(&spot(&root, Path::new("b")).unwrap(), false)
+                .is_err()
+        );
+        std::fs::set_permissions(&closed, Permissions::from_mode(0o755)).unwrap();
+        walk_all(&top, Order::Any, &mut |_| Ok(true)).unwrap();
     }
 
     #[test]

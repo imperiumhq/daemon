@@ -280,7 +280,7 @@ async fn finish(api: Arc<Api>, uuid: Uuid, spec: ServerSpec, form: Multipart) ->
         Err(e) => Err(e),
     };
     if ended.is_err() && api.manager.get(uuid).is_err() {
-        let _ = std::fs::remove_dir_all(api.manager.store.volume(uuid));
+        let _ = crate::within::remove_folder(&api.manager.store.volume(uuid));
     }
     incoming(|all| {
         if let Some(i) = all.get_mut(&uuid) {

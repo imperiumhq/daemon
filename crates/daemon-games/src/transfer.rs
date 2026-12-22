@@ -589,7 +589,7 @@ pub fn resume(api: &Arc<Api>) {
 
 fn drop_half(api: &Api, uuid: Uuid) {
     if api.manager.get(uuid).is_err() {
-        let _ = std::fs::remove_dir_all(api.manager.store.volume(uuid));
+        let _ = crate::within::remove_folder(&api.manager.store.volume(uuid));
         api.reporter.moved(uuid, Some(CUT_OFF));
         info!(server = %uuid, "removed the files of a move that was cut off");
     }
@@ -927,7 +927,7 @@ async fn move_in(
         Ok(files)
     });
     if moved.is_err() && api.manager.get(uuid).is_err() {
-        let _ = std::fs::remove_dir_all(&volume);
+        let _ = crate::within::remove_folder(&volume);
         let _ = std::fs::remove_file(arrived_file(api, uuid));
     }
     let _ = std::fs::remove_file(half);
