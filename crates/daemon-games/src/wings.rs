@@ -81,7 +81,7 @@ async fn mint(State(api): Shared, Json(body): Json<Mint>) -> Reply<Json<Value>> 
     free_volume(&api, spec.uuid)?;
     let now = crate::crash::now();
     let claims = Claims {
-        kind: Kind::Transfer,
+        kind: Kind::WingsTransfer,
         server: spec.uuid,
         exp: now + TOKEN_SECS,
         id: Uuid::new_v4(),
@@ -255,7 +255,7 @@ async fn receive(State(api): Shared, headers: HeaderMap, form: Multipart) -> Rep
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| Error::Invalid("the token is missing".into()))?;
     let claims = api.signer.verify(token, now)?;
-    if claims.kind != Kind::Transfer {
+    if claims.kind != Kind::WingsTransfer {
         return Err(Error::Invalid("that token is for something else".into()));
     }
     let uuid = claims.server;

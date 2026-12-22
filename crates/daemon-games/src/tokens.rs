@@ -21,6 +21,7 @@ pub enum Kind {
     BackupDownload,
     Upload,
     Transfer,
+    WingsTransfer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

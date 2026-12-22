@@ -54,7 +54,7 @@ pub async fn mint(
                 "a backup download token needs a backup".into(),
             ));
         }
-        Kind::Transfer => {
+        Kind::Transfer | Kind::WingsTransfer => {
             return Err(Error::Invalid(
                 "transfer tokens come from the receiving node's /api/transfers/token".into(),
             ));
@@ -77,7 +77,7 @@ pub async fn mint(
         Kind::Download => format!("/download/file?token={token}"),
         Kind::BackupDownload => format!("/download/backup?token={token}"),
         Kind::Upload => format!("/upload/file?token={token}"),
-        Kind::Transfer => format!("/api/transfers?token={token}"),
+        Kind::Transfer | Kind::WingsTransfer => format!("/api/transfers?token={token}"),
     };
     Ok(Json(
         json!({"token": token, "path": path, "expires_at": claims.exp}),
