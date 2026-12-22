@@ -333,6 +333,7 @@ async fn system(State(api): Shared) -> Json<Value> {
         "container_runtime": runtime,
         "allowed_mounts": api.manager.node().allowed_mounts,
         "features": features(&api),
+        "key_from": api.token.key_from(),
         "update": api.updates.progress(),
     });
     for (key, value) in crate::host::system(&api).await {

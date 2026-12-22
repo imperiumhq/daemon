@@ -126,6 +126,13 @@ impl Channel {
         self.0.passwords.load(Ordering::Relaxed)
     }
 
+    pub fn key_from(&self) -> &'static str {
+        match self.0.files.key {
+            Some(_) => "file",
+            None => "environment",
+        }
+    }
+
     pub fn identity(&self) -> Option<&Identity> {
         self.0.identity.get()
     }
@@ -244,7 +251,11 @@ async fn identity(State(api): Shared, Query(asked): Query<Asked>) -> Response {
         return Error::Invalid("nonce must be 64 hexadecimal characters".into()).into_response();
     }
     let proof = sign::identity(&api.token.key(), &asked.nonce, &identity.fingerprint);
-    Json(json!({"certificate": identity.pem, "proof": proof})).into_response()
+    let mut said = json!({"certificate": identity.pem, "proof": proof});
+    if let Some(vouch) = &identity.vouch {
+        said["vouch"] = json!({"was": vouch.was, "signature": vouch.signature});
+    }
+    Json(said).into_response()
 }
 
 #[derive(Deserialize)]

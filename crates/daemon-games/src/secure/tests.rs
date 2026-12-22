@@ -210,6 +210,7 @@ async fn the_node_proves_its_certificate_with_its_key() {
     let text = reqwest::get(url).await.unwrap().text().await.unwrap();
     let said: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(said["certificate"], json!(lab.pem));
+    assert_eq!(said.get("vouch"), None);
     let proof = said["proof"].as_str().unwrap();
     assert_eq!(proof, sign::identity(OLD, &nonce, &lab.fingerprint));
     assert_ne!(proof, sign::identity(NEW, &nonce, &lab.fingerprint));
@@ -219,6 +220,38 @@ async fn the_node_proves_its_certificate_with_its_key() {
     );
     assert!(!text.contains(OLD));
     assert_eq!(lab.plain("/api/identity?nonce=abc", "").await, 400);
+}
+
+#[tokio::test]
+async fn a_renewed_certificate_comes_with_its_signature() {
+    let lab = Lab::start(CONF, Some(REMOTE)).await;
+    let renewed = Identity::renew(lab.dir.path()).unwrap();
+    let again = channel(lab.dir.path(), None);
+    again.show(Identity::open(lab.dir.path()).unwrap());
+    let api = crate::transfer::tests::api_with(lab.dir.path(), None, again);
+    let asked = Query(Asked {
+        nonce: "ab".repeat(32),
+    });
+    let reply = identity(State(api), asked).await;
+    let body = axum::body::to_bytes(reply.into_body(), 65_536).await;
+    let said: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    let vouch = renewed.vouch.unwrap();
+    assert_eq!(vouch.was, lab.fingerprint);
+    assert_eq!(
+        said["vouch"],
+        json!({"was": vouch.was, "signature": vouch.signature})
+    );
+}
+
+#[tokio::test]
+async fn the_panel_is_told_where_the_key_lives() {
+    let lab = Lab::start(CONF, None).await;
+    let url = lab.url("http", "/api/system");
+    let reply = reqwest::Client::new().get(url).bearer_auth(OLD).send();
+    let text = reply.await.unwrap().text().await.unwrap();
+    let said: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(said["key_from"], "file");
+    assert_eq!(Channel::from(OLD).key_from(), "environment");
 }
 
 #[tokio::test]
