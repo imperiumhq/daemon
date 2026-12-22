@@ -310,6 +310,12 @@ impl Dir {
         .map(|fd| Self { fd })
     }
 
+    /// The folder this one is in right now, wherever that is. Only for going
+    /// back to a folder that was open before: compare its `identity`.
+    pub fn parent(&self) -> io::Result<Self> {
+        open_at(self.raw(), c"..", libc::O_RDONLY | libc::O_DIRECTORY, 0).map(|fd| Self { fd })
+    }
+
     /// The folder at `relative` below this one: plain names only, and no
     /// part of it a link.
     pub fn descend(&self, relative: &Path) -> io::Result<Self> {
