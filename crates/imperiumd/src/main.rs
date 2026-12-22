@@ -141,6 +141,7 @@ enum GamesCommand {
         disk_mib: u64,
     },
     Fingerprint,
+    RenewCertificate,
     Egg {
         file: PathBuf,
         #[arg(long = "var")]
@@ -275,6 +276,9 @@ fn main() {
         Command::Games {
             command: GamesCommand::Fingerprint,
         } => cli::games::fingerprint(paths),
+        Command::Games {
+            command: GamesCommand::RenewCertificate,
+        } => cli::games::renew_certificate(paths),
         Command::Games {
             command: GamesCommand::Egg { file, vars, image },
         } => cli::games::egg(&file, &vars, image.as_deref()),

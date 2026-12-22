@@ -141,6 +141,14 @@ pub fn fingerprint(paths: Paths) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn renew_certificate(paths: Paths) -> anyhow::Result<()> {
+    let identity = Identity::renew(&paths.config_dir)?;
+    println!("new fingerprint: {}", identity.fingerprint);
+    println!("the old certificate signed it, so the panel takes it by itself");
+    println!("start using it with: systemctl restart imperiumd");
+    Ok(())
+}
+
 fn under_systemd(paths: &Paths) -> bool {
     std::env::var_os("INVOCATION_ID").is_some()
         && super::require_root("updating").is_ok()
