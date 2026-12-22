@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use daemon_core::safefs::Stat;
+
 use crate::within::{self, Last, Spot};
 
 pub mod ini;
@@ -663,69 +665,109 @@ fn read(spot: &Spot) -> std::io::Result<String> {
     Ok(content)
 }
 
-pub fn apply(
-    configs: &[ServerConfigurationFile],
+fn mistake(line: Option<u64>) -> anyhow::Error {
+    match line {
+        Some(line) => anyhow::anyhow!("there is a mistake in it near line {line}"),
+        None => anyhow::anyhow!("there is a mistake in it"),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub written: Vec<String>,
+    pub left_alone: Vec<(String, String)>,
+}
+
+pub fn apply(configs: &[ServerConfigurationFile], volume: &Path, server: &Context) -> Applied {
+    let mut applied = Applied::default();
+    for config in configs {
+        let file = config.file.to_string();
+        match apply_one(config, volume, server) {
+            Ok(true) => applied.written.push(file),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(server = %server.uuid, %file, error = %e, "configuration file was left alone");
+                applied.left_alone.push((file, e.to_string()));
+            }
+        }
+    }
+    applied
+}
+
+fn apply_one(
+    config: &ServerConfigurationFile,
     volume: &Path,
     server: &Context,
-) -> Result<Vec<String>, anyhow::Error> {
-    let mut written = Vec::new();
-    for config in configs {
-        let Some(path) = inside(volume, &config.file) else {
-            tracing::warn!(server = %server.uuid, file = %config.file, "configuration file is outside the server");
-            continue;
-        };
-        let there = within::spot(volume, &path);
-        let content = match there.as_ref().map(|spot| (spot, spot.stat())) {
-            Ok((spot, Ok(stat))) if stat.is_file() => {
-                if stat.size > MAX_CONFIGURATION_FILE_SIZE {
-                    tracing::warn!(server = %server.uuid, file = %config.file, "configuration file is too big to edit");
-                    continue;
-                }
-                match read(spot) {
-                    Ok(content) => content,
-                    Err(err) => {
-                        tracing::warn!(server = %server.uuid, file = %config.file, error = %err, "configuration file can't be read");
-                        continue;
-                    }
-                }
+) -> Result<bool, anyhow::Error> {
+    let Some(path) = inside(volume, &config.file) else {
+        anyhow::bail!("it is outside the server");
+    };
+    let there = within::spot(volume, &path).and_then(|spot| Ok((spot.stat()?, spot)));
+    let (before, content) = match there {
+        Ok((stat, spot)) if stat.is_file() => {
+            if stat.size > MAX_CONFIGURATION_FILE_SIZE {
+                anyhow::bail!("it is too big to edit");
             }
-            _ if config.create_new => String::new(),
-            _ => continue,
-        };
-        let updated = match config.parser {
-            ServerConfigurationFileParser::Properties => {
-                properties::PropertiesFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::Json => {
-                json::JsonFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::Yaml => {
-                yaml::YamlFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::Ini => {
-                ini::IniFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::Xml => {
-                xml::XmlFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::File => {
-                plain::PlainFileParser::process_file(&content, config, server)?
-            }
-            ServerConfigurationFileParser::Toml => {
-                toml::TomlFileParser::process_file(&content, config, server)?
-            }
-        };
-        let full = volume.join(&path);
-        if let Some(parent) = full.parent() {
-            crate::owner::make_dirs(volume, parent)?;
+            let content = read(&spot).map_err(|e| match e.kind() {
+                std::io::ErrorKind::InvalidData => anyhow::anyhow!("it isn't plain text"),
+                _ => e.into(),
+            })?;
+            (Some(stat), content)
         }
-        within::spot(volume, &path)?
-            .overwrite(0o644)?
-            .write_all(&updated)?;
-        crate::owner::hand_over(volume, &full);
-        written.push(config.file.to_string());
+        Ok(_) => anyhow::bail!("it isn't a plain file"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) if config.create_new => (None, String::new()),
+        Err(_) => return Ok(false),
+    };
+    let updated = match config.parser {
+        ServerConfigurationFileParser::Properties => {
+            properties::PropertiesFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::Json => {
+            json::JsonFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::Yaml => {
+            yaml::YamlFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::Ini => {
+            ini::IniFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::Xml => {
+            xml::XmlFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::File => {
+            plain::PlainFileParser::process_file(&content, config, server)?
+        }
+        ServerConfigurationFileParser::Toml => {
+            toml::TomlFileParser::process_file(&content, config, server)?
+        }
+    };
+    let full = volume.join(&path);
+    if let Some(parent) = full.parent() {
+        crate::owner::make_dirs(volume, parent)?;
     }
-    Ok(written)
+    if before.is_none() || updated != content.as_bytes() {
+        replace(&within::spot(volume, &path)?, before.as_ref(), &updated)?;
+        crate::owner::hand_over(volume, &full);
+    }
+    Ok(true)
+}
+
+fn replace(spot: &Spot, before: Option<&Stat>, content: &[u8]) -> std::io::Result<()> {
+    let draft = spot.beside(format!(".{}.draft", uuid::Uuid::new_v4().simple()))?;
+    let write = || {
+        let mut file = draft.create(0o600)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        draft.chmod(before.map_or(0o644, |stat| stat.permissions() & 0o777))?;
+        if let Some(stat) = before.filter(|_| crate::owner::running_as_root()) {
+            draft.chown((stat.uid, stat.gid))?;
+        }
+        draft.rename(spot)
+    };
+    write().inspect_err(|_| {
+        let _ = draft.remove_file();
+    })
 }
 
 pub trait ProcessConfigurationFileParser {
@@ -931,8 +973,9 @@ mod tests {
             "../escape.txt": {"parser": "file", "find": {"a": "b"}}
         });
         let configs = from_egg(&files);
-        let written = apply(&configs, dir.path(), &server).unwrap();
-        assert_eq!(written.len(), 2);
+        let applied = apply(&configs, dir.path(), &server);
+        assert_eq!(applied.written.len(), 2);
+        assert_eq!(applied.left_alone.len(), 1);
         let props = std::fs::read_to_string(dir.path().join("server.properties")).unwrap();
         assert!(props.contains("server-port=25565"));
         assert!(props.contains("server-ip=0.0.0.0"));
@@ -940,6 +983,60 @@ mod tests {
         let yml = std::fs::read_to_string(dir.path().join("config/app.yml")).unwrap();
         assert!(yml.contains("25565"));
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn a_file_with_a_mistake_stays_as_it_is_and_the_others_are_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken = [
+            ("a.toml", "motd = \"hi\"\nsecret = \"no end\nport = 1\n"),
+            ("b.yml", "motd: hi\nlist: [1, 2\nsecret: x\n"),
+            ("c.json", "{\n  \"secret\": 1,,\n}"),
+            ("d.xml", "<a><secret></a>"),
+        ];
+        let mut files = serde_json::Map::new();
+        for (name, content) in broken {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            let parser = match name.rsplit_once('.').unwrap().1 {
+                "yml" => "yaml",
+                other => other,
+            };
+            files.insert(
+                name.into(),
+                serde_json::json!({"parser": parser, "find": {"port": "25565"}}),
+            );
+        }
+        std::fs::write(dir.path().join("e.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        files.insert(
+            "e.bin".into(),
+            serde_json::json!({"parser": "json", "find": {"port": "25565"}}),
+        );
+        std::fs::write(dir.path().join("good.json"), "{\"kept\": true}").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(dir.path().join("good.json"), mode).unwrap();
+        files.insert(
+            "good.json".into(),
+            serde_json::json!({"parser": "json", "find": {"port": "25565"}}),
+        );
+        let configs = from_egg(&serde_json::Value::Object(files));
+        let applied = apply(&configs, dir.path(), &Context::mock());
+        assert_eq!(applied.written, ["good.json"]);
+        assert_eq!(applied.left_alone.len(), 5, "{:?}", applied.left_alone);
+        for (name, why) in &applied.left_alone {
+            assert!(!why.contains("secret"), "{name}: {why}");
+        }
+        assert!(applied.left_alone[0].1.contains("near line 2"));
+        for (name, content) in broken {
+            let now = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(now, content, "{name}");
+        }
+        let good = std::fs::read_to_string(dir.path().join("good.json")).unwrap();
+        assert!(good.contains("kept") && good.contains("25565"));
+        let meta = std::fs::metadata(dir.path().join("good.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
     }
 
     #[test]

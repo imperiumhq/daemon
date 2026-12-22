@@ -19,9 +19,11 @@ impl super::ProcessConfigurationFileParser for YamlFileParser {
             match serde_saphyr::from_str_with_options(content, super::yaml_deserialize_options()) {
                 Ok(json) => json,
                 Err(err) if super::is_yaml_limit_error(&err) => {
-                    return Err(anyhow::anyhow!("yaml exceeds parsing limits: {err}"));
+                    return Err(anyhow::anyhow!("its yaml exceeds the limits"));
                 }
-                Err(_) => serde_json::Value::Object(serde_json::Map::new()),
+                Err(err) => {
+                    return Err(super::mistake(err.location().map(|at| at.line())));
+                }
             }
         };
 

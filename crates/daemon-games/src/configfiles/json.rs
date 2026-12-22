@@ -17,8 +17,7 @@ impl super::ProcessConfigurationFileParser for JsonFileParser {
         let mut json = if content.trim().is_empty() {
             serde_json::Value::Object(serde_json::Map::new())
         } else {
-            serde_json::from_str(content)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+            serde_json::from_str(content).map_err(|e| super::mistake(Some(e.line() as u64)))?
         };
 
         for replacement in &config.replace {

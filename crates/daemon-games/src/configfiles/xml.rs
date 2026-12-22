@@ -48,7 +48,8 @@ impl super::ProcessConfigurationFileParser for XmlFileParser {
 
         check_nesting_depth(content)?;
 
-        let mut root = xmltree::Element::parse(content.as_bytes())?;
+        let mut root =
+            xmltree::Element::parse(content.as_bytes()).map_err(|_| super::mistake(None))?;
 
         for replacement in &config.replace {
             let resolved = super::ResolvedReplacement::new(server, replacement, true)?;

@@ -3,6 +3,11 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 
 pub struct TomlFileParser;
 
+fn line_of(content: &str, at: usize) -> u64 {
+    let before = content.as_bytes().iter().take(at);
+    before.filter(|b| **b == b'\n').count() as u64 + 1
+}
+
 impl super::ProcessConfigurationFileParser for TomlFileParser {
     fn process_file(
         content: &str,
@@ -14,7 +19,9 @@ impl super::ProcessConfigurationFileParser for TomlFileParser {
         let mut doc = if content.trim().is_empty() {
             DocumentMut::new()
         } else {
-            content.parse::<DocumentMut>().unwrap_or_default()
+            content
+                .parse::<DocumentMut>()
+                .map_err(|e| super::mistake(e.span().map(|at| line_of(content, at.start))))?
         };
 
         for replacement in &config.replace {

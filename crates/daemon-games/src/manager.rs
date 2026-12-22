@@ -657,15 +657,16 @@ impl Manager {
         })
         .await;
         match result {
-            Ok(Ok(files)) if !files.is_empty() => server
-                .console
-                .emit(Event::Daemon(format!("updated {}", files.join(", ")))),
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                warn!(server = %server.uuid, error = %e, "couldn't update config files");
-                server
-                    .console
-                    .emit(Event::Daemon(format!("couldn't update config files: {e}")));
+            Ok(applied) => {
+                let say = |line: String| server.console.emit(Event::Daemon(line));
+                if !applied.written.is_empty() {
+                    say(format!("updated {}", applied.written.join(", ")));
+                }
+                for (file, why) in applied.left_alone {
+                    say(format!(
+                        "{file} was left as it is, {why}. Settings like the port may be missing in it"
+                    ));
+                }
             }
             Err(e) => warn!(server = %server.uuid, error = %e, "config file task failed"),
         }
