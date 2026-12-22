@@ -12,6 +12,7 @@ use crate::server::Condition;
 use crate::stats::Stats;
 
 pub const HISTORY_LINES: usize = 500;
+const LONGEST_LINE: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "event", content = "args", rename_all = "snake_case")]
@@ -105,6 +106,33 @@ struct Inner {
     ready: Option<Ready>,
 }
 
+fn half_a_letter(raw: &[u8]) -> usize {
+    let tail = raw.iter().rev().take(3).enumerate();
+    for (n, byte) in tail {
+        let needs = match byte {
+            0x80..=0xbf => continue,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 0,
+        };
+        return if needs > n + 1 { n + 1 } else { 0 };
+    }
+    0
+}
+
+fn split(raw: &[u8], lines: &mut Vec<String>) {
+    let end = raw.iter().rposition(|b| !matches!(b, b'\n' | b'\r'));
+    let text = String::from_utf8_lossy(&raw[..end.map_or(0, |end| end + 1)]);
+    let mut rest = text.as_ref();
+    while rest.len() > LONGEST_LINE {
+        let (now, later) = rest.split_at(rest.floor_char_boundary(LONGEST_LINE));
+        lines.push(now.to_string());
+        rest = later;
+    }
+    lines.push(rest.to_string());
+}
+
 impl Console {
     pub fn new(server: Uuid, frames: Option<mpsc::Sender<StreamFrame>>) -> Self {
         let (events, _) = broadcast::channel(1024);
@@ -138,15 +166,16 @@ impl Console {
     }
 
     pub fn preload(&self, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
+        let mut lines = Vec::new();
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            split(line, &mut lines);
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        for line in text.lines() {
+        for line in lines {
             if inner.history.len() == HISTORY_LINES {
                 inner.history.pop_front();
             }
-            inner
-                .history
-                .push_back(line.trim_end_matches('\r').to_string());
+            inner.history.push_back(line);
         }
     }
 
@@ -163,18 +192,15 @@ impl Console {
     pub fn push_bytes(&self, bytes: &[u8]) {
         let lines = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner.partial.extend_from_slice(bytes);
             let mut lines = Vec::new();
-            while let Some(end) = inner.partial.iter().position(|b| *b == b'\n') {
-                let raw: Vec<u8> = inner.partial.drain(..=end).collect();
-                let line = String::from_utf8_lossy(&raw)
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
-                lines.push(line);
-            }
-            if inner.partial.len() > 64 * 1024 {
-                let raw: Vec<u8> = std::mem::take(&mut inner.partial);
-                lines.push(String::from_utf8_lossy(&raw).into_owned());
+            for piece in bytes.split_inclusive(|b| *b == b'\n') {
+                inner.partial.extend_from_slice(piece);
+                let whole = piece.ends_with(b"\n");
+                if whole || inner.partial.len() >= LONGEST_LINE {
+                    let end = inner.partial.len() - half_a_letter(&inner.partial);
+                    let rest = inner.partial.split_off(end);
+                    split(&std::mem::replace(&mut inner.partial, rest), &mut lines);
+                }
             }
             lines
         };
@@ -189,7 +215,11 @@ impl Console {
             std::mem::take(&mut inner.partial)
         };
         if !rest.is_empty() {
-            self.line(String::from_utf8_lossy(&rest).into_owned());
+            let mut lines = Vec::new();
+            split(&rest, &mut lines);
+            for line in lines {
+                self.line(line);
+            }
         }
     }
 
@@ -261,6 +291,32 @@ mod tests {
         assert!(rx.try_recv().is_err());
         console.flush();
         assert_eq!(rx.try_recv().unwrap(), Event::Console("partial".into()));
+    }
+
+    #[test]
+    fn long_lines_come_in_parts_and_nothing_is_lost() {
+        let console = Console::new(Uuid::new_v4(), None);
+        let long = "é".repeat(LONGEST_LINE);
+        console.push_bytes(format!("{long}\r\nnext\n\nlast\n").as_bytes());
+        let all = console.history(usize::MAX);
+        assert!(all.iter().all(|line| line.len() <= LONGEST_LINE));
+        assert_eq!(all.concat(), format!("{long}nextlast"));
+        let console = Console::new(Uuid::new_v4(), None);
+        for piece in long.as_bytes().chunks(LONGEST_LINE + 1) {
+            console.push_bytes(piece);
+        }
+        console.flush();
+        assert_eq!(console.history(usize::MAX).concat(), long);
+        let broken = Console::new(Uuid::new_v4(), None);
+        for _ in 0..100 {
+            broken.push_bytes(&[0xff; 1000]);
+        }
+        broken.flush();
+        let all = broken.history(usize::MAX);
+        assert!(all.iter().all(|line| line.len() <= LONGEST_LINE));
+        assert_eq!(all.concat().chars().count(), 100_000);
+        console.push_bytes(&vec![b'\n'; 1_000_000]);
+        assert_eq!(console.history(usize::MAX).len(), HISTORY_LINES);
     }
 
     #[test]
