@@ -37,6 +37,11 @@ pub struct Target {
     address: Option<String>,
     #[arg(long)]
     api_url: Option<String>,
+    #[arg(
+        long,
+        help = "Go on with an older panel on http, although others can read the key of this machine on the way and control it"
+    )]
+    allow_readable_key: bool,
 }
 
 impl Target {
@@ -50,6 +55,7 @@ impl Target {
             api_url: self.api_url,
             only,
             yes,
+            allow_readable_key: self.allow_readable_key,
         }
     }
 }

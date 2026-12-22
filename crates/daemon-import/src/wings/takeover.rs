@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use daemon_core::{BuildInfo, Paths};
 use daemon_games::model::ServerSpec;
-use daemon_games::report::panel::Panel;
-use daemon_games::secure::{Channel, Files};
+use daemon_games::report::panel::{unread, Panel};
+use daemon_games::secure::cert::Identity;
+use daemon_games::secure::{sign, with_flag, Channel, Files, ONLY};
 use daemon_games::settings::{write_private, Settings};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use super::config::WingsConfig;
 use super::journal::{Entry, Journal, Place};
 use super::prepare;
-use super::remote::{Http, Known, Ours, Paired, Plan, Reach, Wings};
+use super::remote::{signs, Http, Known, Ours, Paired, Plan, Reach, Wings};
 use super::roll::{hand_over, Outcome};
 
 const UNIT: &str = "imperiumd.service";
@@ -40,6 +41,14 @@ pub struct Options {
     pub api_url: Option<String>,
     pub only: Vec<String>,
     pub yes: bool,
+    pub allow_readable_key: bool,
+}
+
+fn safe_way(options: &Options) -> anyhow::Result<()> {
+    if signs(&options.token) || unread(&options.panel) || options.allow_readable_key {
+        return Ok(());
+    }
+    anyhow::bail!("this panel is reached over http and is too old to pair without sending the key of this machine. Anyone between this machine and the panel could read that key and control this machine with it. Give the panel https or update it, then copy the command again. To go on anyway, add --allow-readable-key")
 }
 
 struct Ready {
@@ -93,6 +102,7 @@ fn facts(config: &WingsConfig, on_wings: &[Known]) -> Value {
 }
 
 async fn ready(options: &Options) -> anyhow::Result<Ready> {
+    safe_way(options)?;
     let config = WingsConfig::read(&options.config)?;
     if !unit_exists(WINGS) {
         anyhow::bail!("there is no wings.service on this machine. Only Wings that was installed as a systemd service can be taken over; move the servers from the panel instead");
@@ -105,7 +115,7 @@ async fn ready(options: &Options) -> anyhow::Result<Ready> {
     }
     let wings = Wings(Http::new(&config.api_url(), &config.token, "Wings", true)?);
     let on_wings = wings.list().await?;
-    let panel = Http::new(&options.panel, &options.token, "the panel", false)?;
+    let panel = Http::panel(&options.panel, &options.token)?;
     let plan: Plan = panel
         .ask(
             "/api/import/takeover/plan",
@@ -174,8 +184,14 @@ fn describe(r: &Ready, options: &Options) {
     for name in &r.strangers {
         println!("  warning:   {name} is not in Imperium. Sync the import again, or Wings has to keep running for it");
     }
-    if options.panel.starts_with("http://") {
-        println!("  warning:   the panel is reached over http, so others on the way can read the key it hands out here. The panel changes that key once it reaches this machine encrypted");
+    if !unread(&options.panel) {
+        println!(
+            "  warning:   {}",
+            match signs(&options.token) {
+                true => "the panel is reached over http, so others on the way can read the settings of these servers. The key of this machine is not sent",
+                false => "the panel is reached over http, so others on the way can read the key it hands out here, and control this machine with it",
+            }
+        );
     }
     println!(
         "  note:      the panel reaches imperiumd on port {} and encrypts that connection by itself, so the port has to be open for the panel",
@@ -383,6 +399,7 @@ async fn install(paths: &Paths, options: &Options, r: &Ready) -> anyhow::Result<
         .clone()
         .or_else(|| r.plan.node.address.clone())
         .unwrap_or_default();
+    let safe = signs(&options.token);
     let api_url = match (&options.api_url, address.is_empty()) {
         (Some(url), _) => url.trim_end_matches('/').to_string(),
         (None, false) => format!("http://{address}:{}", options.port),
@@ -391,17 +408,19 @@ async fn install(paths: &Paths, options: &Options, r: &Ready) -> anyhow::Result<
         ),
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let paired: Paired = r
-        .panel
-        .ask(
-            "/api/import/takeover/pair",
-            &json!({"wingsUuid": r.config.uuid, "apiUrl": api_url, "version": BuildInfo::current().version, "cpuThreads": threads}),
-        )
-        .await?;
+    let mut wish = json!({"wingsUuid": r.config.uuid, "apiUrl": api_url, "version": BuildInfo::current().version, "cpuThreads": threads});
+    let nonce = sign::nonce();
+    if safe {
+        wish["apiUrl"] = json!(encrypted(&api_url));
+        wish["certificate"] = json!(Identity::open(&paths.config_dir)?.pem);
+        wish["nonce"] = json!(nonce);
+    }
+    let paired: Paired = r.panel.ask("/api/import/takeover/pair", &wish).await?;
+    let key = paired.key(&options.token, &nonce)?;
     let journal = Journal {
         panel: options.panel.clone(),
         token: options.token.clone(),
-        key: paired.token.clone(),
+        key: key.clone(),
         node: paired.node_uuid,
         wings_config: options.config.clone(),
         port: options.port,
@@ -409,10 +428,14 @@ async fn install(paths: &Paths, options: &Options, r: &Ready) -> anyhow::Result<
         servers: BTreeMap::new(),
     };
     journal.save(&paths.state_dir)?;
-    write_private(&token_file, &paired.token)?;
+    write_private(&token_file, &key)?;
     write_private(
         &paths.config_dir.join("node.conf"),
-        &prepare::node_conf(&options.panel, paired.node_uuid, &address),
+        &with_flag(
+            &prepare::node_conf(&options.panel, paired.node_uuid, &address),
+            ONLY,
+            safe,
+        ),
     )?;
     save_settings(paths, &settings)?;
     if !host_key(&r.config, &data)? {
@@ -421,6 +444,13 @@ async fn install(paths: &Paths, options: &Options, r: &Ready) -> anyhow::Result<
     std::fs::write(paths.systemd_unit(), prepare::unit(&paths.binary))?;
     println!("  paired with {}", options.panel);
     Ok(journal)
+}
+
+fn encrypted(url: &str) -> String {
+    match url.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => url.to_string(),
+    }
 }
 
 fn wanted(only: &[String], spec: &ServerSpec) -> bool {
@@ -621,7 +651,7 @@ pub async fn rollback(paths: &Paths, leave_new: bool, yes: bool) -> anyhow::Resu
         return Ok(());
     }
     println!();
-    let panel = Http::new(&journal.panel, &journal.token, "the panel", false)?;
+    let panel = Http::panel(&journal.panel, &journal.token)?;
     report(&panel, own_voice(paths), "rolling_back", &journal, None).await;
     let here = ours(paths, journal.port)?;
     let mut settings = saved_settings(paths)?;
@@ -746,6 +776,41 @@ mod tests {
         .unwrap();
         let own = own_voice(&paths).unwrap();
         assert_eq!(own.url(), "https://panel.example.com");
+    }
+
+    #[test]
+    fn a_key_is_only_sent_readable_when_someone_says_so() {
+        let options = |panel: &str, token: &str, allow_readable_key| Options {
+            panel: panel.into(),
+            token: token.into(),
+            config: PathBuf::new(),
+            port: 8090,
+            address: None,
+            api_url: None,
+            only: Vec::new(),
+            yes: true,
+            allow_readable_key,
+        };
+        let far = "http://203.0.113.9";
+        let why = safe_way(&options(far, "older", false)).unwrap_err();
+        assert!(why.to_string().contains("--allow-readable-key"));
+        assert!(safe_way(&options("http://panel.example.com", "older", false)).is_err());
+        assert!(safe_way(&options(far, "older", true)).is_ok());
+        assert!(safe_way(&options(far, "imp2_new", false)).is_ok());
+        assert!(safe_way(&options("https://panel.example.com", "older", false)).is_ok());
+        assert!(safe_way(&options("http://127.0.0.1:3080", "older", false)).is_ok());
+    }
+
+    #[test]
+    fn a_paired_machine_is_reached_encrypted_from_the_start() {
+        assert_eq!(encrypted("http://10.0.0.2:8090"), "https://10.0.0.2:8090");
+        assert_eq!(encrypted("https://a.example:1"), "https://a.example:1");
+        let conf = prepare::node_conf("http://203.0.113.9", Uuid::from_u128(1), "10.0.0.2");
+        assert!(daemon_games::secure::flag(
+            &with_flag(&conf, ONLY, true),
+            ONLY
+        ));
+        assert_eq!(with_flag(&conf, ONLY, false), conf);
     }
 
     #[test]
