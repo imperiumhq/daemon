@@ -469,6 +469,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_ends_in_the_folder_it_began_in() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("vol");
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mod.jar", listener.local_addr().unwrap());
+        let (volume, outside) = (root.clone(), base.join("outside"));
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+            while left(&volume.join("mods")).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::rename(volume.join("mods"), volume.join("moved")).unwrap();
+            std::os::unix::fs::symlink(outside, volume.join("mods")).unwrap();
+            socket.write_all(b"mod").await.unwrap();
+        });
+        let files = VolumeFiles::new(root.clone());
+        let none = Expected::default();
+        pull(&files, "/mods", &url, None, none, 1024, true)
+            .await
+            .unwrap();
+        serving.await.unwrap();
+        assert_eq!(left(&root.join("moved")), ["mod.jar"]);
+        assert!(left(&base.join("outside")).is_empty());
+    }
+
+    #[tokio::test]
     async fn digests_are_checked_and_reported_truthfully() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();

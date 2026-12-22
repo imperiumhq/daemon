@@ -634,7 +634,7 @@ mod tests {
         let (dir, files) = volume();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(base.join("outside")).unwrap();
-        for target in [base.join("outside"), PathBuf::from("../outside")] {
+        for target in [base.join("outside"), PathBuf::from("../../outside")] {
             let mut tar = tar::Builder::new(Vec::new());
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
