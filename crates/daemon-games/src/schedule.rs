@@ -225,7 +225,8 @@ impl Schedules {
     }
 
     fn turn(&self, id: Uuid) -> Option<Turn<'_>> {
-        lock(&self.running).insert(id).then_some(Turn(self, id))
+        let free = lock(&self.running).insert(id);
+        free.then(|| Turn(self, id))
     }
 
     fn file(&self, server: Uuid) -> PathBuf {
@@ -802,6 +803,23 @@ mod tests {
         reporter.close().await;
         let after = lab.add("0 4 * * *", Some("Asia/Kolkata"), "x");
         assert_eq!(lab.shown(after).timezone.as_deref(), Some("Asia/Kolkata"));
+    }
+
+    #[tokio::test]
+    async fn a_schedule_that_is_still_running_does_not_stop_the_others() {
+        let lab = lab().await;
+        let id = lab.add("0 4 * * *", None, "x");
+        let schedules = Arc::clone(&lab.runner.schedules);
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = schedules.turn(id);
+            let second = schedules.turn(id).is_none();
+            let still = schedules.busy();
+            drop(first);
+            let _ = done.send((second, still, schedules.turn(id).is_some()));
+        });
+        let told = told.recv_timeout(Duration::from_secs(10));
+        assert_eq!(told.expect("it hangs"), (true, true, true));
     }
 
     fn sample() -> Schedule {
