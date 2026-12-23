@@ -3,6 +3,7 @@ set -euo pipefail
 
 : "${TAG:?}" "${REPOSITORY:?}" "${GH_TOKEN:?}"
 action=${ACTION:-publish}
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "error: $TAG is not a release tag" >&2; exit 1; }
 work=${WORK:-work}
 version=${TAG#v}
 if [ "$action" = withdraw ] && [ -n "${WITHDRAW_VERSION:-}" ]; then version=${WITHDRAW_VERSION#v}; fi
@@ -35,7 +36,7 @@ image() {
   part=$1
   repo=imperiumhq/$part
   name=ghcr.io/$repo
-  commit=$(gh api "repos/$repo/commits/tags/$TAG" --jq .sha)
+  commit=$(gh api "repos/$repo/commits/refs/tags/$TAG" --jq .sha)
   gh release download "$TAG" --repo "$repo" --pattern image.json --dir "$work/$part"
   jq -e --arg v "$version" --arg i "$name" '.version == $v and .image == $i' "$work/$part/image.json" >/dev/null || die "image.json of $repo is for something else"
   said=$(jq -er .digest "$work/$part/image.json")
@@ -59,7 +60,7 @@ sum() { awk -v f="imperiumd-$TAG-linux-$1" '$2 == f {print $1}' "$work/daemon/SH
 
 api=$(image api)
 panel=$(image panel)
-daemon=$(jq -cn --arg commit "$(gh api "repos/$REPOSITORY/commits/tags/$TAG" --jq .sha)" --arg amd64 "$(sum amd64)" --arg arm64 "$(sum arm64)" '$ARGS.named')
+daemon=$(jq -cn --arg commit "$(gh api "repos/$REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" --arg amd64 "$(sum amd64)" --arg arm64 "$(sum arm64)" '$ARGS.named')
 
 jq -cnS --arg action publish --arg version "$version" --arg min_from "${MIN_FROM:-}" --arg layout "${LAYOUT:-1}" --arg previous "$previous" \
   --argjson api "$api" --argjson panel "$panel" --argjson daemon "$daemon" '$ARGS.named'
