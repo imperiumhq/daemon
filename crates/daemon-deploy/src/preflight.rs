@@ -259,7 +259,7 @@ mod tests {
         );
         assert!(failure.next_step.is_some());
         assert!(space_failure("x", Path::new("/"), MIN_FREE_BYTES).is_none());
-        assert!(available_bytes(Path::new("/")).is_some_and(|b| b > 0));
+        assert!(available_bytes(&std::env::temp_dir()).is_some_and(|b| b > 0));
         assert!(available_bytes(Path::new("/no/such/folder")).is_none());
     }
 }
