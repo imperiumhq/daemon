@@ -987,6 +987,15 @@ mod tests {
             ]),
         );
         let _other = lab.runner.backups.remote.line.place(uuid).unwrap();
+        let strict = lab.plan(
+            uuid,
+            serde_json::json!([
+                {"action": "delete_files", "files": ["old.gz"]},
+                {"action": "backup"}
+            ]),
+        );
+        let run = lab.runner.run(uuid, strict).await.unwrap();
+        assert!(run.skipped && files.read("old.gz").is_ok());
         assert!(lab.runner.run(uuid, id).await.unwrap().ok);
         assert_eq!(lab.kept(uuid), 0);
         assert!(files.read("old.gz").is_err());
