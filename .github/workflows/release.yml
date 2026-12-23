@@ -14,7 +14,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v*-list.*"]
 
 # Only the publish job gets to write, and only it sees the signing key and
 # deploy token. The build job sees just the Sentry DSN, which ships inside

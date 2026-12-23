@@ -8,6 +8,9 @@ on:
         type: choice
         options: [publish, withdraw]
         default: publish
+      release:
+        description: "Publish: the release tag, like v1.2.3 (empty for the tag this runs on)"
+        default: ""
       min_from:
         description: "Publish: oldest version that can update straight to this one, like 1.2.3 (empty for any)"
         default: ""
@@ -34,7 +37,7 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ inputs.release || github.ref_name }}
   REPOSITORY: ${{ github.repository }}
   ACTION: ${{ inputs.action }}
   MIN_FROM: ${{ inputs.min_from }}
