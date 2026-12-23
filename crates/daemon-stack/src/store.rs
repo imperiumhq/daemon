@@ -187,8 +187,9 @@ impl Store {
 
     pub fn lock(&self) -> anyhow::Result<Flock<File>> {
         let file = File::create(self.root.join("lock"))?;
-        Flock::lock(file, FlockArg::LockExclusiveNonblock)
-            .map_err(|_| anyhow::anyhow!("another update or restore is already running. Try again in a minute"))
+        Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|_| {
+            anyhow::anyhow!("another update or restore is already running. Try again in a minute")
+        })
     }
 
     pub fn status(&self) -> Option<Status> {
