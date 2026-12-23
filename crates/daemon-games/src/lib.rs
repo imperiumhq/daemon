@@ -16,6 +16,7 @@ pub mod installer;
 pub mod jobs;
 mod kept;
 pub mod limits;
+pub mod line;
 pub mod links;
 pub mod logs;
 pub mod manager;

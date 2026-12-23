@@ -9,6 +9,7 @@ use daemon_state::State;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::line::Turn;
 use crate::{Error, Result};
 
 #[derive(Clone)]
@@ -81,7 +82,18 @@ impl Backups {
     }
 
     pub async fn take(&self, uuid: Uuid, volume: PathBuf, reason: &str) -> Result<Manifest> {
-        let estimate = crate::quota::measure(&volume);
+        let turn = self.remote.line.place(uuid)?.turn().await?;
+        self.take_in(&turn, uuid, volume, reason).await
+    }
+
+    pub async fn take_in(
+        &self,
+        turn: &Arc<Turn>,
+        uuid: Uuid,
+        volume: PathBuf,
+        reason: &str,
+    ) -> Result<Manifest> {
+        let room = self.remote.room(turn, &volume).await?;
         let strategy = Strategy::Files {
             paths: vec![volume.clone()],
         };
@@ -93,7 +105,7 @@ impl Backups {
                 &service,
                 &strategy,
                 reason,
-                estimate,
+                room.bytes(),
                 &mut cancel,
                 &progress,
             )
@@ -102,6 +114,8 @@ impl Backups {
     }
 
     pub async fn restore(&self, uuid: Uuid, volume: PathBuf, id: &str) -> Result<Manifest> {
+        let turn = self.remote.line.place(uuid)?.turn().await?;
+        let _room = self.remote.room(&turn, &volume).await?;
         let strategy = Strategy::Files {
             paths: vec![volume.clone()],
         };
@@ -171,6 +185,8 @@ fn failed(f: Failure) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line::{Line, Space};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn backs_up_and_restores_a_volume() {
@@ -209,6 +225,78 @@ mod tests {
         backups.delete(uuid, &manifest.id).unwrap();
         assert!(backups.list(uuid).iter().all(|m| m.id != manifest.id));
         assert!(backups.delete(uuid, "../x").is_err());
+    }
+
+    fn with_free(root: PathBuf, gib: u64) -> Backups {
+        let mut backups = Backups::new(root, 3).unwrap();
+        backups.remote.line = Line::with_space(move |_| {
+            Some(Space {
+                total: 100 << 30,
+                free: gib << 30,
+            })
+        });
+        backups
+    }
+
+    #[tokio::test]
+    async fn a_restore_and_its_safety_backup_share_one_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = Backups::new(dir.path().join("backups"), 3).unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a"), b"before").unwrap();
+        let uuid = Uuid::new_v4();
+        let old = backups.take(uuid, volume.clone(), "manual").await.unwrap();
+        std::fs::write(volume.join("a"), b"after").unwrap();
+        let line = &backups.remote.line;
+        let mut turns = Vec::new();
+        for n in 0..2 {
+            let place = line.place(Uuid::from_u128(n)).unwrap();
+            turns.push(place.turn().await.unwrap());
+        }
+        let running = line.place(uuid).unwrap().turn().await.unwrap();
+        let mut restore = std::pin::pin!(backups.restore(uuid, volume.clone(), &old.id));
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut restore).await.is_err());
+        assert_eq!(std::fs::read(volume.join("a")).unwrap(), b"after");
+        drop(running);
+        let long = Duration::from_secs(30);
+        let restored = tokio::time::timeout(long, restore).await;
+        restored.expect("the restore waits for itself").unwrap();
+        assert_eq!(std::fs::read(volume.join("a")).unwrap(), b"before");
+        let kept = backups.list(uuid);
+        assert!(kept.iter().any(|m| m.reason == "pre-restore"));
+        assert!(!line.busy(uuid));
+    }
+
+    #[tokio::test]
+    async fn a_nearly_full_disk_takes_no_backup_of_any_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups");
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a"), b"before").unwrap();
+        let uuid = Uuid::new_v4();
+        let roomy = with_free(root.clone(), 50);
+        let old = roomy.take(uuid, volume.clone(), "manual").await.unwrap();
+        std::fs::write(volume.join("a"), b"after").unwrap();
+
+        let full = with_free(root.clone(), 5);
+        let archive = crate::remote::Adapter::Archive;
+        let refused = [
+            full.take(uuid, volume.clone(), "manual").await.err(),
+            full.remote.take(uuid, &volume, archive, "").await.err(),
+            full.restore(uuid, volume.clone(), &old.id).await.err(),
+        ];
+        for e in refused {
+            let e = e.unwrap();
+            assert_eq!(e.status(), 507, "{e}");
+            assert!(e.to_string().contains("too little free space"), "{e}");
+        }
+        assert_eq!(std::fs::read(volume.join("a")).unwrap(), b"after");
+        assert_eq!(full.list(uuid).len(), 1);
+        assert!(full.remote.list(uuid).is_empty() && !full.remote.line.busy(uuid));
+        assert_eq!(std::fs::read_dir(root.join("work")).unwrap().count(), 0);
     }
 
     #[tokio::test]

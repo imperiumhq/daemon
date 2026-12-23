@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::jobs::Progress;
+use crate::line::{Line, Room, Turn};
 use crate::pack::LeftOut;
 use crate::restic::Repository;
 use crate::s3::Bucket;
@@ -64,6 +65,7 @@ pub struct Source {
 pub struct Remote {
     root: PathBuf,
     lock: Arc<Mutex<()>>,
+    pub line: Line,
 }
 
 impl Remote {
@@ -71,7 +73,14 @@ impl Remote {
         Remote {
             root: root.into(),
             lock: Default::default(),
+            line: Line::default(),
         }
+    }
+
+    pub async fn room(&self, turn: &Arc<Turn>, volume: &Path) -> Result<Arc<Room>> {
+        let volume = volume.to_path_buf();
+        let bytes = apart(move || Ok(crate::quota::measure(&volume))).await?;
+        turn.room(&self.root, None, bytes).await
     }
 
     pub fn clean(&self) {
@@ -217,12 +226,28 @@ impl Remote {
         ignore: &str,
         label: Label,
     ) -> Result<Entry> {
+        let turn = self.line.place(uuid)?.turn().await?;
+        self.take_in(&turn, uuid, volume, adapter, ignore, label)
+            .await
+    }
+
+    pub async fn take_in(
+        &self,
+        turn: &Arc<Turn>,
+        uuid: Uuid,
+        volume: &Path,
+        adapter: Adapter,
+        ignore: &str,
+        label: Label,
+    ) -> Result<Entry> {
         let targets = self.targets()?;
         let id = label.id.unwrap_or_else(Uuid::new_v4).to_string();
         if self.read(uuid)?.iter().any(|e| e.id == id) {
             return Err(Error::Conflict(format!("backup {id} already exists")));
         }
         std::fs::create_dir_all(self.work())?;
+        let (vol, rules) = (volume.to_path_buf(), ignore.to_string());
+        let need = apart(move || crate::pack::needs(&vol, &rules)).await?;
         let mut entry = Entry {
             id: id.clone(),
             adapter,
@@ -239,7 +264,9 @@ impl Remote {
             Adapter::Archive => {
                 let out = self.archive(uuid, &id);
                 let partial = self.work().join(format!("{id}.tar.zst"));
-                let packed = packed(volume, ignore, partial.clone(), &label.progress).await?;
+                let room = turn.room(&self.work(), Some(&partial), need).await?;
+                let packed =
+                    packed(volume, ignore, partial.clone(), &label.progress, &room).await?;
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -253,7 +280,9 @@ impl Remote {
             Adapter::S3 => {
                 let bucket = Self::s3(targets)?;
                 let out = self.work().join(format!("{id}.tar.zst"));
-                let packed = packed(volume, ignore, out.clone(), &label.progress).await?;
+                let room = turn.room(&self.work(), Some(&out), need).await?;
+                let packed = packed(volume, ignore, out.clone(), &label.progress, &room).await?;
+                room.written();
                 let key = bucket.key(&format!("{uuid}/{id}.tar.zst"));
                 let sent = bucket.put(&key, &out).await;
                 let _ = std::fs::remove_file(&out);
@@ -266,8 +295,15 @@ impl Remote {
             }
             Adapter::Restic => {
                 let repo = Self::restic(targets)?;
+                let room = match repo.disk() {
+                    Some(disk) => Some(turn.room(disk, None, need).await?),
+                    None => None,
+                };
                 repo.init().await?;
-                let kept = repo.backup(uuid, volume, ignore, &label.progress).await?;
+                let held = (Arc::clone(turn), room);
+                let kept = repo
+                    .backup(uuid, volume, ignore, &label.progress, held)
+                    .await?;
                 entry.bytes = kept.sent.tally.bytes;
                 entry.files = kept.sent.tally.files + kept.sent.tally.links;
                 entry.sha256 = kept.sha256;
@@ -419,17 +455,26 @@ impl Remote {
     }
 }
 
+async fn apart<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?
+}
+
 async fn packed(
     volume: &Path,
     ignore: &str,
     out: PathBuf,
     progress: &Arc<Progress>,
+    room: &Arc<Room>,
 ) -> Result<crate::pack::Packed> {
     let (vol, ign, o) = (volume.to_path_buf(), ignore.to_string(), out.clone());
-    let told = Arc::clone(progress);
-    let packed = tokio::task::spawn_blocking(move || crate::pack::pack_told(&vol, &ign, &o, &told))
-        .await
-        .map_err(|e| Error::Runtime(e.to_string()))?;
+    let (told, room) = (Arc::clone(progress), Arc::clone(room));
+    let packed = apart(move || {
+        let _room = room;
+        crate::pack::pack_told(&vol, &ign, &o, &told)
+    })
+    .await;
     if packed.is_err() {
         let _ = std::fs::remove_file(&out);
     }

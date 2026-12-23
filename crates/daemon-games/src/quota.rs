@@ -10,6 +10,7 @@ use daemon_core::safefs::{Dir, Stat};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::line::Space;
 use crate::trash::Trash;
 use crate::within::{Order, walk};
 use crate::{Error, Result};
@@ -320,11 +321,18 @@ impl<W: std::io::Seek> std::io::Seek for Metered<'_, W> {
     }
 }
 
-#[allow(clippy::unnecessary_cast)]
 pub fn free(path: &Path) -> Option<u64> {
-    nix::sys::statvfs::statvfs(path)
-        .ok()
-        .map(|s| (s.blocks_available() as u64).saturating_mul(s.fragment_size() as u64))
+    space(path).map(|space| space.free)
+}
+
+#[allow(clippy::unnecessary_cast)]
+pub fn space(path: &Path) -> Option<Space> {
+    let s = nix::sys::statvfs::statvfs(path).ok()?;
+    let bytes = |blocks: u64| blocks.saturating_mul(s.fragment_size() as u64);
+    Some(Space {
+        total: bytes(s.blocks() as u64),
+        free: bytes(s.blocks_available() as u64),
+    })
 }
 
 const LEAST: u64 = 4096;

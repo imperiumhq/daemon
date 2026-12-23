@@ -68,6 +68,12 @@ impl Repository {
         told(args[0], output)
     }
 
+    pub fn disk(&self) -> Option<&Path> {
+        let place = self.repository.strip_prefix("local:");
+        let place = Path::new(place.unwrap_or(&self.repository));
+        place.is_absolute().then_some(place)
+    }
+
     pub async fn init(&self) -> Result<()> {
         if self.run(&["cat", "config"]).await.is_ok() {
             return Ok(());
@@ -81,6 +87,7 @@ impl Repository {
         volume: &Path,
         ignore: &str,
         progress: &Arc<Progress>,
+        held: impl Send + 'static,
     ) -> Result<Kept> {
         let tag = tag(uuid);
         let mut child = self
@@ -102,6 +109,7 @@ impl Repository {
         let progress = Arc::clone(progress);
         let mut pipe = SyncIoBridge::new(stdin);
         let (pipe, packed) = tokio::task::spawn_blocking(move || {
+            let _held = held;
             let packed = crate::pack::pack_plain(&volume, &ignore, &mut pipe, &progress);
             (pipe, packed)
         })
@@ -239,6 +247,19 @@ mod tests {
             }
         );
         assert!(summary("{\"message_type\":\"status\"}").is_err());
+    }
+
+    #[test]
+    fn only_a_repository_on_this_node_has_a_disk() {
+        let disk = |repository: &str| {
+            let text = format!("{{\"repository\": \"{repository}\", \"password\": \"p\"}}");
+            let repo: Repository = serde_json::from_str(&text).unwrap();
+            repo.disk().map(Path::to_path_buf)
+        };
+        assert_eq!(disk("/srv/restic"), Some("/srv/restic".into()));
+        assert_eq!(disk("local:/srv/restic"), Some("/srv/restic".into()));
+        assert_eq!(disk("s3:https://s3.example.com/b"), None);
+        assert_eq!(disk("sftp:me@host:/srv/restic"), None);
     }
 
     #[test]

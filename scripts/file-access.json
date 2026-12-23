@@ -5,6 +5,7 @@
   "host.rs": 1,
   "installer.rs": 4,
   "kept.rs": 1,
+  "line.rs": 1,
   "links.rs": 1,
   "logs.rs": 1,
   "manager.rs": 2,

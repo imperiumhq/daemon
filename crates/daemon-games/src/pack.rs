@@ -178,6 +178,27 @@ pub struct Sent<W> {
     pub left_out: LeftOut,
 }
 
+pub fn needs(volume: &Path, extra_ignore: &str) -> Result<u64> {
+    weigh(volume, &rules(volume, extra_ignore)?)
+}
+
+pub fn needs_everything(volume: &Path) -> Result<u64> {
+    weigh(volume, &Gitignore::empty())
+}
+
+fn weigh(volume: &Path, rules: &Gitignore) -> Result<u64> {
+    let mut total = 0u64;
+    within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
+        if ignored(rules, &volume.join(seen.inside), seen.stat.is_dir()) {
+            return Ok(false);
+        }
+        let name = seen.inside.as_os_str().len() as u64;
+        total = total.saturating_add(crate::quota::weight(&seen.stat) + name);
+        Ok(true)
+    })?;
+    Ok(total)
+}
+
 pub fn pack(volume: &Path, extra_ignore: &str, out: &Path) -> Result<Packed> {
     pack_told(volume, extra_ignore, out, &Progress::default())
 }
@@ -664,6 +685,24 @@ pub fn sha256(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_backup_needs_counts_every_link_and_nothing_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path();
+        let mib = 1024 * 1024;
+        std::fs::write(volume.join("world"), vec![1u8; mib]).unwrap();
+        for n in 0..9 {
+            std::fs::hard_link(volume.join("world"), volume.join(format!("{n}"))).unwrap();
+        }
+        std::fs::create_dir(volume.join("logs")).unwrap();
+        std::fs::write(volume.join("logs/big"), vec![1u8; 5 * mib]).unwrap();
+        let most = 1024 * 100;
+        let without = needs(volume, "logs/").unwrap();
+        assert!((10 * mib..10 * mib + most).contains(&(without as usize)));
+        let whole = needs_everything(volume).unwrap();
+        assert!((15 * mib..15 * mib + most).contains(&(whole as usize)));
+    }
 
     #[test]
     fn packs_without_ignored_files_and_unpacks() {

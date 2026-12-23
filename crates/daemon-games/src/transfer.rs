@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::api::{Api, Reply, Shared};
 use crate::carry::{Arriving, Piece, Sending, WAITING};
 use crate::jobs::Progress;
+use crate::line::Room;
 use crate::model::{PowerAction, ServerSpec};
 use crate::pack::Tally;
 use crate::schedule::Schedule;
@@ -325,7 +326,7 @@ async fn go(api: &Arc<Api>, uuid: Uuid, body: SendBody) {
         Err(e) => return end(api, uuid, &mut note, Some(&e)),
     };
     let sent = send(api, uuid, &mut note).await;
-    let _ = std::fs::remove_file(work(api).join(format!("{uuid}.out.tar.zst")));
+    let _ = std::fs::remove_file(packed_file(api, uuid));
     lock(&api.transfers.progress).remove(&uuid);
     end(api, uuid, &mut note, sent.as_ref().err());
     if sent.is_ok() && note.delete_after {
@@ -370,21 +371,38 @@ async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
     keep(api, uuid, note)?;
     let server = api.manager.get(uuid)?;
     let target = greet(note).await?;
+    std::fs::create_dir_all(api.manager.store.volume(uuid))?;
+    let room = match target.straight {
+        true => None,
+        false => Some(room_to_pack(api, uuid).await?),
+    };
     if server.state().is_up() {
         api.manager.power(uuid, PowerAction::Stop).await?;
     }
-    std::fs::create_dir_all(api.manager.store.volume(uuid))?;
     let head = frame(&server.spec(), &api.schedules.schedules.list(uuid))?;
     let progress = api.transfers.follow(uuid);
-    let trouble = if target.straight {
-        send_straight(api, uuid, note, head, progress, target.counts).await?
-    } else {
-        send_packed(api, uuid, note, head, progress, target.counts).await?
+    let trouble = match room {
+        None => send_straight(api, uuid, note, head, progress, target.counts).await?,
+        Some(room) => send_packed(api, uuid, note, head, progress, (target.counts, room)).await?,
     };
     match trouble {
         None => Ok(()),
         Some(trouble) => settle(note, trouble).await,
     }
+}
+
+fn packed_file(api: &Api, uuid: Uuid) -> PathBuf {
+    work(api).join(format!("{uuid}.out.tar.zst"))
+}
+
+async fn room_to_pack(api: &Api, uuid: Uuid) -> Result<Arc<Room>> {
+    let turn = api.backups.remote.line.place(uuid)?.turn().await?;
+    let volume = api.manager.store.volume(uuid);
+    let need = tokio::task::spawn_blocking(move || crate::pack::needs_everything(&volume))
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))??;
+    turn.room(&work(api), Some(&packed_file(api, uuid)), need)
+        .await
 }
 
 async fn send_straight(
@@ -471,12 +489,12 @@ async fn send_packed(
     note: &mut Note,
     head: Vec<u8>,
     progress: Arc<Progress>,
-    counted: bool,
+    (counted, room): (bool, Arc<Room>),
 ) -> Result<Option<Error>> {
     api.transfers.set(uuid, |s| s.stage = Stage::Packing);
     keep(api, uuid, note)?;
     let volume = api.manager.store.volume(uuid);
-    let out = work(api).join(format!("{uuid}.out.tar.zst"));
+    let out = packed_file(api, uuid);
     let packed = {
         let out = out.clone();
         tokio::task::spawn_blocking(move || {
@@ -485,6 +503,7 @@ async fn send_packed(
         .await
         .map_err(|e| Error::Runtime(e.to_string()))??
     };
+    drop(room);
     api.transfers.set(uuid, |s| {
         s.stage = Stage::Sending;
         s.bytes = packed.bytes;
@@ -1354,7 +1373,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(work(&old.api)).unwrap();
         let head = frame(&old.api.manager.get(uuid).unwrap().spec(), &[]).unwrap();
         let progress = old.api.transfers.follow(uuid);
-        let trouble = send_packed(&old.api, uuid, &mut note, head, progress, true).await;
+        let line = &old.api.backups.remote.line;
+        let backup = line.place(uuid).unwrap().turn().await.unwrap();
+        let mut asked = std::pin::pin!(room_to_pack(&old.api, uuid));
+        let soon = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut asked).await.is_err());
+        drop(backup);
+        let packing = (true, asked.await.unwrap());
+        let trouble = send_packed(&old.api, uuid, &mut note, head, progress, packing).await;
         assert!(trouble.unwrap().is_none());
         assert_eq!(note.sha256.len(), 64);
         assert!(new.has_files(uuid));

@@ -1091,7 +1091,7 @@ async fn take_backup(
     Query(mode): Query<Mode>,
     body: Option<Json<BackupBody>>,
 ) -> Reply<Response> {
-    api.manager.get(uuid)?;
+    let server = api.manager.get(uuid)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let volume = api.manager.store.volume(uuid);
     let kind = adapter(body.adapter.as_deref())?;
@@ -1108,13 +1108,20 @@ async fn take_backup(
         }
         _ => None,
     };
+    let place = backups.remote.line.place(uuid)?;
     let work = async move {
+        let turn = place.turn().await?;
+        if server.held().is_some() {
+            return Err(Error::Conflict(
+                "the server is being moved or restored, so it can't be backed up right now".into(),
+            ));
+        }
         Ok(match kind {
-            None => json!(backups.take(uuid, volume, "manual").await?),
+            None => json!(backups.take_in(&turn, uuid, volume, "manual").await?),
             Some(kind) => json!(
                 backups
                     .remote
-                    .take_as(uuid, &volume, kind, &body.ignore, label)
+                    .take_in(&turn, uuid, &volume, kind, &body.ignore, label)
                     .await?
             ),
         })

@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::backup::Backups;
 use crate::console::Event;
 use crate::cron::{Cron, Zone};
+use crate::line::BUSY;
 use crate::model::{PowerAction, ServerState};
 use crate::report::{Reporter, ScheduleRun};
 use crate::server::{Hold, Server};
@@ -92,6 +93,7 @@ const LOOK_BACK: i64 = 7 * 24 * 60;
 const CLOCK_WENT_BACK: i64 = 120;
 const TICK: Duration = Duration::from_secs(2);
 const CLOCK: &str = "checked";
+const STILL_GOING: &str = "skipped: its last run is still going";
 const NODE_WAS_OFF: &str = "skipped: the node was off at that time";
 const CUT_OFF: &str = "the node restarted while this was running";
 
@@ -99,6 +101,12 @@ impl Schedule {
     fn when(&self) -> Result<(Cron, Zone)> {
         let zone = Zone::find(self.timezone.as_deref().unwrap_or_default())?;
         Ok((Cron::parse(&self.cron)?, zone))
+    }
+
+    fn needs_a_backup(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| matches!(t.action, Action::Backup { .. }) && !t.continue_on_failure)
     }
 
     pub fn next_run(&self, now: u64) -> Option<i64> {
@@ -384,6 +392,15 @@ fn stands_still(live: &Server) -> Option<&'static str> {
     }
 }
 
+enum Stop {
+    Skipped(&'static str),
+    Failed(String),
+}
+
+fn taken(e: &Error) -> bool {
+    matches!(e, Error::Conflict(why) if why == BUSY)
+}
+
 async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Result<()> {
     match &task.action {
         Action::Command { command } => runner.manager.send_command(server, command).await,
@@ -400,6 +417,11 @@ async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Res
             .map(|_| ())
         }
         Action::Backup { adapter, ignore } => {
+            let line = &runner.backups.remote.line;
+            let turn = line.only_place(server)?.turn().await?;
+            if let Some(why) = stands_still(&*runner.manager.get(server)?) {
+                return Err(Error::Conflict(why.into()));
+            }
             let volume = runner.manager.store.volume(server);
             let label = crate::remote::Label {
                 id: None,
@@ -409,13 +431,14 @@ async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Res
             match adapter.as_deref().unwrap_or("local") {
                 "snapshot" => runner
                     .backups
-                    .take(server, volume, "schedule")
+                    .take_in(&turn, server, volume, "schedule")
                     .await
                     .map(|_| ()),
                 "local" | "wings" | "archive" => runner
                     .backups
                     .remote
-                    .take_as(
+                    .take_in(
+                        &turn,
                         server,
                         &volume,
                         crate::remote::Adapter::Archive,
@@ -427,13 +450,21 @@ async fn task(runner: &Runner, server: Uuid, schedule: &str, task: &Task) -> Res
                 "s3" => runner
                     .backups
                     .remote
-                    .take_as(server, &volume, crate::remote::Adapter::S3, ignore, label)
+                    .take_in(
+                        &turn,
+                        server,
+                        &volume,
+                        crate::remote::Adapter::S3,
+                        ignore,
+                        label,
+                    )
                     .await
                     .map(|_| ()),
                 "restic" => runner
                     .backups
                     .remote
-                    .take_as(
+                    .take_in(
+                        &turn,
                         server,
                         &volume,
                         crate::remote::Adapter::Restic,
@@ -457,6 +488,15 @@ impl Runner {
             .find(|s| s.id == id)
             .ok_or_else(|| Error::Invalid(format!("no schedule {id}")))?;
         let Some(_turn) = self.schedules.turn(id) else {
+            let now = crate::crash::now();
+            let run = Run {
+                started_at: now,
+                finished_at: now,
+                ok: false,
+                skipped: true,
+                error: Some(STILL_GOING.into()),
+            };
+            self.schedules.record(server, id, &run);
             return Err(Error::Conflict(format!(
                 "{} is already running",
                 schedule.name
@@ -466,20 +506,32 @@ impl Runner {
         let started_at = crate::crash::now();
         let offline = schedule.only_when_online
             && !matches!(live.state(), ServerState::Running | ServerState::Starting);
-        let skip = stands_still(&live).or(offline.then_some("the server is offline"));
-        let error = match skip {
-            Some(why) => Some(format!("skipped: {why}")),
+        let waits = self.backups.remote.line.busy(server) && schedule.needs_a_backup();
+        let skip = stands_still(&live)
+            .or(offline.then_some("the server is offline"))
+            .or(waits.then_some(BUSY));
+        let stopped = match skip {
+            Some(why) => Some(Stop::Skipped(why)),
             None => {
                 self.schedules
                     .change(server, id, |s| s.running_since = Some(started_at));
                 self.work(&live, &schedule).await
             }
         };
+        let skipped = matches!(stopped, Some(Stop::Skipped(_)));
+        if skipped && skip.is_none() {
+            self.schedules
+                .change(server, id, |s| s.running_since = None);
+        }
+        let error = stopped.map(|stop| match stop {
+            Stop::Skipped(why) => format!("skipped: {why}"),
+            Stop::Failed(why) => why,
+        });
         let run = Run {
             started_at,
             finished_at: crate::crash::now(),
             ok: error.is_none(),
-            skipped: skip.is_some(),
+            skipped,
             error,
         };
         self.schedules.record(server, id, &run);
@@ -494,21 +546,24 @@ impl Runner {
         Ok(run)
     }
 
-    async fn work(&self, live: &Arc<Server>, schedule: &Schedule) -> Option<String> {
+    async fn work(&self, live: &Arc<Server>, schedule: &Schedule) -> Option<Stop> {
         live.console
             .emit(Event::Daemon(format!("running schedule {}", schedule.name)));
-        for t in &schedule.tasks {
+        for (nth, t) in schedule.tasks.iter().enumerate() {
             if t.delay_secs > 0 {
                 tokio::time::sleep(Duration::from_secs(t.delay_secs)).await;
             }
             if let Some(why) = stands_still(live) {
-                return Some(format!("stopped halfway: {why}"));
+                return Some(Stop::Failed(format!("stopped halfway: {why}")));
             }
             if let Err(e) = task(self, live.uuid, &schedule.name, t).await {
                 live.console
                     .emit(Event::Daemon(format!("schedule {}: {e}", schedule.name)));
                 if !t.continue_on_failure {
-                    return Some(e.to_string());
+                    return Some(match nth == 0 && taken(&e) {
+                        true => Stop::Skipped(BUSY),
+                        false => Stop::Failed(e.to_string()),
+                    });
                 }
             }
         }
@@ -805,6 +860,102 @@ mod tests {
         assert_eq!(lab.shown(after).timezone.as_deref(), Some("Asia/Kolkata"));
     }
 
+    impl Lab {
+        fn plan(&self, server: Uuid, tasks: serde_json::Value) -> Uuid {
+            let plan = serde_json::json!({"name": "nightly", "cron": "0 4 * * *", "tasks": tasks});
+            let plan = serde_json::from_value(plan).unwrap();
+            self.runner.schedules.put(server, plan).unwrap().id
+        }
+
+        fn kept(&self, server: Uuid) -> usize {
+            self.runner.backups.remote.list(server).len()
+        }
+    }
+
+    fn backup() -> serde_json::Value {
+        serde_json::json!([{"action": "backup"}])
+    }
+
+    #[tokio::test]
+    async fn many_backups_of_one_server_in_a_minute_make_one() {
+        let lab = lab().await;
+        let (panel, reporter) = lab.reporting().await;
+        let uuid = lab.server.uuid;
+        let ids: Vec<Uuid> = (0..50).map(|_| lab.plan(uuid, backup())).collect();
+        let runs = ids.iter().map(|id| lab.runner.run(uuid, *id));
+        let runs = futures_util::future::join_all(runs).await;
+        let runs: Vec<Run> = runs.into_iter().map(|run| run.unwrap()).collect();
+        assert_eq!(runs.iter().filter(|run| run.ok).count(), 1);
+        let why = format!("skipped: {BUSY}");
+        let skipped = |run: &&Run| run.skipped && run.error.as_ref() == Some(&why);
+        assert_eq!(runs.iter().filter(skipped).count(), 49);
+        assert_eq!(lab.kept(uuid), 1);
+        reporter.close().await;
+        let told = panel.taken("/api/daemon/schedules");
+        let told = told.iter().flat_map(|t| t["runs"].as_array().unwrap());
+        assert_eq!(told.filter(|run| run["error"] == why).count(), 49);
+        assert!(lab.runner.run(uuid, ids[1]).await.unwrap().ok);
+        assert_eq!(lab.kept(uuid), 2);
+    }
+
+    #[tokio::test]
+    async fn backups_of_many_servers_in_a_minute_wait_and_all_finish() {
+        let lab = lab().await;
+        let line = &lab.runner.backups.remote.line;
+        let mut turns = Vec::new();
+        for n in 0..3 {
+            let place = line.place(Uuid::from_u128(n)).unwrap();
+            turns.push(place.turn().await.unwrap());
+        }
+        let mut runs = Vec::new();
+        for n in 0..40 {
+            let spec =
+                serde_json::json!({"uuid": Uuid::from_u128(100 + n), "image": "a", "startup": "x"});
+            let spec = serde_json::from_value(spec).unwrap();
+            let server = lab.runner.manager.create(spec).await.unwrap().uuid;
+            let id = lab.plan(server, backup());
+            let runner = Arc::clone(&lab.runner);
+            runs.push((
+                server,
+                tokio::spawn(async move { runner.run(server, id).await }),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(runs.iter().all(|(server, _)| lab.kept(*server) == 0));
+        drop(turns);
+        for (server, run) in runs {
+            let run = run.await.unwrap().unwrap();
+            assert!(run.ok, "{run:?}");
+            assert_eq!(lab.kept(server), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_step_that_finds_another_one_says_so() {
+        let lab = lab().await;
+        let uuid = lab.server.uuid;
+        let late = serde_json::json!({"action": "backup", "delay_secs": 1});
+        let first = serde_json::json!({"action": "delete_files", "files": ["x"]});
+        for (tasks, skipped) in [
+            (serde_json::json!([late]), true),
+            (serde_json::json!([first, late]), false),
+        ] {
+            let id = lab.plan(uuid, tasks);
+            let runner = Arc::clone(&lab.runner);
+            let run = tokio::spawn(async move { runner.run(uuid, id).await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let line = &lab.runner.backups.remote.line;
+            let _other = line.place(uuid).unwrap();
+            let run = run.await.unwrap().unwrap();
+            assert_eq!((run.ok, run.skipped), (false, skipped));
+            assert!(run.error.unwrap().ends_with(BUSY));
+            let shown = lab.shown(id);
+            assert_eq!(shown.running_since, None);
+            assert_eq!(shown.last_run.is_none(), skipped);
+        }
+        assert_eq!(lab.kept(uuid), 0);
+    }
+
     #[tokio::test]
     async fn a_schedule_that_is_still_running_does_not_stop_the_others() {
         let lab = lab().await;
@@ -820,6 +971,51 @@ mod tests {
         });
         let told = told.recv_timeout(Duration::from_secs(10));
         assert_eq!(told.expect("it hangs"), (true, true, true));
+    }
+
+    #[tokio::test]
+    async fn a_step_that_may_fail_never_holds_back_the_rest() {
+        let lab = lab().await;
+        let uuid = lab.server.uuid;
+        let files = lab.runner.manager.store.files(&lab.server.spec()).unwrap();
+        files.write("old.gz", b"x").unwrap();
+        let id = lab.plan(
+            uuid,
+            serde_json::json!([
+                {"action": "backup", "continue_on_failure": true},
+                {"action": "delete_files", "files": ["old.gz"]}
+            ]),
+        );
+        let _other = lab.runner.backups.remote.line.place(uuid).unwrap();
+        assert!(lab.runner.run(uuid, id).await.unwrap().ok);
+        assert_eq!(lab.kept(uuid), 0);
+        assert!(files.read("old.gz").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_waited_looks_again_before_it_starts() {
+        let lab = lab().await;
+        let (panel, reporter) = lab.reporting().await;
+        let uuid = lab.server.uuid;
+        let line = &lab.runner.backups.remote.line;
+        let mut turns = Vec::new();
+        for n in 0..3 {
+            let place = line.place(Uuid::from_u128(n)).unwrap();
+            turns.push(place.turn().await.unwrap());
+        }
+        let id = lab.plan(uuid, backup());
+        let runner = Arc::clone(&lab.runner);
+        let run = tokio::spawn(async move { runner.run(uuid, id).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lab.runner.run(uuid, id).await.is_err());
+        let _held = lab.server.hold(Hold::Restoring).unwrap();
+        drop(turns);
+        let run = run.await.unwrap().unwrap();
+        assert_eq!(run.error.as_deref(), Some("a backup is being restored"));
+        assert_eq!(lab.kept(uuid), 0);
+        reporter.close().await;
+        let told = panel.taken("/api/daemon/schedules");
+        assert_eq!(told[0]["runs"][0]["error"], STILL_GOING);
     }
 
     fn sample() -> Schedule {
