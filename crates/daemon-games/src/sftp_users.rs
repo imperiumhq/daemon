@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -79,8 +80,16 @@ pub fn verify(password: &str, hash: &str) -> bool {
 
 impl Users {
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let private = std::fs::Permissions::from_mode(0o600);
+        if let Err(e) = std::fs::set_permissions(&path, private)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, "the SFTP users can't be closed to other users");
+        }
+        let _ = std::fs::remove_file(path.with_extension("tmp"));
         Users {
-            path: path.into(),
+            path,
             lock: Mutex::new(()),
         }
     }
@@ -97,13 +106,7 @@ impl Users {
     }
 
     fn save(&self, users: &[User]) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(users)?)?;
-        std::fs::rename(tmp, &self.path)?;
-        Ok(())
+        crate::settings::write_private(&self.path, &serde_json::to_string_pretty(users)?)
     }
 
     pub fn find(&self, username: &str) -> Option<User> {
@@ -225,6 +228,34 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGsEuxc1+n4XeJSYg0kdn10ssuEF10L8qdwkUPn8FtHy test@imperium";
+
+    #[test]
+    fn only_the_daemon_reads_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sftp/users.json");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let set = |users: &Users| {
+            let server = Uuid::new_v4();
+            let name = format!("steve.{}", &server.to_string()[..8]);
+            let keys = Some(vec![KEY.into()]);
+            let change = Change {
+                keys,
+                password: None,
+                read_only: None,
+            };
+            users.set(server, &name, change).unwrap();
+        };
+        set(&Users::new(&path));
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(path.with_extension("tmp"), b"old").unwrap();
+        let users = Users::new(&path);
+        assert_eq!((mode(), users.all().len()), (0o600, 1));
+        assert!(!path.with_extension("tmp").exists());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set(&users);
+        assert_eq!((mode(), users.all().len()), (0o600, 2));
+    }
 
     #[test]
     fn users_are_tied_to_one_server() {

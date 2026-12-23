@@ -39,12 +39,27 @@ impl Store {
         ] {
             std::fs::create_dir_all(&dir)?;
         }
+        if let Err(e) = close(&root) {
+            tracing::warn!(folder = %root.display(), error = %e, "the folder can't be closed to other users");
+        }
         restrict(&root.join("servers"));
         restrict(&root.join("states"));
         Ok(Store {
             root,
             gates: Arc::default(),
         })
+    }
+
+    pub fn let_in(&self, group: u32) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(&self.root)?;
+        if now.gid() != group {
+            std::os::unix::fs::chown(&self.root, None, Some(group))?;
+        }
+        if now.mode() & 0o7777 != PASSABLE {
+            set_mode(&self.root, PASSABLE)?;
+        }
+        Ok(())
     }
 
     pub fn gate(&self, uuid: Uuid) -> Arc<Gate> {
@@ -186,9 +201,23 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn restrict(path: &Path) {
+const PASSABLE: u32 = 0o710;
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+fn close(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(root)?.mode() & 0o7777 {
+        PASSABLE => Ok(()),
+        _ => set_mode(root, 0o700),
+    }
+}
+
+fn restrict(path: &Path) {
+    let _ = set_mode(path, 0o700);
 }
 
 #[cfg(test)]
@@ -202,6 +231,24 @@ mod tests {
             "startup": "sh -c 'echo hi'",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_the_daemon_and_the_engine_get_through_the_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("games");
+        std::fs::create_dir(&root).unwrap();
+        let mode = || std::fs::metadata(&root).unwrap().mode() & 0o7777;
+        for old in [0o755, 0o777, 0o750] {
+            set_mode(&root, old).unwrap();
+            let store = Store::open(&root).unwrap();
+            assert_eq!(mode(), 0o700);
+            store.let_in(crate::owner::me().1).unwrap();
+            assert_eq!(mode(), 0o710);
+            Store::open(&root).unwrap();
+            assert_eq!(mode(), 0o710);
+        }
     }
 
     #[test]

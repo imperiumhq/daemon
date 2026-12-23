@@ -99,7 +99,10 @@ the container runtime.
 `imperiumd games serve` runs the game server API on its own, next to (or
 instead of) the panel connection. It talks to Docker or Podman over the
 socket you give it and keeps each server's files in a volume under
-`/var/lib/imperium/games`.
+`/var/lib/imperium/games`. The daemon closes that folder to every other user
+when it starts, so give it a folder of its own when you change `DATA_DIR`. When
+the containers run under a user that isn't root, that user's group can pass
+through it but not list it.
 
 ```sh
 imperiumd games init --listen 127.0.0.1:8090 --sftp-listen 0.0.0.0:2022

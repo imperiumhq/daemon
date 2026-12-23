@@ -46,7 +46,20 @@ pub struct Engine {
     pub owner: (u32, u32),
 }
 
+fn group_of((user, group): (u32, u32)) -> u32 {
+    let known = nix::unistd::User::from_uid(user.into()).ok().flatten();
+    known.map_or(group, |known| known.gid.as_raw())
+}
+
 impl Engine {
+    pub fn group(&self) -> Option<u32> {
+        match self.rootless {
+            true => Some(group_of(self.owner)),
+            false => self.shifted.map(|(_, group)| group),
+        }
+        .filter(|group| *group != 0)
+    }
+
     pub fn read(info: &SystemInfo, socket: &str) -> Self {
         let has = |name: &str| {
             info.security_options
@@ -227,6 +240,30 @@ mod tests {
         }
         for user in ["container", "988", "1000:0", "rooted"] {
             assert!(!is_root(user), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_engine_without_root_needs_to_be_let_in() {
+        let group = |engine: Engine| engine.group();
+        assert_eq!(group(Engine::default()), None);
+        let shifted = Some((100_000, 200_000));
+        let engine = Engine {
+            shifted,
+            ..Engine::default()
+        };
+        assert_eq!(group(engine), Some(200_000));
+        for (owner, wanted) in [
+            (ROOT, None),
+            ((4_000_000_001, 7), Some(7)),
+            ((me().0, 7), Some(group_of((me().0, 7)))),
+        ] {
+            let engine = Engine {
+                rootless: true,
+                owner,
+                ..Engine::default()
+            };
+            assert_eq!(group(engine), wanted.filter(|group| *group != 0));
         }
     }
 

@@ -487,6 +487,7 @@ impl Manager {
         step(server, "start", "prepare");
         let volume = self.store.volume(spec.uuid);
         std::fs::create_dir_all(&volume)?;
+        self.let_the_engine_in(&facts);
         let joined = self.runtime.join(&spec).await?;
         if let Some(note) = &joined.note {
             server.console.emit(Event::Daemon(note.clone()));
@@ -604,7 +605,15 @@ impl Manager {
         ))
     }
 
+    fn let_the_engine_in(&self, facts: &Facts) {
+        let group = facts.engine.group().filter(|_| owner::me().0 == 0);
+        if let Some(Err(e)) = group.map(|group| self.store.let_in(group)) {
+            warn!(error = %e, "couldn't let the container engine into the data folder");
+        }
+    }
+
     pub(crate) async fn prepare_volume(&self, server: &Arc<Server>, facts: &Facts) {
+        self.let_the_engine_in(facts);
         let Some((uid, gid)) = self
             .identity(&server.spec(), facts)
             .and_then(|i| i.host)
