@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-audit"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "tempfile",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-backup"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-files",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-capability"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-audit",
  "daemon-core",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-core"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "daemon-http",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-deploy"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "base64 0.23.1",
  "daemon-core",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-files"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-capability",
  "daemon-core",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-games"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-http"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "httparse",
  "rcgen",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-identity"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-http",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-import"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "daemon-backup",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-inventory"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-protocol",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-jobs"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-protocol",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-network"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "base64 0.23.1",
  "curve25519-dalek 5.1.0",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-protocol"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-selfupdate"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "base64 0.23.1",
  "daemon-core",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-services"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "base64 0.23.1",
  "daemon-core",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-stack"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "daemon-core",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-state"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-streams"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "base64 0.23.1",
  "daemon-core",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-supervisor"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-protocol",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-telemetry"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-protocol",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-transport"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "daemon-identity",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-uninstall"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "daemon-core",
  "serde",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "imperium-gateway"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "imperium-release"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "imperiumd"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.2.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
