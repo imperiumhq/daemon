@@ -373,7 +373,10 @@ async fn send(api: &Arc<Api>, uuid: Uuid, note: &mut Note) -> Result<()> {
     let target = greet(note).await?;
     std::fs::create_dir_all(api.manager.store.volume(uuid))?;
     let room = match target.straight {
-        true => None,
+        true => {
+            needs(api, uuid).await?;
+            None
+        }
         false => Some(room_to_pack(api, uuid).await?),
     };
     if server.state().is_up() {
@@ -395,12 +398,16 @@ fn packed_file(api: &Api, uuid: Uuid) -> PathBuf {
     work(api).join(format!("{uuid}.out.tar.zst"))
 }
 
+async fn needs(api: &Api, uuid: Uuid) -> Result<u64> {
+    let volume = api.manager.store.volume(uuid);
+    tokio::task::spawn_blocking(move || crate::pack::needs_everything(&volume))
+        .await
+        .map_err(|e| Error::Runtime(e.to_string()))?
+}
+
 async fn room_to_pack(api: &Api, uuid: Uuid) -> Result<Arc<Room>> {
     let turn = api.backups.remote.line.place(uuid)?.turn().await?;
-    let volume = api.manager.store.volume(uuid);
-    let need = tokio::task::spawn_blocking(move || crate::pack::needs_everything(&volume))
-        .await
-        .map_err(|e| Error::Runtime(e.to_string()))??;
+    let need = needs(api, uuid).await?;
     turn.room(&work(api), Some(&packed_file(api, uuid)), need)
         .await
 }

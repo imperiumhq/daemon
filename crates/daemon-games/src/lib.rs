@@ -25,6 +25,7 @@ pub mod network;
 pub mod owner;
 pub mod pack;
 pub mod parts;
+mod paths;
 pub mod pull;
 pub mod query;
 pub mod quota;

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::jobs::Progress;
+use crate::paths::{self, Most, Paths, told};
 use crate::within::{self, Last, Order, Spot};
 use crate::{Error, Result};
 
@@ -179,23 +180,26 @@ pub struct Sent<W> {
 }
 
 pub fn needs(volume: &Path, extra_ignore: &str) -> Result<u64> {
-    weigh(volume, &rules(volume, extra_ignore)?)
+    weigh(volume, &rules(volume, extra_ignore)?, paths::SERVER)
 }
 
 pub fn needs_everything(volume: &Path) -> Result<u64> {
-    weigh(volume, &Gitignore::empty())
+    weigh(volume, &Gitignore::empty(), paths::WHOLE_SERVER)
 }
 
-fn weigh(volume: &Path, rules: &Gitignore) -> Result<u64> {
+fn weigh(volume: &Path, rules: &Gitignore, most: Most) -> Result<u64> {
     let mut total = 0u64;
+    let mut paths = Paths::up_to(most);
     within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
         if ignored(rules, &volume.join(seen.inside), seen.stat.is_dir()) {
             return Ok(false);
         }
+        paths.count(seen.inside)?;
         let name = seen.inside.as_os_str().len() as u64;
         total = total.saturating_add(crate::quota::weight(&seen.stat) + name);
         Ok(true)
-    })?;
+    })
+    .map_err(told)?;
     Ok(total)
 }
 
@@ -364,7 +368,10 @@ fn tar_into<W: Write>(
 ) -> Result<Sent<W>> {
     let top = Dir::open(volume)?;
     let mut total = 0;
-    let mut paths = Vec::new();
+    let mut paths = Paths::up_to(match rules.is_empty() {
+        true => paths::WHOLE_SERVER,
+        false => paths::SERVER,
+    });
     within::walk_all(&top, Order::Any, &mut |seen| {
         let dir = seen.stat.is_dir();
         if ignored(rules, &volume.join(seen.inside), dir) {
@@ -377,9 +384,11 @@ fn tar_into<W: Write>(
         if !dir {
             total += seen.stat.size;
         }
-        paths.push(seen.inside.to_path_buf());
+        paths.keep(seen.inside.to_path_buf())?;
         Ok(true)
-    })?;
+    })
+    .map_err(told)?;
+    let mut paths = paths.all;
     paths.sort();
     progress.total.store(total, Ordering::Relaxed);
     let mut tar = tar::Builder::new(out);
@@ -617,15 +626,18 @@ impl Write for Sparse {
 
 fn links_out(volume: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut out = Vec::new();
+    let mut paths = Paths::up_to(paths::WHOLE_SERVER);
     within::walk_all(&Dir::open(volume)?, Order::Any, &mut |seen| {
         if seen.stat.is_symlink()
             && within::resolve(volume, seen.inside, Last::Follow).is_err()
             && let Ok(target) = seen.dir.read_link(seen.name)
         {
+            paths.count(&seen.inside.join(&target))?;
             out.push((seen.inside.to_path_buf(), target));
         }
         Ok(true)
-    })?;
+    })
+    .map_err(told)?;
     Ok(out)
 }
 
@@ -702,6 +714,36 @@ mod tests {
         assert!((10 * mib..10 * mib + most).contains(&(without as usize)));
         let whole = needs_everything(volume).unwrap();
         assert!((15 * mib..15 * mib + most).contains(&(whole as usize)));
+    }
+
+    #[test]
+    fn a_server_with_too_many_files_is_not_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("vol");
+        std::fs::create_dir_all(volume.join("cache")).unwrap();
+        for n in 0..30 {
+            std::fs::write(volume.join(format!("cache/{n}")), b"x").unwrap();
+            std::os::unix::fs::symlink("/etc", volume.join(format!("{n}"))).unwrap();
+        }
+        let out = dir.path().join("out");
+        let check = |e: Option<Error>| {
+            let e = e.unwrap();
+            assert!(matches!(&e, Error::Invalid(_)), "{e}");
+            assert!(e.to_string().contains("more than 29 files"), "{e}");
+        };
+        crate::paths::tests::with_most(29, || {
+            check(pack(&volume, "", &out).err());
+            check(needs(&volume, "").err());
+            check(needs_everything(&volume).err());
+            check(SetAside::links_out(&volume).err());
+            assert!(volume.join("0").is_symlink());
+        });
+        crate::paths::tests::with_most(30, || {
+            let packed = pack(&volume, "cache/", &out).unwrap();
+            assert_eq!(packed.files, 30);
+            assert!(needs(&volume, "cache/").is_ok());
+            assert!(SetAside::links_out(&volume).is_ok());
+        });
     }
 
     #[test]

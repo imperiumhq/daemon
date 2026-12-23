@@ -738,8 +738,11 @@ async fn compress_files(
     Json(body): Json<CompressBody>,
 ) -> Reply<Response> {
     let files = volume(&api, uuid)?;
+    let jobs = Arc::clone(&api.jobs);
     let work = async move {
+        let turn = jobs.packing.turn(uuid).await?;
         let made = blocking(move || {
+            let _turn = turn;
             crate::archive::compress(
                 &files,
                 &body.root,

@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::files::VolumeFiles;
+use crate::paths::{Paths, told};
 use crate::quota::Metered;
 use crate::within::{Last, Order, Spot, walk_all};
 use crate::{Error, Result};
@@ -86,7 +87,7 @@ pub fn compress(
     }
     files.writable()?;
     let base = files.real_dir(root)?;
-    let mut paths = Vec::new();
+    let mut paths = Paths::up_to(crate::paths::SELECTION);
     for item in names {
         let path = files.real(&format!("{}/{}", root.trim_end_matches('/'), item))?;
         let spot = files.at(&path)?;
@@ -96,14 +97,18 @@ pub fn compress(
                 files.inside(&path)
             )));
         }
-        paths.push(path.clone());
+        paths.keep(path.clone()).map_err(told)?;
         if spot.is_dir() {
-            walk_all(&spot.folder()?, Order::Names, &mut |seen| {
-                paths.push(path.join(seen.inside));
+            let first = paths.all.len();
+            walk_all(&spot.folder()?, Order::Any, &mut |seen| {
+                paths.keep(path.join(seen.inside))?;
                 Ok(true)
-            })?;
+            })
+            .map_err(told)?;
+            paths.all[first..].sort();
         }
     }
+    let paths = paths.all;
 
     let stamp = crate::crash::now();
     let archive_name = match name {
@@ -548,6 +553,20 @@ mod tests {
         std::fs::write(root.join("big.tar.xz"), raw).unwrap();
         let e = decompress(&files, "/", "big.tar.xz").unwrap_err();
         assert!(e.to_string().contains("memory"), "{e}");
+    }
+
+    #[test]
+    fn too_many_files_are_not_compressed() {
+        let (_dir, files) = volume();
+        let make = |name| compress(&files, "/", &["world".into()], Format::Tar, Some(name));
+        crate::paths::tests::with_most(3, || {
+            let e = make("a.tar").unwrap_err();
+            assert_eq!(e.status(), 400);
+            assert!(e.to_string().contains("more than 3 files"), "{e}");
+        });
+        crate::paths::tests::with_most(4, || make("b.tar").unwrap());
+        let names = files.list("/").unwrap();
+        assert!(!names.iter().any(|f| f.name.contains("a.tar")));
     }
 
     fn volume() -> (tempfile::TempDir, VolumeFiles) {

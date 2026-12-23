@@ -40,6 +40,7 @@ const MOST_IMPORTS: usize = 4;
 #[derive(Default)]
 pub struct Jobs {
     pub uploads: crate::parts::Busy,
+    pub packing: Turns<4>,
     pub unpacking: Turns<4>,
     pub looking: Turns<16>,
     imports: Arc<Mutex<HashSet<Uuid>>>,
