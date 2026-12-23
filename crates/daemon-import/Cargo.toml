@@ -16,7 +16,7 @@ daemon-capability.workspace = true
 daemon-games = { path = "../daemon-games" }
 anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
-russh = { version = "0.64", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh = { version = "0.65.1", default-features = false, features = ["flate2", "ring", "rsa"] }
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
 uuid.workspace = true
 thiserror.workspace = true

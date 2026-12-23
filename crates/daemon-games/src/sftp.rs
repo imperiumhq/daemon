@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use daemon_core::safefs::Dir;
 use nix::fcntl::OFlag;
 use russh::keys::{PrivateKey, PublicKey};
-use russh::server::{Auth, Msg, Session};
+use russh::server::{Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
@@ -394,6 +394,44 @@ impl Connection {
         }
     }
 
+    async fn key_offered(&self, user: &str, key: &PublicKey) -> Auth {
+        if self.refused() || !self.server.limiter.may_offer(self.ip()) {
+            return Auth::reject();
+        }
+        let known = match &self.server.asker {
+            Some(asker) => {
+                let Ok(text) = key.to_openssh() else {
+                    return Auth::reject();
+                };
+                let address = self.address();
+                let answer = asker
+                    .login(user, address.as_deref(), Proof::Offered(&text))
+                    .await;
+                matches!(answer, Answer::Yes(_))
+            }
+            None => self.server.users.check_key(user, key).is_some(),
+        };
+        match known {
+            true => Auth::Accept,
+            false => Auth::reject(),
+        }
+    }
+
+    async fn key_proven(&mut self, user: &str, key: &PublicKey) -> Auth {
+        if self.refused() {
+            return Auth::reject();
+        }
+        if let Some(asker) = self.server.asker.clone() {
+            let Ok(text) = key.to_openssh() else {
+                return Auth::reject();
+            };
+            return self.ask(&asker, user, Proof::Signed(&text)).await;
+        }
+        let ticket = self.server.desk.sessions.ticket();
+        let found = self.server.users.check_key(user, key);
+        self.enter_local(ticket, found)
+    }
+
     fn enter_local(&mut self, ticket: Ticket, user: Option<User>) -> Auth {
         let Some(user) = user else {
             return self.wrong();
@@ -478,43 +516,17 @@ impl russh::server::Handler for Connection {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        if self.refused() || !self.server.limiter.may_offer(self.ip()) {
-            return Ok(Auth::reject());
-        }
-        let known = match &self.server.asker {
-            Some(asker) => {
-                let Ok(text) = key.to_openssh() else {
-                    return Ok(Auth::reject());
-                };
-                let address = self.address();
-                let answer = asker
-                    .login(user, address.as_deref(), Proof::Offered(&text))
-                    .await;
-                matches!(answer, Answer::Yes(_))
-            }
-            None => self.server.users.check_key(user, key).is_some(),
-        };
-        Ok(match known {
-            true => Auth::Accept,
-            false => Auth::reject(),
-        })
+        Ok(self.key_offered(user, offer.public_key).await)
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        if self.refused() {
-            return Ok(Auth::reject());
-        }
-        if let Some(asker) = self.server.asker.clone() {
-            let Ok(text) = key.to_openssh() else {
-                return Ok(Auth::reject());
-            };
-            return Ok(self.ask(&asker, user, Proof::Signed(&text)).await);
-        }
-        let ticket = self.server.desk.sessions.ticket();
-        let found = self.server.users.check_key(user, key);
-        Ok(self.enter_local(ticket, found))
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(self.key_proven(user, key.public_key).await)
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
@@ -1287,16 +1299,16 @@ mod tests {
         lab.lets_in(game, true);
         let key = PublicKey::from_openssh(KEY).unwrap();
         let mut connection = lab.connect();
-        let offered = connection.auth_publickey_offered("lucky.a1b2", &key).await;
-        assert!(matches!(offered.unwrap(), Auth::Accept));
+        let offered = connection.key_offered("lucky.a1b2", &key).await;
+        assert!(matches!(offered, Auth::Accept));
         assert!(connection.seat.is_none());
         lab.panel.answer(403);
-        let proven = connection.auth_publickey("lucky.a1b2", &key).await;
-        assert!(!matches!(proven.unwrap(), Auth::Accept));
+        let proven = connection.key_proven("lucky.a1b2", &key).await;
+        assert!(!matches!(proven, Auth::Accept));
         assert!(connection.seat.is_none());
         lab.panel.answer(200);
-        let proven = connection.auth_publickey("lucky.a1b2", &key).await;
-        assert!(matches!(proven.unwrap(), Auth::Accept));
+        let proven = connection.key_proven("lucky.a1b2", &key).await;
+        assert!(matches!(proven, Auth::Accept));
         let asked = lab.panel.taken("/api/daemon/sftp/auth");
         assert_eq!(asked[0]["probe"], true);
         assert_eq!(asked[0]["publicKey"], KEY);
